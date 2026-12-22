@@ -9,25 +9,59 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
 
-      - name: Run tests
-        run: python3 -m unittest discover -s tests -v
-
-      - name: Check server starts
+      - name: Check formatting
         run: |
-          export MEMORY_SERVICE_TOKEN="ci-test-token"
-          export MEMORY_SERVICE_DB=":memory:"
-          timeout 5 python3 server.py --db :memory: --token ci-test-token --ollama-url "" &
-          sleep 2
-          curl -sf http://127.0.0.1:8790/healthz | python3 -m json.tool
-          kill %1 2>/dev/null || true
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: CGO_ENABLED=0 go test -v ./...
+
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -o holt ./cmd/holt
+
+      - name: Smoke test server
+        run: |
+          ./holt --db :memory: --token ci-test-token --ollama-url "" &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8790/healthz >/dev/null; then
+              curl -sf http://127.0.0.1:8790/healthz
+              echo ""
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "holt failed to pass /healthz smoke test" >&2
+          exit 1
+
+      - name: Run MCP bridge tests
+        env:
+          HOLT_BIN: ./holt
+        run: python3 -m unittest discover -s tests -v
