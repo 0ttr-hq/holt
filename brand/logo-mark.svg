@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="100%" stop-color="#1BA8AB"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="256" height="256" rx="32" fill="#09070E"/>
+
+  <!-- Holt arch -->
+  <path d="M 68 200 L 68 112 A 60 68 0 0 1 188 112 L 188 200 Z"
+        fill="none" stroke="url(#ag)" stroke-width="5" stroke-linecap="round"/>
+
+  <!-- Inner arch -->
+  <path d="M 88 200 L 88 125 A 40 50 0 0 1 168 125 L 168 200"
+        fill="none" stroke="#2DE2E6" stroke-width="2.5" stroke-opacity="0.5" stroke-linecap="round"/>
+
+  <!-- Zero stone -->
+  <ellipse cx="128" cy="155" rx="14" ry="20" fill="none" stroke="#2DE2E6" stroke-width="3"/>
+  <ellipse cx="128" cy="155" rx="6" ry="10" fill="#09070E"/>
+
+  <!-- Data dots -->
+  <circle cx="108" cy="185" r="3.5" fill="#2DE2E6" opacity="0.7"/>
+  <circle cx="128" cy="192" r="3.5" fill="#2DE2E6" opacity="0.5"/>
+  <circle cx="148" cy="185" r="3.5" fill="#2DE2E6" opacity="0.7"/>
+</svg>
