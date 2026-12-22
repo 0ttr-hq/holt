@@ -1,18 +1,19 @@
 [Unit]
-Description=0ttr memory service
+Description=Holt memory service by 0ttr
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 DynamicUser=yes
-StateDirectory=memory-service
-# Holds MEMORY_SERVICE_TOKEN; root-owned, mode 600, never in git.
-EnvironmentFile=/etc/memory-service/memory-service.env
+StateDirectory=holt
+# Install the static binary built with: CGO_ENABLED=0 go build -o holt ./cmd/holt
+# EnvironmentFile holds MEMORY_SERVICE_TOKEN; root-owned, mode 600, never in git.
+EnvironmentFile=/etc/holt/holt.env
 Environment=MEMORY_SERVICE_HOST=127.0.0.1
 Environment=MEMORY_SERVICE_PORT=8790
-Environment=MEMORY_SERVICE_DB=/var/lib/memory-service/memory.db
-ExecStart=/usr/bin/python3 /opt/memory-service/server.py
+Environment=MEMORY_SERVICE_DB=/var/lib/holt/memory.db
+ExecStart=/usr/local/bin/holt
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

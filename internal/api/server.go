@@ -1,0 +1,496 @@
+package api
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/0ttr-hq/holt/internal/store"
+	holtsync "github.com/0ttr-hq/holt/internal/sync"
+)
+
+// MaxBodyBytes limits JSON request bodies to 2 MiB.
+const MaxBodyBytes int64 = 2 * 1024 * 1024
+
+// Server implements Holt's HTTP API.
+type Server struct {
+	store     *store.Store
+	syncMgr   *holtsync.Manager
+	authToken string
+	logger    *slog.Logger
+}
+
+// NewServer creates a new HTTP API handler backed by st and authToken.
+func NewServer(st *store.Store, authToken string, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &Server{
+		store:     st,
+		syncMgr:   holtsync.NewManager(st),
+		authToken: authToken,
+		logger:    logger,
+	}
+}
+
+// ServeHTTP dispatches all Holt HTTP routes with consistent JSON error handling.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimRight(r.URL.Path, "/")
+	if path == "" {
+		path = "/"
+	}
+
+	if path == "/healthz" {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		s.handleHealthz(w, r)
+		return
+	}
+
+	switch path {
+	case "/memories":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleUpsertMemory(w, r)
+		return
+
+	case "/memories/search":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleSearch(w, r)
+		return
+
+	case "/memories/index":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleIndex(w, r)
+		return
+
+	case "/memories/batch":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleBatchGet(w, r)
+		return
+
+	case "/analytics":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleAnalytics(w, r)
+		return
+
+	case "/sync/status":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleSyncStatus(w, r)
+		return
+
+	case "/sync/snapshot":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleSyncSnapshot(w, r)
+		return
+
+	case "/sync/checkpoint":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleSyncCheckpoint(w, r)
+		return
+	}
+
+	if strings.HasPrefix(path, "/memories/") {
+		if !s.requireAuth(w, r) {
+			return
+		}
+		memID := strings.TrimPrefix(path, "/memories/")
+		if memID == "" || strings.Contains(memID, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetMemory(w, r, memID)
+		case http.MethodDelete:
+			s.handleDeleteMemory(w, r, memID)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.authToken == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error": "MEMORY_SERVICE_TOKEN is not configured",
+		})
+		return false
+	}
+	header := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(header, prefix) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return false
+	}
+	provided := header[len(prefix):]
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(s.authToken)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) decodeJSONObject(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.ContentLength > MaxBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": "request body exceeds maximum size",
+		})
+		return false
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error": "request body exceeds maximum size",
+			})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return false
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body size"})
+		return false
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON body must be an object"})
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	var valErr *store.ValidationError
+	if errors.As(err, &valErr) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": valErr.Message})
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory not found"})
+		return
+	}
+	s.logger.Error("store error", "err", err)
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	count, err := s.store.Count(r.Context())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"db":             s.store.DBPath(),
+		"memories_count": count,
+	})
+}
+
+type upsertRequest struct {
+	ID            string   `json:"id"`
+	Bucket        string   `json:"bucket"`
+	Scope         string   `json:"scope"`
+	Title         string   `json:"title"`
+	Content       string   `json:"content"`
+	Tags          []string `json:"tags"`
+	SourceHarness string   `json:"source_harness"`
+}
+
+func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
+	var req upsertRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+
+	res, created, err := s.store.UpsertMemory(r.Context(), store.UpsertInput{
+		ID:            req.ID,
+		Bucket:        req.Bucket,
+		Scope:         req.Scope,
+		Title:         req.Title,
+		Content:       req.Content,
+		Tags:          req.Tags,
+		SourceHarness: req.SourceHarness,
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, res)
+}
+
+func parseIntQueryParam(raw string, defaultVal int) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return defaultVal, nil
+	}
+	return strconv.Atoi(strings.TrimSpace(raw))
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, err := parseIntQueryParam(q.Get("limit"), 10)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer"})
+		return
+	}
+
+	res, err := s.store.Search(r.Context(), store.SearchParams{
+		Query:  q.Get("q"),
+		Bucket: q.Get("bucket"),
+		Scope:  q.Get("scope"),
+		Limit:  limit,
+		Caller: strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, err := parseIntQueryParam(q.Get("limit"), 50)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer"})
+		return
+	}
+	offset, err := parseIntQueryParam(q.Get("offset"), 0)
+	if err != nil || offset < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset must be a non-negative integer"})
+		return
+	}
+
+	res, err := s.store.Index(r.Context(), store.IndexParams{
+		Query:  q.Get("q"),
+		Bucket: q.Get("bucket"),
+		Scope:  q.Get("scope"),
+		Tag:    q.Get("tag"),
+		Limit:  limit,
+		Offset: offset,
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request, id string) {
+	mem, err := s.store.GetMemory(r.Context(), id, strings.TrimSpace(r.Header.Get("X-Holt-Caller")))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mem)
+}
+
+type batchRequest struct {
+	IDs []string `json:"ids"`
+}
+
+func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
+	var req batchRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+	if req.IDs == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ids must be an array of strings"})
+		return
+	}
+
+	res, err := s.store.BatchGetMemories(r.Context(), req.IDs, strings.TrimSpace(r.Header.Get("X-Holt-Caller")))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id string) {
+	deleted, err := s.store.DeleteMemory(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if !deleted {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"id":      id,
+	})
+}
+
+func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, err := parseIntQueryParam(q.Get("limit"), 20)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer"})
+		return
+	}
+
+	res, err := s.store.Analytics(r.Context(), store.AnalyticsParams{
+		Bucket: q.Get("bucket"),
+		Scope:  q.Get("scope"),
+		Since:  q.Get("since"),
+		Limit:  limit,
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := s.syncMgr.Status(r.Context())
+	if err != nil {
+		s.logger.Error("sync status error", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleSyncCheckpoint(w http.ResponseWriter, r *http.Request) {
+	res, err := s.syncMgr.Checkpoint(r.Context())
+	if err != nil {
+		s.logger.Error("sync checkpoint error", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSyncSnapshot(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.syncMgr.CreateSnapshot(r.Context())
+	if err != nil {
+		if errors.Is(err, holtsync.ErrInMemorySnapshot) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.logger.Error("sync snapshot error", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		return
+	}
+	defer func() {
+		if cerr := snap.Cleanup(); cerr != nil {
+			s.logger.Warn("failed to cleanup snapshot temp dir", "err", cerr)
+		}
+	}()
+
+	f, err := os.Open(snap.Path)
+	if err != nil {
+		s.logger.Error("open snapshot file", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read snapshot"})
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		s.logger.Error("stat snapshot file", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to stat snapshot"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.sqlite3")
+	w.Header().Set("Content-Disposition", `attachment; filename="holt-snapshot.db"`)
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	w.Header().Set("X-Holt-Memories-Count", strconv.Itoa(snap.MemoriesCount))
+	w.Header().Set("X-Holt-Snapshot-Time", snap.SnapshotTime)
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := io.Copy(w, f); err != nil {
+		s.logger.Warn("stream snapshot interrupted", "err", fmt.Errorf("copy snapshot: %w", err))
+	}
+}

@@ -2,7 +2,7 @@
 """MCP stdio bridge for the Global Shared Memory Service.
 
 Zero dependencies. Speaks newline-delimited JSON-RPC 2.0 (MCP stdio transport)
-and forwards to the HTTP service in server.py.
+and forwards to the Holt HTTP service.
 
 Tools:
   memory_search  hybrid search (read-only)
@@ -33,7 +33,7 @@ DEFAULT_URL = "http://127.0.0.1:8790"
 HTTP_TIMEOUT = 15.0
 
 _BUCKET = {"type": "string", "enum": ["personal", "team"], "description": "Memory bucket"}
-_SCOPE = {"type": "string", "description": "Scope such as global, myproject, workspace"}
+_SCOPE = {"type": "string", "description": "Scope such as global, myproject, backend"}
 
 TOOLS: list[dict[str, Any]] = [
     {

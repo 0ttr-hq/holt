@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
-"""Tests for mcp_bridge.py against a real MemoryHTTPServer on a free port."""
+"""Tests for mcp_bridge.py against a live Holt HTTP server on a free port."""
 
 from __future__ import annotations
 
 import io
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
-import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
 
 import mcp_bridge  # noqa: E402
-from server import MemoryHTTPServer, MemoryStore, OllamaEmbedder  # noqa: E402
 
 TOKEN = "test-token"
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def rpc(method, params=None, msg_id=1):
@@ -37,17 +47,70 @@ class BridgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        embedder = OllamaEmbedder(url="http://127.0.0.1:1/api/embed", model="x", timeout=0.2)
-        store = MemoryStore(db_path=os.path.join(cls.tmp.name, "m.db"), embedder=embedder)
-        cls.httpd = MemoryHTTPServer(("127.0.0.1", 0), store=store, auth_token=TOKEN)
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
-        cls.thread.start()
-        cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        cls.port = _find_free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.proc = None
+
+        holt_bin = os.environ.get("HOLT_BIN", "").strip()
+        if not holt_bin:
+            candidate = os.path.join(REPO_ROOT, "holt")
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                holt_bin = candidate
+            else:
+                holt_bin = os.path.join(cls.tmp.name, "holt")
+                build_env = {**os.environ, "CGO_ENABLED": "0"}
+                subprocess.run(
+                    ["go", "build", "-o", holt_bin, "./cmd/holt"],
+                    cwd=REPO_ROOT,
+                    env=build_env,
+                    check=True,
+                )
+
+        db_path = os.path.join(cls.tmp.name, "m.db")
+        cls.proc = subprocess.Popen(
+            [
+                holt_bin,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(cls.port),
+                "--db",
+                db_path,
+                "--ollama-url",
+                "",
+                "--token",
+                TOKEN,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if cls.proc.poll() is not None:
+                stderr = cls.proc.stderr.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"holt exited early ({cls.proc.returncode}): {stderr}")
+            try:
+                with urllib.request.urlopen(f"{cls.url}/healthz", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.05)
+
+        cls.tearDownClass()
+        raise RuntimeError("holt server did not become healthy in time")
 
     @classmethod
     def tearDownClass(cls):
-        cls.httpd.shutdown()
-        cls.httpd.server_close()
+        if cls.proc is not None and cls.proc.poll() is None:
+            cls.proc.terminate()
+            try:
+                cls.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cls.proc.kill()
+                cls.proc.wait(timeout=5)
+        if cls.proc is not None and cls.proc.stderr is not None:
+            cls.proc.stderr.close()
         cls.tmp.cleanup()
 
     def setUp(self):
@@ -58,12 +121,31 @@ class BridgeTests(unittest.TestCase):
         os.environ.pop("MEMORY_MCP_ALLOW_WRITE", None)
         os.environ.pop("MEMORY_SERVICE_TOKEN_FILE", None)
 
+    def _healthz_count(self) -> int:
+        with urllib.request.urlopen(f"{self.url}/healthz", timeout=5.0) as resp:
+            return int(json.loads(resp.read().decode("utf-8"))["memories_count"])
+
     def seed(self, **kw):
-        body = {"bucket": "team", "scope": "myproject", "title": "t", "content": "c",
-                "source_harness": "test", **kw}
-        self.httpd.store.upsert_memory(
-            bucket=body["bucket"], scope=body["scope"], title=body["title"],
-            content=body["content"], tags=[], source_harness="test", memory_id=None)
+        body = {
+            "bucket": "team",
+            "scope": "myproject",
+            "title": "t",
+            "content": "c",
+            "tags": [],
+            "source_harness": "test",
+            **kw,
+        }
+        req = urllib.request.Request(
+            f"{self.url}/memories",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            self.assertIn(resp.status, (200, 201))
 
     def test_initialize_and_tools_list(self):
         init = rpc("initialize", {})["result"]
@@ -96,18 +178,25 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(res["isError"])
 
     def test_add_disabled_by_default_and_writes_nothing(self):
-        before = self.httpd.store.count()
+        before = self._healthz_count()
         res = call("memory_add", {"bucket": "team", "title": "x", "content": "y"})
         self.assertTrue(res["isError"])
         self.assertIn("read-only", res["content"][0]["text"])
-        self.assertEqual(self.httpd.store.count(), before)
+        self.assertEqual(self._healthz_count(), before)
 
     def test_add_enabled_writes_with_harness(self):
         os.environ["MEMORY_MCP_ALLOW_WRITE"] = "1"
         os.environ["MEMORY_MCP_HARNESS"] = "claude"
         try:
-            res = call("memory_add", {"bucket": "team", "scope": "myproject",
-                                      "title": "Added", "content": "written via bridge"})
+            res = call(
+                "memory_add",
+                {
+                    "bucket": "team",
+                    "scope": "myproject",
+                    "title": "Added",
+                    "content": "written via bridge",
+                },
+            )
         finally:
             os.environ.pop("MEMORY_MCP_HARNESS", None)
         self.assertNotIn("isError", res)
@@ -139,12 +228,17 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("unreachable", res["content"][0]["text"])
 
     def test_serve_loop_over_streams(self):
-        lines = "\n".join([
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            "not json",
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        ]) + "\n"
+        lines = (
+            "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    "not json",
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                ]
+            )
+            + "\n"
+        )
         out = io.StringIO()
         mcp_bridge.serve(io.StringIO(lines), out)
         replies = [json.loads(x) for x in out.getvalue().splitlines()]
