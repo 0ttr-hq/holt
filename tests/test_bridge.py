@@ -59,7 +59,7 @@ class BridgeTests(unittest.TestCase):
         os.environ.pop("MEMORY_SERVICE_TOKEN_FILE", None)
 
     def seed(self, **kw):
-        body = {"bucket": "team", "scope": "otterpilot", "title": "t", "content": "c",
+        body = {"bucket": "team", "scope": "myproject", "title": "t", "content": "c",
                 "source_harness": "test", **kw}
         self.httpd.store.upsert_memory(
             bucket=body["bucket"], scope=body["scope"], title=body["title"],
@@ -106,7 +106,7 @@ class BridgeTests(unittest.TestCase):
         os.environ["MEMORY_MCP_ALLOW_WRITE"] = "1"
         os.environ["MEMORY_MCP_HARNESS"] = "claude"
         try:
-            res = call("memory_add", {"bucket": "team", "scope": "otterpilot",
+            res = call("memory_add", {"bucket": "team", "scope": "myproject",
                                       "title": "Added", "content": "written via bridge"})
         finally:
             os.environ.pop("MEMORY_MCP_HARNESS", None)

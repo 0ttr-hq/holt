@@ -33,7 +33,7 @@ DEFAULT_URL = "http://127.0.0.1:8790"
 HTTP_TIMEOUT = 15.0
 
 _BUCKET = {"type": "string", "enum": ["personal", "team"], "description": "Memory bucket"}
-_SCOPE = {"type": "string", "description": "Scope such as global, otterpilot, dimecreek"}
+_SCOPE = {"type": "string", "description": "Scope such as global, myproject, workspace"}
 
 TOOLS: list[dict[str, Any]] = [
     {

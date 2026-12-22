@@ -167,7 +167,7 @@ class TestMemoryServiceHTTP(unittest.TestCase):
         status, _ = self._request(
             "POST",
             "/memories",
-            body={"bucket": "team", "scope": "otterpilot", "title": "T", "content": "C"},
+            body={"bucket": "team", "scope": "myproject", "title": "T", "content": "C"},
             include_auth=False,
         )
         self.assertEqual(status, 401)
@@ -214,9 +214,9 @@ class TestMemoryServiceHTTP(unittest.TestCase):
             body={
                 "id": "mem-team-1",
                 "bucket": "team",
-                "scope": "otterpilot",
+                "scope": "myproject",
                 "title": "Team sqlite runbook",
-                "content": "Otterpilot uses sqlite FTS5 for shared memory.",
+                "content": "Holt uses sqlite FTS5 for shared memory.",
                 "tags": ["sqlite", "ops"],
                 "source_harness": "hermes",
             },
@@ -293,7 +293,7 @@ class TestMemoryServiceHTTP(unittest.TestCase):
             body={
                 "id": "mem-unrelated",
                 "bucket": "team",
-                "scope": "dimecreek",
+                "scope": "otherproject",
                 "title": "Monthly Stripe invoice",
                 "content": "Billing reconciliation and revenue report.",
                 "tags": ["billing"],
@@ -320,7 +320,7 @@ class TestMemoryServiceHTTP(unittest.TestCase):
             body={
                 "id": "mem-edit",
                 "bucket": "team",
-                "scope": "otterpilot",
+                "scope": "myproject",
                 "title": "Initial title",
                 "content": "Original deployment checklist.",
                 "tags": ["deploy"],
@@ -337,7 +337,7 @@ class TestMemoryServiceHTTP(unittest.TestCase):
             body={
                 "id": "mem-edit",
                 "bucket": "team",
-                "scope": "otterpilot",
+                "scope": "myproject",
                 "title": "Updated title",
                 "content": "Revised terraform deployment checklist.",
                 "tags": ["terraform"],
@@ -380,7 +380,7 @@ class TestOllamaFallback(unittest.TestCase):
         try:
             rec, created = store.upsert_memory(
                 bucket="team",
-                scope="otterpilot",
+                scope="myproject",
                 title="Fallback check",
                 content="SQLite FTS5 still serves queries when Ollama is offline.",
                 tags=["sqlite", "resilience"],
