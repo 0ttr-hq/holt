@@ -1,0 +1,301 @@
+<p align="center">
+  <img src="brand/banner.svg" alt="Holt, memory engine for AI agents by 0ttr" width="800"/>
+</p>
+
+# Holt
+
+Single static Go binary for durable shared memory across AI agents, tools, and harnesses. Holt combines pure-Go SQLite FTS5 full-text search with optional Ollama vector embeddings, two-phase recall, a built-in MCP stdio server, access analytics, SQLite WAL snapshot sync, and a generalized nightly LoRA consolidation suite.
+
+Built by [0ttr](https://github.com/0ttr-hq). MIT licensed.
+
+## Features
+
+- **Single static binary**: compiles with `CGO_ENABLED=0` and zero CGo dependencies using `modernc.org/sqlite` (BSD-3-Clause) and the Go standard library.
+- **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, and write-gated `memory_add`.
+- **Hybrid search**: combines BM25 full-text ranking and cosine-similarity vector search with a 50/50 weighted score, falling back to FTS5-only when Ollama is unavailable.
+- **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
+- **Two-phase recall**: lets agents scan lightweight summaries through `GET /memories/index` before fetching full records by ID through `GET /memories/<id>` or `POST /memories/batch`.
+- **LoRA analytics & consolidation (`lora/`)**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, and an `access_log` table exposed via `GET /analytics`, plus a standalone nightly QLoRA training, GGUF export, and deployment suite under [`lora/`](lora/README.md).
+- **WAL and snapshot sync**: runs SQLite in WAL mode with `GET /sync/status`, `GET /sync/snapshot` (`VACUUM INTO`), and `POST /sync/checkpoint`.
+- **Constant-time bearer auth**: validates `Authorization: Bearer <token>` with `crypto/subtle.ConstantTimeCompare` on every endpoint except `GET /healthz`.
+
+## Quickstart
+
+Build the static binary and start the server:
+
+```bash
+git clone https://github.com/0ttr-hq/holt.git
+cd holt
+
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+
+export MEMORY_SERVICE_TOKEN="$(openssl rand -base64 32)"
+./holt serve
+```
+
+Verify the server is healthy:
+
+```bash
+./holt version
+curl -s http://127.0.0.1:8790/healthz
+```
+
+## CLI Subcommands
+
+| Command | Description |
+| --- | --- |
+| `holt serve [flags]` | Run the HTTP memory server |
+| `holt [flags]` | Default alias for `holt serve [flags]` (backwards compatible) |
+| `holt mcp [flags]` | Run the built-in MCP JSON-RPC 2.0 stdio server |
+| `holt version` | Print `holt 1.0.0` |
+
+## Configuration
+
+### HTTP server (`holt serve`)
+
+CLI flags override environment variables:
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--host` | `MEMORY_SERVICE_HOST` | `127.0.0.1` |
+| `--port` | `MEMORY_SERVICE_PORT` | `8790` |
+| `--db` | `MEMORY_SERVICE_DB` | `~/.memory-service/memory.db` |
+| `--ollama-url` | `OLLAMA_EMBED_URL` | `http://127.0.0.1:11434/api/embed` |
+| `--embed-model` | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` |
+| `--embed-timeout` | `OLLAMA_EMBED_TIMEOUT` | `5.0` |
+| `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
+
+Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
+
+### MCP stdio server (`holt mcp`)
+
+Add Holt to any MCP-compatible client configuration:
+
+```json
+{
+  "command": "/usr/local/bin/holt",
+  "args": ["mcp"],
+  "env": {
+    "MEMORY_SERVICE_URL": "http://127.0.0.1:8790",
+    "MEMORY_SERVICE_TOKEN_FILE": "~/.memory-service/token",
+    "MEMORY_MCP_HARNESS": "mcp"
+  }
+}
+```
+
+| Flag | Environment variable (fallback) | Default |
+| --- | --- | --- |
+| `-url` | `MEMORY_SERVICE_URL` (`HOLT_URL`) | `http://127.0.0.1:8790` |
+| `-token` | `MEMORY_SERVICE_TOKEN` (`HOLT_TOKEN`) | *(unset)* |
+| `-token-file` | `MEMORY_SERVICE_TOKEN_FILE` (`HOLT_TOKEN_FILE`) | *(unset)* |
+| `-allow-write` | `MEMORY_MCP_ALLOW_WRITE` (`"1"` enables) | `false` |
+| `-harness` | `MEMORY_MCP_HARNESS` (`HOLT_CALLER`) | `mcp` |
+
+Every request sends `X-Holt-Caller: <harness>` and `memory_add` stamps `source_harness` with the same value.
+
+Exposed MCP tools:
+
+| Tool | Access | Endpoint | Description |
+| --- | --- | --- | --- |
+| `memory_search` | Read-only | `GET /memories/search` | Hybrid FTS5 + vector search (`query`, `bucket`, `scope`, `limit` 1..100) |
+| `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `limit` 1..100) |
+| `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `tag`, `limit` 1..200, `offset`) |
+| `memory_fetch` | Read-only | `POST /memories/batch` | Two-phase recall phase 2: fetch full records by `ids` |
+| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`MEMORY_MCP_ALLOW_WRITE=1` or `-allow-write` required) |
+
+## API
+
+All JSON responses set `Content-Type: application/json; charset=utf-8`. Request bodies are capped at 2 MiB. Every route except `GET /healthz` requires `Authorization: Bearer <token>`.
+
+### Health check
+
+```bash
+curl -s http://127.0.0.1:8790/healthz
+# {"db":"...","memories_count":42,"status":"ok"}
+```
+
+### Create or upsert a memory
+
+```bash
+curl -s -X POST http://127.0.0.1:8790/memories \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "bucket": "team",
+    "scope": "myproject",
+    "title": "Deploy checklist",
+    "content": "Run migrations before restarting the app server.",
+    "tags": ["deploy", "ops"],
+    "source_harness": "cli"
+  }'
+```
+
+Omit `id` to generate a 32-character lowercase hex ID (`201 Created`). Supply an existing `id` to update in place, preserve `created_at` and `access_count`, and increment `occurrence_count` (`200 OK`).
+
+### Search memories
+
+```bash
+curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&limit=5" \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+| Parameter | Description |
+| --- | --- |
+| `q` | Search text (empty returns most recent items with `mode: "recent"`) |
+| `bucket` | Optional `personal` or `team` filter |
+| `scope` | Optional scope filter |
+| `limit` | Optional integer clamped to 1..100, default 10 |
+
+Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback. Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
+
+### Two-phase recall
+
+Phase 1 scans lightweight summaries without loading full `content`:
+
+```bash
+curl -s "http://127.0.0.1:8790/memories/index?bucket=team&scope=backend&tag=ops&limit=20&offset=0" \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+Query parameters: `q`, `bucket`, `scope`, `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (160-rune collapsed preview), `source_harness`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
+
+Phase 2 loads full content for one memory or a batch of up to 100 IDs:
+
+```bash
+curl -s http://127.0.0.1:8790/memories/<id> \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+
+curl -s -X POST http://127.0.0.1:8790/memories/batch \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"ids": ["id1", "id2"]}'
+```
+
+Both endpoints increment `access_count`, update `last_accessed_at`, and append `get` events to `access_log`.
+
+### Delete a memory
+
+```bash
+curl -s -X DELETE http://127.0.0.1:8790/memories/<id> \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+### Analytics
+
+```bash
+curl -s "http://127.0.0.1:8790/analytics?bucket=team&since=2026-01-01T00:00:00Z&limit=20" \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+Query parameters: `bucket`, `scope`, `since` (ISO-8601 UTC filter on `access_log.accessed_at`), and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `lora_candidates` (ranked by `access_count + occurrence_count` with full `content`).
+
+### WAL and snapshot sync
+
+```bash
+# Database journal mode, counts, size, and schema version
+curl -s http://127.0.0.1:8790/sync/status \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+
+# Consistent point-in-time SQLite snapshot via VACUUM INTO
+curl -s -o holt-snapshot.db http://127.0.0.1:8790/sync/snapshot \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+
+# Truncate the WAL file
+curl -s -X POST http://127.0.0.1:8790/sync/checkpoint \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+`GET /sync/snapshot` streams `application/vnd.sqlite3` with `Content-Disposition: attachment; filename="holt-snapshot.db"`, `X-Holt-Memories-Count`, and `X-Holt-Snapshot-Time` headers.
+
+## Nightly LoRA Consolidation (`lora/`)
+
+The standalone [`lora/`](lora/README.md) suite extracts memories from Holt's HTTP API (with analytics occurrence weighting and SQLite fallback), runs 4-bit NF4 QLoRA fine-tuning, merges and quantizes to GGUF via `llama.cpp`, and deploys to `magnitude`, `ollama`, `llamacpp`, or any OpenAI-compatible inference server.
+
+```bash
+HOLT_URL=http://127.0.0.1:8790 \
+HOLT_TOKEN_FILE=~/.memory-service/token \
+python3 lora/run_pipeline.py
+```
+
+See [`lora/README.md`](lora/README.md) for all environment variables, remote SSH GPU mode, and cron scheduling.
+
+## Running with Ollama (optional)
+
+For hybrid vector and FTS5 search, run [Ollama](https://ollama.com/) with an embedding model:
+
+```bash
+ollama pull nomic-embed-text
+ollama serve
+```
+
+Holt connects to `http://127.0.0.1:11434/api/embed` by default. If Ollama is unreachable, writes store a null embedding and queries fall back to FTS5-only without failing.
+
+## Deployment
+
+### ensure.sh
+
+Build the binary and run the idempotent watchdog script from cron or init:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+sh ensure.sh          # start if not running or unhealthy
+sh ensure.sh restart  # stop and restart
+```
+
+### systemd
+
+Build `holt`, install it to `/usr/local/bin/holt`, create `/etc/holt/holt.env` with `MEMORY_SERVICE_TOKEN=...` (mode `600`), and install [`examples/systemd/memory-service.service`](examples/systemd/memory-service.service).
+
+## Tests
+
+Run the Go test suite and the LoRA suite tests:
+
+```bash
+gofmt -l .
+go vet ./...
+CGO_ENABLED=0 go test -v ./...
+python3 -m unittest discover -s lora -v
+```
+
+## Architecture
+
+```
+cmd/holt/main.go          Subcommands (serve, mcp, version), flags, graceful shutdown
+internal/
+  api/server.go           net/http router, bearer auth, JSON and snapshot handlers
+  mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
+  store/sqlite.go         Pure-Go SQLite store, WAL pragmas, schema migrations, CRUD
+  store/search.go         BM25 + cosine 50/50 hybrid search, FTS5 sanitizer, index
+  store/analytics.go      access_log telemetry and LoRA candidate aggregation
+  sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
+  embed/ollama.go         Ollama /api/embed client with timeout and fallback
+  vector/cosine.go        Pure-Go cosine similarity
+lora/
+  extract_memories.py     Holt API / SQLite extractor with analytics weighting
+  train_lora.py           4-bit NF4 QLoRA trainer
+  export_gguf.py          CPU merge, llama.cpp conversion, and quantization
+  deploy_model.py         magnitude, ollama, llamacpp, and openai deployment
+  run_pipeline.py         Local or remote SSH GPU pipeline orchestrator
+  nightly_cron.py         Timeout-enforcing cron wrapper
+  test_extract.py         Stdlib-only unittest suite
+```
+
+## Brand Assets
+
+Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](brand/BRAND_GUIDE.md).
+
+| Asset | Preview | File |
+| --- | --- | --- |
+| Full logo (512x512) | <img src="brand/logo.svg" alt="Holt full logo" width="96"/> | [`brand/logo.svg`](brand/logo.svg) |
+| Logo mark (256x256) | <img src="brand/logo-mark.svg" alt="Holt logo mark" width="64"/> | [`brand/logo-mark.svg`](brand/logo-mark.svg) |
+| README banner (1200x400) | Shown at top of this page | [`brand/banner.svg`](brand/banner.svg) |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+<p align="center">
+  <sub>Built by <a href="https://github.com/0ttr-hq">0ttr</a></sub>
+</p>

@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#09070E"/>
+      <stop offset="100%" stop-color="#0F0D16"/>
+    </linearGradient>
+    <linearGradient id="banner-arch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="100%" stop-color="#1BA8AB"/>
+    </linearGradient>
+    <linearGradient id="banner-glow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#2DE2E6" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="400" rx="12" fill="url(#bg-grad)"/>
+
+  <!-- Decorative grid lines -->
+  <line x1="0" y1="380" x2="1200" y2="380" stroke="#2DE2E6" stroke-opacity="0.08" stroke-width="1"/>
+  <line x1="0" y1="360" x2="1200" y2="360" stroke="#2DE2E6" stroke-opacity="0.04" stroke-width="1"/>
+
+  <!-- Logo mark (left side) -->
+  <g transform="translate(120, 80)">
+    <!-- Glow -->
+    <ellipse cx="80" cy="220" rx="80" ry="25" fill="url(#banner-glow)"/>
+
+    <!-- Outer arch -->
+    <path d="M 20 240 L 20 100 A 60 68 0 0 1 140 100 L 140 240 Z"
+          fill="none" stroke="url(#banner-arch)" stroke-width="5" stroke-linecap="round"/>
+
+    <!-- Inner arch -->
+    <path d="M 40 240 L 40 115 A 40 50 0 0 1 120 115 L 120 240"
+          fill="none" stroke="#2DE2E6" stroke-width="2.5" stroke-opacity="0.5" stroke-linecap="round"/>
+
+    <!-- Zero stone -->
+    <ellipse cx="80" cy="165" rx="14" ry="20" fill="none" stroke="#2DE2E6" stroke-width="3"/>
+    <ellipse cx="80" cy="165" rx="6" ry="10" fill="#09070E"/>
+
+    <!-- Data dots -->
+    <circle cx="60" cy="210" r="3.5" fill="#2DE2E6" opacity="0.7"/>
+    <circle cx="80" cy="218" r="3.5" fill="#2DE2E6" opacity="0.5"/>
+    <circle cx="100" cy="210" r="3.5" fill="#2DE2E6" opacity="0.7"/>
+  </g>
+
+  <!-- Title -->
+  <text x="380" y="175"
+        font-family="'SF Mono','Fira Code','JetBrains Mono',monospace"
+        font-size="72" font-weight="700" letter-spacing="10" fill="#E8E6ED">
+    HOLT
+  </text>
+
+  <!-- Tagline -->
+  <text x="384" y="220"
+        font-family="'Inter','Helvetica Neue','Segoe UI',sans-serif"
+        font-size="22" font-weight="400" fill="#2DE2E6" opacity="0.85">
+    Memory engine for AI agents
+  </text>
+
+  <!-- Description -->
+  <text x="384" y="270"
+        font-family="'Inter','Helvetica Neue','Segoe UI',sans-serif"
+        font-size="16" font-weight="400" fill="#8A8694">
+    Self-hosted SQLite FTS5, vector hybrid search, and MCP bridge.
+  </text>
+
+  <!-- 0ttr badge -->
+  <text x="384" y="320"
+        font-family="'SF Mono','Fira Code','JetBrains Mono',monospace"
+        font-size="13" font-weight="500" fill="#FF3B8D" opacity="0.7">
+    by 0ttr
+  </text>
+</svg>

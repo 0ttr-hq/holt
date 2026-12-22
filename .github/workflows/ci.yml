@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: CGO_ENABLED=0 go test -v ./...
+
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+
+      - name: Verify static binary
+        run: |
+          file holt
+          ldd_out=$(ldd holt 2>&1 || true)
+          echo "$ldd_out"
+          echo "$ldd_out" | grep -Eq "not a dynamic executable|statically linked"
+
+      - name: Smoke test CLI subcommands
+        run: |
+          test "$(./holt version)" = "holt 1.0.0"
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | ./holt mcp | grep -q '"name":"holt"'
+          ./holt serve --db :memory: --token ci-test-token --ollama-url "" &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8790/healthz >/dev/null; then
+              curl -sf http://127.0.0.1:8790/healthz
+              echo ""
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "holt failed to pass /healthz smoke test" >&2
+          exit 1
+
+      - name: Run LoRA suite tests
+        run: python3 -m unittest discover -s lora -v

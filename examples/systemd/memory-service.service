@@ -1,0 +1,25 @@
+[Unit]
+Description=Holt memory service by 0ttr
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=holt
+# Install the static binary built with: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+# EnvironmentFile holds MEMORY_SERVICE_TOKEN; root-owned, mode 600, never in git.
+EnvironmentFile=/etc/holt/holt.env
+Environment=MEMORY_SERVICE_HOST=127.0.0.1
+Environment=MEMORY_SERVICE_PORT=8790
+Environment=MEMORY_SERVICE_DB=/var/lib/holt/memory.db
+ExecStart=/usr/local/bin/holt serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

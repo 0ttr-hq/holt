@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="glow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#2DE2E6" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="arch-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="100%" stop-color="#1BA8AB"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="512" height="512" rx="64" fill="#09070E"/>
+
+  <!-- Subtle ground glow -->
+  <ellipse cx="256" cy="380" rx="140" ry="40" fill="url(#glow)"/>
+
+  <!-- Holt entrance: an arch (otter den opening) -->
+  <path d="M 156 380 L 156 240 A 100 110 0 0 1 356 240 L 356 380 Z"
+        fill="none" stroke="url(#arch-grad)" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Inner layers: memory rings (concentric arches stepping inward) -->
+  <path d="M 182 380 L 182 258 A 74 88 0 0 1 330 258 L 330 380"
+        fill="none" stroke="#2DE2E6" stroke-width="3" stroke-opacity="0.55" stroke-linecap="round"/>
+  <path d="M 208 380 L 208 275 A 48 68 0 0 1 304 275 L 304 380"
+        fill="none" stroke="#2DE2E6" stroke-width="2" stroke-opacity="0.3" stroke-linecap="round"/>
+
+  <!-- Stone: the zero from 0ttr, centered in the den -->
+  <ellipse cx="256" cy="300" rx="22" ry="30" fill="none" stroke="#2DE2E6" stroke-width="4"/>
+  <ellipse cx="256" cy="300" rx="9" ry="16" fill="#09070E"/>
+
+  <!-- Three data dots: short-term memory nodes -->
+  <circle cx="220" cy="348" r="5" fill="#2DE2E6" opacity="0.7"/>
+  <circle cx="256" cy="358" r="5" fill="#2DE2E6" opacity="0.5"/>
+  <circle cx="292" cy="348" r="5" fill="#2DE2E6" opacity="0.7"/>
+
+  <!-- Wordmark -->
+  <text x="256" y="445" text-anchor="middle"
+        font-family="'SF Mono','Fira Code','JetBrains Mono',monospace"
+        font-size="48" font-weight="700" letter-spacing="8" fill="#E8E6ED">
+    HOLT
+  </text>
+</svg>
