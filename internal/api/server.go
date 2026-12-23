@@ -101,6 +101,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleBatchGet(w, r)
 		return
 
+	case "/memories/bulk":
+		if !s.requireAuth(w, r) {
+			return
+		}
+		switch r.Method {
+		case http.MethodPost:
+			s.handleBulkUpsert(w, r)
+		case http.MethodDelete:
+			s.handleBulkDelete(w, r)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+		return
+
 	case "/analytics":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -408,6 +422,65 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 		"deleted": true,
 		"id":      id,
 	})
+}
+
+type bulkUpsertRequest struct {
+	Items []upsertRequest `json:"items"`
+}
+
+func (s *Server) handleBulkUpsert(w http.ResponseWriter, r *http.Request) {
+	var req bulkUpsertRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+	if req.Items == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "items must be a non-empty array"})
+		return
+	}
+
+	inputs := make([]store.UpsertInput, len(req.Items))
+	for i, item := range req.Items {
+		inputs[i] = store.UpsertInput{
+			ID:            item.ID,
+			Bucket:        item.Bucket,
+			Scope:         item.Scope,
+			Title:         item.Title,
+			Content:       item.Content,
+			Tags:          item.Tags,
+			SourceHarness: item.SourceHarness,
+		}
+	}
+
+	res, err := s.store.BulkUpsertMemories(r.Context(), inputs)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, res)
+}
+
+type bulkDeleteRequest struct {
+	IDs []string `json:"ids"`
+}
+
+func (s *Server) handleBulkDelete(w http.ResponseWriter, r *http.Request) {
+	var req bulkDeleteRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+	if req.IDs == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ids must be a non-empty array"})
+		return
+	}
+
+	res, err := s.store.BulkDeleteMemories(r.Context(), req.IDs)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {

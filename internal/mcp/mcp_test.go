@@ -201,11 +201,12 @@ func TestProtocolMethodsAndErrors(t *testing.T) {
 	}
 	tools := listResp.Result.(map[string]any)["tools"].([]Tool)
 	wantNames := map[string]bool{
-		"memory_search": false,
-		"memory_list":   false,
-		"memory_index":  false,
-		"memory_fetch":  false,
-		"memory_add":    false,
+		"memory_search":   false,
+		"memory_list":     false,
+		"memory_index":    false,
+		"memory_fetch":    false,
+		"memory_add":      false,
+		"memory_bulk_add": false,
 	}
 	for _, tool := range tools {
 		if _, ok := wantNames[tool.Name]; !ok {
@@ -637,8 +638,8 @@ func TestServeLoopAndLargePayload(t *testing.T) {
 		t.Fatalf("unexpected reply 2: %+v", r2)
 	}
 	tools := r3["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(tools))
 	}
 	r4Res := r4["result"].(map[string]any)
 	if isToolError(r4Res) {
@@ -655,5 +656,76 @@ func TestServeLoopAndLargePayload(t *testing.T) {
 	// Ensure Serve handles empty reader cleanly.
 	if err := srv.Serve(context.Background(), strings.NewReader(""), io.Discard); err != nil {
 		t.Fatalf("Serve empty reader: %v", err)
+	}
+}
+
+func TestMemoryBulkAddTool(t *testing.T) {
+	env := newMCPTestEnv(t)
+
+	// Read-only server should reject.
+	roSrv := env.newServer(func(c *Config) {
+		c.AllowWrite = false
+	})
+	denied := env.callTool(roSrv, "memory_bulk_add", map[string]any{
+		"items": []map[string]any{
+			{"bucket": "team", "title": "T", "content": "C"},
+		},
+	})
+	if !isToolError(denied) || !strings.Contains(resultText(t, denied), "read-only") {
+		t.Fatalf("expected read-only denial, got %+v", denied)
+	}
+
+	// Write-enabled server should create items.
+	rwSrv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+		c.Harness = "bulk-test"
+	})
+	bulkRes := env.callTool(rwSrv, "memory_bulk_add", map[string]any{
+		"items": []map[string]any{
+			{"id": "mcp-b1", "bucket": "team", "title": "First", "content": "First bulk MCP item", "tags": []string{"mcp"}},
+			{"id": "mcp-b2", "bucket": "personal", "title": "Second", "content": "Second bulk MCP item"},
+		},
+	})
+	if isToolError(bulkRes) {
+		t.Fatalf("memory_bulk_add failed: %s", resultText(t, bulkRes))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, bulkRes)), &payload); err != nil {
+		t.Fatalf("decode bulk add response: %v", err)
+	}
+	if payload["succeeded"] != float64(2) || payload["failed"] != float64(0) {
+		t.Fatalf("unexpected bulk add result: %+v", payload)
+	}
+
+	// Verify items via store.
+	cnt, err := env.store.Count(context.Background())
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected 2 memories, got cnt=%d err=%v", cnt, err)
+	}
+
+	// Empty items -> isError.
+	empty := env.callTool(rwSrv, "memory_bulk_add", map[string]any{
+		"items": []map[string]any{},
+	})
+	if !isToolError(empty) {
+		t.Fatalf("expected isError for empty items")
+	}
+
+	// Partial failure via MCP.
+	mixed := env.callTool(rwSrv, "memory_bulk_add", map[string]any{
+		"items": []map[string]any{
+			{"bucket": "team", "title": "Good", "content": "OK"},
+			{"bucket": "bad", "title": "Bad", "content": "Fail"},
+		},
+	})
+	if isToolError(mixed) {
+		t.Fatalf("expected partial success, got tool error: %s", resultText(t, mixed))
+	}
+	var mixedPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, mixed)), &mixedPayload); err != nil {
+		t.Fatalf("decode mixed response: %v", err)
+	}
+	if mixedPayload["succeeded"] != float64(1) || mixedPayload["failed"] != float64(1) {
+		t.Fatalf("unexpected mixed result: %+v", mixedPayload)
 	}
 }

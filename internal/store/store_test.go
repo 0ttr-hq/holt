@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -426,5 +427,171 @@ func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
 	cnt, err := st.Count(context.Background())
 	if err != nil || cnt != workers {
 		t.Fatalf("expected %d memories, got cnt=%d err=%v", workers, cnt, err)
+	}
+}
+
+func TestBulkUpsertAndDelete(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Bulk create 100 items.
+	inputs := make([]UpsertInput, 100)
+	for i := range inputs {
+		inputs[i] = UpsertInput{
+			ID:            fmt.Sprintf("bulk-%03d", i),
+			Bucket:        "team",
+			Scope:         "test",
+			Title:         fmt.Sprintf("Bulk note %d", i),
+			Content:       fmt.Sprintf("Content for bulk item %d with enough text to be meaningful.", i),
+			Tags:          []string{"bulk", "test"},
+			SourceHarness: "test",
+		}
+	}
+
+	res, err := st.BulkUpsertMemories(ctx, inputs)
+	if err != nil {
+		t.Fatalf("BulkUpsertMemories: %v", err)
+	}
+	if res.Total != 100 || res.Succeeded != 100 || res.Failed != 0 {
+		t.Fatalf("unexpected bulk upsert result: total=%d succeeded=%d failed=%d", res.Total, res.Succeeded, res.Failed)
+	}
+
+	// Verify all items created.
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 100 {
+		t.Fatalf("expected 100 memories, got cnt=%d err=%v", cnt, err)
+	}
+
+	// Verify per-item status.
+	for i, item := range res.Results {
+		if item.Status != "created" || item.Index != i || item.Memory == nil {
+			t.Fatalf("item %d: unexpected status=%s index=%d memory=%v", i, item.Status, item.Index, item.Memory)
+		}
+		if item.ID != fmt.Sprintf("bulk-%03d", i) {
+			t.Fatalf("item %d: unexpected id=%s", i, item.ID)
+		}
+	}
+
+	// Bulk upsert same items again -> status should be "updated".
+	res2, err := st.BulkUpsertMemories(ctx, inputs)
+	if err != nil {
+		t.Fatalf("BulkUpsertMemories update: %v", err)
+	}
+	for i, item := range res2.Results {
+		if item.Status != "updated" {
+			t.Fatalf("re-upsert item %d: expected 'updated', got %s", i, item.Status)
+		}
+		if item.Memory.OccurrenceCount != 2 {
+			t.Fatalf("re-upsert item %d: expected occurrence_count=2, got %d", i, item.Memory.OccurrenceCount)
+		}
+	}
+
+	// Partial failure: mix valid and invalid items.
+	mixedInputs := []UpsertInput{
+		{Bucket: "team", Scope: "test", Title: "Valid", Content: "OK", SourceHarness: "test"},
+		{Bucket: "invalid_bucket", Scope: "test", Title: "Bad", Content: "Fail", SourceHarness: "test"},
+		{Bucket: "team", Scope: "test", Title: "", Content: "Missing title", SourceHarness: "test"},
+		{Bucket: "personal", Scope: "test", Title: "Also valid", Content: "OK too", SourceHarness: "test"},
+	}
+	mixedRes, err := st.BulkUpsertMemories(ctx, mixedInputs)
+	if err != nil {
+		t.Fatalf("BulkUpsertMemories mixed: %v", err)
+	}
+	if mixedRes.Succeeded != 2 || mixedRes.Failed != 2 {
+		t.Fatalf("mixed: expected 2 succeeded, 2 failed, got succeeded=%d failed=%d", mixedRes.Succeeded, mixedRes.Failed)
+	}
+	// First item should succeed.
+	if mixedRes.Results[0].Status != "created" {
+		t.Fatalf("mixed[0]: expected created, got %s", mixedRes.Results[0].Status)
+	}
+	// Second item should fail.
+	if mixedRes.Results[1].Status != "error" || mixedRes.Results[1].Error == "" {
+		t.Fatalf("mixed[1]: expected error, got %s %s", mixedRes.Results[1].Status, mixedRes.Results[1].Error)
+	}
+	// Third item should fail.
+	if mixedRes.Results[2].Status != "error" {
+		t.Fatalf("mixed[2]: expected error, got %s", mixedRes.Results[2].Status)
+	}
+	// Fourth item should succeed despite earlier failures.
+	if mixedRes.Results[3].Status != "created" {
+		t.Fatalf("mixed[3]: expected created, got %s", mixedRes.Results[3].Status)
+	}
+
+	// Bulk delete: mix of existing and non-existing IDs.
+	deleteIDs := []string{"bulk-000", "bulk-001", "nonexistent-1", "bulk-002", "nonexistent-2"}
+	delRes, err := st.BulkDeleteMemories(ctx, deleteIDs)
+	if err != nil {
+		t.Fatalf("BulkDeleteMemories: %v", err)
+	}
+	if delRes.Total != 5 || delRes.Deleted != 3 || delRes.NotFound != 2 || delRes.Failed != 0 {
+		t.Fatalf("bulk delete: total=%d deleted=%d not_found=%d failed=%d", delRes.Total, delRes.Deleted, delRes.NotFound, delRes.Failed)
+	}
+	if delRes.Results[0].Status != "deleted" || delRes.Results[2].Status != "not_found" {
+		t.Fatalf("unexpected per-item delete status: %+v", delRes.Results)
+	}
+
+	// Verify deleted items are gone.
+	_, err = st.GetMemory(ctx, "bulk-000", "test")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for deleted bulk-000, got %v", err)
+	}
+
+	// Validation: empty inputs.
+	_, err = st.BulkUpsertMemories(ctx, []UpsertInput{})
+	if err == nil {
+		t.Fatalf("expected error for empty bulk upsert")
+	}
+	_, err = st.BulkDeleteMemories(ctx, []string{})
+	if err == nil {
+		t.Fatalf("expected error for empty bulk delete")
+	}
+
+	// Validation: exceed max items.
+	tooMany := make([]UpsertInput, 501)
+	_, err = st.BulkUpsertMemories(ctx, tooMany)
+	if err == nil {
+		t.Fatalf("expected error for >500 bulk upsert items")
+	}
+	tooManyIDs := make([]string, 501)
+	_, err = st.BulkDeleteMemories(ctx, tooManyIDs)
+	if err == nil {
+		t.Fatalf("expected error for >500 bulk delete IDs")
+	}
+}
+
+func BenchmarkBulkUpsert100(b *testing.B) {
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	inputs := make([]UpsertInput, 100)
+	for i := range inputs {
+		inputs[i] = UpsertInput{
+			Bucket:        "team",
+			Scope:         "bench",
+			Title:         fmt.Sprintf("Bench item %d", i),
+			Content:       fmt.Sprintf("Benchmark content for item %d with meaningful text to simulate real use.", i),
+			Tags:          []string{"bench", "perf"},
+			SourceHarness: "benchmark",
+		}
+	}
+
+	ctx := context.Background()
+	b.ResetTimer()
+	for range b.N {
+		// Generate fresh IDs each iteration to always INSERT.
+		for i := range inputs {
+			inputs[i].ID = ""
+		}
+		_, err := st.BulkUpsertMemories(ctx, inputs)
+		if err != nil {
+			b.Fatalf("BulkUpsertMemories: %v", err)
+		}
 	}
 }

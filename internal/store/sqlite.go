@@ -24,6 +24,9 @@ const (
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
+
+	// MaxBulkItems is the maximum number of items accepted by bulk operations.
+	MaxBulkItems = 500
 )
 
 // ErrNotFound indicates a requested memory does not exist.
@@ -107,6 +110,40 @@ type BatchResult struct {
 	Count    int      `json:"count"`
 	Memories []Memory `json:"memories"`
 	Missing  []string `json:"missing"`
+}
+
+// BulkUpsertItemResult is the per-item result for a bulk upsert operation.
+type BulkUpsertItemResult struct {
+	Index   int          `json:"index"`
+	Status  string       `json:"status"` // "created", "updated", or "error"
+	ID      string       `json:"id,omitempty"`
+	Error   string       `json:"error,omitempty"`
+	Memory  *UpsertResult `json:"memory,omitempty"`
+}
+
+// BulkUpsertResult is returned by POST /memories/bulk.
+type BulkUpsertResult struct {
+	Total     int                    `json:"total"`
+	Succeeded int                    `json:"succeeded"`
+	Failed    int                    `json:"failed"`
+	Results   []BulkUpsertItemResult `json:"results"`
+}
+
+// BulkDeleteItemResult is the per-item result for a bulk delete operation.
+type BulkDeleteItemResult struct {
+	Index   int    `json:"index"`
+	ID      string `json:"id"`
+	Status  string `json:"status"` // "deleted", "not_found", or "error"
+	Error   string `json:"error,omitempty"`
+}
+
+// BulkDeleteResult is returned by DELETE /memories/bulk.
+type BulkDeleteResult struct {
+	Total     int                    `json:"total"`
+	Deleted   int                    `json:"deleted"`
+	NotFound  int                    `json:"not_found"`
+	Failed    int                    `json:"failed"`
+	Results   []BulkDeleteItemResult `json:"results"`
 }
 
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
@@ -705,4 +742,353 @@ func logAccessTx(ctx context.Context, tx *sql.Tx, memoryID, action, query, calle
 		return fmt.Errorf("insert access_log: %w", err)
 	}
 	return nil
+}
+
+// BulkUpsertMemories inserts or updates up to MaxBulkItems memories.
+// Each item is processed independently; a failure on one item does not
+// roll back successful items.
+func (s *Store) BulkUpsertMemories(ctx context.Context, inputs []UpsertInput) (BulkUpsertResult, error) {
+	if len(inputs) > MaxBulkItems {
+		return BulkUpsertResult{}, validationErr(fmt.Sprintf("bulk upsert cannot exceed %d items", MaxBulkItems))
+	}
+	if len(inputs) == 0 {
+		return BulkUpsertResult{}, validationErr("items must be a non-empty array")
+	}
+
+	// Pre-compute embeddings outside the lock.
+	type precomputed struct {
+		embeddingJSON sql.NullString
+		embedded      bool
+	}
+	embeds := make([]precomputed, len(inputs))
+	for i, in := range inputs {
+		titleClean := strings.TrimSpace(in.Title)
+		contentClean := strings.TrimSpace(in.Content)
+		if s.embedder != nil && titleClean != "" && contentClean != "" {
+			embedText := titleClean + "\n\n" + contentClean
+			tagsClean := make([]string, 0, len(in.Tags))
+			for _, t := range in.Tags {
+				if trimmed := strings.TrimSpace(t); trimmed != "" {
+					tagsClean = append(tagsClean, trimmed)
+				}
+			}
+			if len(tagsClean) > 0 {
+				embedText += "\n\n" + strings.Join(tagsClean, " ")
+			}
+			vec, err := s.embedder.Embed(ctx, embedText)
+			if err == nil && len(vec) > 0 {
+				if raw, merr := json.Marshal(vec); merr == nil {
+					embeds[i] = precomputed{
+						embeddingJSON: sql.NullString{String: string(raw), Valid: true},
+						embedded:      true,
+					}
+				}
+			}
+		}
+	}
+
+	results := make([]BulkUpsertItemResult, len(inputs))
+	succeeded := 0
+	failed := 0
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i, in := range inputs {
+		res, created, err := s.bulkUpsertOneLocked(ctx, in, embeds[i].embeddingJSON, embeds[i].embedded)
+		if err != nil {
+			var valErr *ValidationError
+			errMsg := err.Error()
+			if errors.As(err, &valErr) {
+				errMsg = valErr.Message
+			}
+			results[i] = BulkUpsertItemResult{
+				Index:  i,
+				Status: "error",
+				Error:  errMsg,
+			}
+			failed++
+			continue
+		}
+		status := "updated"
+		if created {
+			status = "created"
+		}
+		results[i] = BulkUpsertItemResult{
+			Index:  i,
+			Status: status,
+			ID:     res.ID,
+			Memory: &res,
+		}
+		succeeded++
+	}
+
+	return BulkUpsertResult{
+		Total:     len(inputs),
+		Succeeded: succeeded,
+		Failed:    failed,
+		Results:   results,
+	}, nil
+}
+
+// bulkUpsertOneLocked performs a single upsert within an already-locked store.
+func (s *Store) bulkUpsertOneLocked(ctx context.Context, in UpsertInput, embeddingJSON sql.NullString, embedded bool) (UpsertResult, bool, error) {
+	if !IsValidBucket(in.Bucket) {
+		return UpsertResult{}, false, validationErr("bucket must be 'personal' or 'team'")
+	}
+
+	scopeClean := strings.TrimSpace(in.Scope)
+	if scopeClean == "" {
+		scopeClean = "global"
+	}
+	titleClean := strings.TrimSpace(in.Title)
+	contentClean := strings.TrimSpace(in.Content)
+	if titleClean == "" || contentClean == "" {
+		return UpsertResult{}, false, validationErr("title and content must be non-empty strings")
+	}
+
+	tagsClean := make([]string, 0, len(in.Tags))
+	for _, t := range in.Tags {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			tagsClean = append(tagsClean, trimmed)
+		}
+	}
+
+	harnessClean := strings.TrimSpace(in.SourceHarness)
+	if harnessClean == "" {
+		harnessClean = "unknown"
+	}
+
+	memID := strings.TrimSpace(in.ID)
+	if memID == "" {
+		var err error
+		memID, err = generateID()
+		if err != nil {
+			return UpsertResult{}, false, err
+		}
+	}
+
+	tagsJSONBytes, err := json.Marshal(tagsClean)
+	if err != nil {
+		return UpsertResult{}, false, fmt.Errorf("marshal tags: %w", err)
+	}
+	tagsJSON := string(tagsJSONBytes)
+	tagsText := strings.Join(tagsClean, " ")
+	now := UTCNowISO()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return UpsertResult{}, false, fmt.Errorf("begin upsert tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		existingCreatedAt string
+		existingOcc       int
+		created           bool
+	)
+	err = tx.QueryRowContext(
+		ctx,
+		"SELECT created_at, occurrence_count FROM memories WHERE id = ?",
+		memID,
+	).Scan(&existingCreatedAt, &existingOcc)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		created = true
+	case err != nil:
+		return UpsertResult{}, false, fmt.Errorf("query existing memory: %w", err)
+	}
+
+	var (
+		createdAt       string
+		occurrenceCount int
+	)
+	if created {
+		createdAt = now
+		occurrenceCount = 1
+		_, err = tx.ExecContext(
+			ctx,
+			`INSERT INTO memories (
+				id, bucket, scope, title, content, tags_json,
+				source_harness, embedding_json, occurrence_count,
+				access_count, last_accessed_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)`,
+			memID, in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
+			harnessClean, embeddingJSON, createdAt, now,
+		)
+	} else {
+		createdAt = existingCreatedAt
+		occurrenceCount = existingOcc + 1
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE memories SET
+				bucket = ?,
+				scope = ?,
+				title = ?,
+				content = ?,
+				tags_json = ?,
+				source_harness = ?,
+				embedding_json = ?,
+				occurrence_count = occurrence_count + 1,
+				updated_at = ?
+			WHERE id = ?`,
+			in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
+			harnessClean, embeddingJSON, now, memID,
+		)
+	}
+	if err != nil {
+		return UpsertResult{}, false, fmt.Errorf("write memory row: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
+		return UpsertResult{}, false, fmt.Errorf("delete fts row: %w", err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		"INSERT INTO memories_fts (memory_id, title, content, tags, scope) VALUES (?, ?, ?, ?, ?)",
+		memID, titleClean, contentClean, tagsText, scopeClean,
+	); err != nil {
+		return UpsertResult{}, false, fmt.Errorf("insert fts row: %w", err)
+	}
+
+	if err := logAccessTx(ctx, tx, memID, "upsert", "", harnessClean, now); err != nil {
+		return UpsertResult{}, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return UpsertResult{}, false, fmt.Errorf("commit upsert tx: %w", err)
+	}
+
+	return UpsertResult{
+		ID:              memID,
+		Bucket:          in.Bucket,
+		Scope:           scopeClean,
+		Title:           titleClean,
+		Content:         contentClean,
+		Tags:            tagsClean,
+		SourceHarness:   harnessClean,
+		Embedded:        embedded,
+		OccurrenceCount: occurrenceCount,
+		CreatedAt:       createdAt,
+		UpdatedAt:       now,
+	}, created, nil
+}
+
+// BulkDeleteMemories deletes up to MaxBulkItems memories by ID.
+// Each item is processed independently; a failure on one item does not
+// roll back successful deletes.
+func (s *Store) BulkDeleteMemories(ctx context.Context, ids []string) (BulkDeleteResult, error) {
+	if len(ids) > MaxBulkItems {
+		return BulkDeleteResult{}, validationErr(fmt.Sprintf("bulk delete cannot exceed %d items", MaxBulkItems))
+	}
+	if len(ids) == 0 {
+		return BulkDeleteResult{}, validationErr("ids must be a non-empty array")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	results := make([]BulkDeleteItemResult, len(ids))
+	deleted := 0
+	notFound := 0
+	failed := 0
+
+	for i, rawID := range ids {
+		memID := strings.TrimSpace(rawID)
+		if memID == "" {
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     rawID,
+				Status: "error",
+				Error:  "id must not be empty",
+			}
+			failed++
+			continue
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "error",
+				Error:  err.Error(),
+			}
+			failed++
+			continue
+		}
+
+		res, err := tx.ExecContext(ctx, "DELETE FROM memories WHERE id = ?", memID)
+		if err != nil {
+			_ = tx.Rollback()
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "error",
+				Error:  err.Error(),
+			}
+			failed++
+			continue
+		}
+
+		if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
+			_ = tx.Rollback()
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "error",
+				Error:  err.Error(),
+			}
+			failed++
+			continue
+		}
+
+		affected, err := res.RowsAffected()
+		if err != nil {
+			_ = tx.Rollback()
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "error",
+				Error:  err.Error(),
+			}
+			failed++
+			continue
+		}
+
+		if err := tx.Commit(); err != nil {
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "error",
+				Error:  err.Error(),
+			}
+			failed++
+			continue
+		}
+
+		if affected > 0 {
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "deleted",
+			}
+			deleted++
+		} else {
+			results[i] = BulkDeleteItemResult{
+				Index:  i,
+				ID:     memID,
+				Status: "not_found",
+			}
+			notFound++
+		}
+	}
+
+	return BulkDeleteResult{
+		Total:    len(ids),
+		Deleted:  deleted,
+		NotFound: notFound,
+		Failed:   failed,
+		Results:  results,
+	}, nil
 }

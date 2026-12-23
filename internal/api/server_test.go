@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -509,5 +510,112 @@ func TestEdgeCasesDefaultsRecentAndFTSFallback(t *testing.T) {
 	}, testToken, true)
 	if status != http.StatusBadRequest {
 		t.Fatalf("expected 400 for non-array tags, got %d", status)
+	}
+}
+
+func TestBulkUpsertAndDeleteHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// Bulk create 5 items.
+	items := make([]map[string]any, 5)
+	for i := range items {
+		items[i] = map[string]any{
+			"id":             fmt.Sprintf("bulk-%d", i),
+			"bucket":         "team",
+			"scope":          "test",
+			"title":          fmt.Sprintf("Bulk note %d", i),
+			"content":        fmt.Sprintf("Content for bulk item %d.", i),
+			"tags":           []string{"bulk"},
+			"source_harness": "test",
+		}
+	}
+
+	status, data, _ := env.doJSON(http.MethodPost, "/memories/bulk", map[string]any{
+		"items": items,
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("POST /memories/bulk status=%d want 200, body=%+v", status, data)
+	}
+	if data["total"] != float64(5) || data["succeeded"] != float64(5) || data["failed"] != float64(0) {
+		t.Fatalf("unexpected bulk upsert response: %+v", data)
+	}
+
+	// Check per-item results.
+	results := data["results"].([]any)
+	for i, r := range results {
+		item := r.(map[string]any)
+		if item["status"] != "created" || item["index"] != float64(i) {
+			t.Fatalf("bulk item %d: unexpected result: %+v", i, item)
+		}
+	}
+
+	// Partial failure: mixed valid and invalid.
+	status, data, _ = env.doJSON(http.MethodPost, "/memories/bulk", map[string]any{
+		"items": []map[string]any{
+			{"bucket": "team", "title": "Good", "content": "OK"},
+			{"bucket": "bad_bucket", "title": "Bad", "content": "Fail"},
+			{"bucket": "personal", "title": "Also good", "content": "OK too"},
+		},
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("mixed bulk POST status=%d want 200", status)
+	}
+	if data["succeeded"] != float64(2) || data["failed"] != float64(1) {
+		t.Fatalf("mixed bulk: unexpected counts: %+v", data)
+	}
+	mixedResults := data["results"].([]any)
+	if mixedResults[0].(map[string]any)["status"] != "created" {
+		t.Fatalf("mixed[0] should be created")
+	}
+	if mixedResults[1].(map[string]any)["status"] != "error" {
+		t.Fatalf("mixed[1] should be error")
+	}
+	if mixedResults[2].(map[string]any)["status"] != "created" {
+		t.Fatalf("mixed[2] should be created")
+	}
+
+	// Bulk delete: mix of existing and missing.
+	status, data, _ = env.doJSON(http.MethodDelete, "/memories/bulk", map[string]any{
+		"ids": []string{"bulk-0", "bulk-1", "nonexistent"},
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE /memories/bulk status=%d want 200", status)
+	}
+	if data["deleted"] != float64(2) || data["not_found"] != float64(1) {
+		t.Fatalf("unexpected bulk delete response: %+v", data)
+	}
+
+	// Verify deleted items are gone.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/bulk-0", nil, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted bulk-0, got %d", status)
+	}
+
+	// Empty items array -> 400.
+	status, _, _ = env.doJSON(http.MethodPost, "/memories/bulk", map[string]any{
+		"items": []map[string]any{},
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty items, got %d", status)
+	}
+
+	// Empty ids array -> 400.
+	status, _, _ = env.doJSON(http.MethodDelete, "/memories/bulk", map[string]any{
+		"ids": []string{},
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty ids, got %d", status)
+	}
+
+	// Missing items field -> 400.
+	status, _, _ = env.doJSON(http.MethodPost, "/memories/bulk", map[string]any{}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing items, got %d", status)
+	}
+
+	// Method not allowed.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/bulk", nil, testToken, true)
+	if status != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /memories/bulk, got %d", status)
 	}
 }

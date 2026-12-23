@@ -255,6 +255,48 @@ func Tools() []Tool {
 				"required": []string{"bucket", "title", "content"},
 			},
 		},
+		{
+			Name: "memory_bulk_add",
+			Description: "Store or update up to 500 memories at once. Partial failures do not roll back " +
+				"successful items. Disabled unless the server runs with MEMORY_MCP_ALLOW_WRITE=1 or -allow-write.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"items": map[string]any{
+						"type":        "array",
+						"description": "Array of memory objects to upsert (max 500)",
+						"maxItems":    500,
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"bucket": bucketProp,
+								"scope": map[string]any{
+									"type":        "string",
+									"default":     "global",
+									"description": "Scope such as global, myproject, backend",
+								},
+								"title": map[string]any{
+									"type": "string",
+								},
+								"content": map[string]any{
+									"type": "string",
+								},
+								"tags": map[string]any{
+									"type":  "array",
+									"items": map[string]any{"type": "string"},
+								},
+								"id": map[string]any{
+									"type":        "string",
+									"description": "Existing id to update in place",
+								},
+							},
+							"required": []string{"bucket", "title", "content"},
+						},
+					},
+				},
+				"required": []string{"items"},
+			},
+		},
 	}
 }
 
@@ -444,6 +486,8 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		payload, err, rpcErr = s.callMemoryFetch(ctx, rawArgs)
 	case "memory_add":
 		payload, err, rpcErr = s.callMemoryAdd(ctx, rawArgs)
+	case "memory_bulk_add":
+		payload, err, rpcErr = s.callMemoryBulkAdd(ctx, rawArgs)
 	default:
 		return errorResponse(id, codeInvalidParams, "unknown tool: "+params.Name)
 	}
@@ -735,4 +779,68 @@ func extractErrorDetail(raw []byte) string {
 		return payload.Error
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+type bulkAddArgs struct {
+	Items []addArgs `json:"items"`
+}
+
+func (s *Server) callMemoryBulkAdd(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
+	var args bulkAddArgs
+	if rpcErr := decodeToolArgs(raw, &args); rpcErr != nil {
+		return nil, nil, rpcErr
+	}
+	if !s.cfg.AllowWrite {
+		return nil, newToolError(
+			"memory_bulk_add is disabled: this server is read-only (set MEMORY_MCP_ALLOW_WRITE=1 or pass -allow-write to enable)",
+		), nil
+	}
+	if len(args.Items) == 0 {
+		return nil, newToolError("items must be a non-empty array"), nil
+	}
+	if len(args.Items) > 500 {
+		return nil, newToolError("items cannot exceed 500"), nil
+	}
+
+	items := make([]map[string]any, len(args.Items))
+	for i, item := range args.Items {
+		bucket := strings.TrimSpace(item.Bucket)
+		if bucket == "" {
+			return nil, newToolError("item %d: bucket is required", i), nil
+		}
+		title := strings.TrimSpace(item.Title)
+		if title == "" {
+			return nil, newToolError("item %d: title is required", i), nil
+		}
+		content := strings.TrimSpace(item.Content)
+		if content == "" {
+			return nil, newToolError("item %d: content is required", i), nil
+		}
+		scope := strings.TrimSpace(item.Scope)
+		if scope == "" {
+			scope = "global"
+		}
+		tags := item.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		m := map[string]any{
+			"bucket":         bucket,
+			"scope":          scope,
+			"title":          title,
+			"content":        content,
+			"tags":           tags,
+			"source_harness": s.cfg.Harness,
+		}
+		if id := strings.TrimSpace(item.ID); id != "" {
+			m["id"] = id
+		}
+		items[i] = m
+	}
+
+	body := map[string]any{
+		"items": items,
+	}
+	res, err := s.httpCall(ctx, http.MethodPost, "/memories/bulk", body)
+	return res, err, nil
 }
