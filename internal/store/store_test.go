@@ -702,3 +702,150 @@ func TestSearchSortByImportance(t *testing.T) {
 
 	_ = r1 // suppress unused
 }
+
+func TestImportanceBoostInSearch(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	r1, _, _ := st.UpsertMemory(ctx, UpsertInput{
+		Bucket: "personal", Scope: "notes",
+		Title: "Boost test low", Content: "importance boost test item",
+		SourceHarness: "test",
+	})
+	r2, _, _ := st.UpsertMemory(ctx, UpsertInput{
+		Bucket: "personal", Scope: "notes",
+		Title: "Boost test high", Content: "importance boost test item",
+		SourceHarness: "test",
+	})
+
+	// Heavily access r2 to boost its importance.
+	for i := 0; i < 20; i++ {
+		_, _ = st.GetMemory(ctx, r2.ID, "test")
+	}
+
+	// Search with high importance_boost; the high-importance item should rank first.
+	sr, err := st.Search(ctx, SearchParams{
+		Query: "boost test item", Limit: 10, ImportanceBoost: 10.0,
+	})
+	if err != nil {
+		t.Fatalf("Search with importance_boost: %v", err)
+	}
+	if sr.Count < 2 {
+		t.Fatalf("expected at least 2 results, got %d", sr.Count)
+	}
+	if sr.Results[0].ID != r2.ID {
+		t.Fatalf("expected high-importance memory first with boost, got %s (wanted %s)",
+			sr.Results[0].ID, r2.ID)
+	}
+
+	_ = r1
+}
+
+func TestGetMemoryReturnsUpdatedImportance(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	res, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket: "personal", Scope: "notes",
+		Title: "Importance freshness", Content: "Verify importance not stale after Get",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+
+	mem, err := st.GetMemory(ctx, res.ID, "test")
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+
+	// Returned importance must reflect the incremented access_count.
+	expected := ComputeImportance(1, 1, mem.LastAccessedAt, time.Now().UTC(), DefaultImportanceWeights())
+	if mem.Importance != expected {
+		t.Fatalf("GetMemory stale importance: got %f, expected %f", mem.Importance, expected)
+	}
+}
+
+func TestBatchGetReturnsUpdatedImportance(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	res, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket: "personal", Scope: "notes",
+		Title: "Batch importance freshness", Content: "Verify batch importance not stale",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+
+	batch, err := st.BatchGetMemories(ctx, []string{res.ID}, "test")
+	if err != nil {
+		t.Fatalf("BatchGetMemories: %v", err)
+	}
+	if batch.Count != 1 {
+		t.Fatalf("expected 1, got %d", batch.Count)
+	}
+
+	mem := batch.Memories[0]
+	expected := ComputeImportance(1, 1, mem.LastAccessedAt, time.Now().UTC(), DefaultImportanceWeights())
+	if mem.Importance != expected {
+		t.Fatalf("BatchGetMemories stale importance: got %f, expected %f", mem.Importance, expected)
+	}
+}
+
+func TestAnalyticsNamespaceFiltering(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	r1, _, _ := st.UpsertMemory(ctx, UpsertInput{
+		Bucket: "personal", Namespace: "ns1", Scope: "notes",
+		Title: "NS1", Content: "Namespace one", SourceHarness: "test",
+	})
+	r2, _, _ := st.UpsertMemory(ctx, UpsertInput{
+		Bucket: "personal", Namespace: "ns2", Scope: "notes",
+		Title: "NS2", Content: "Namespace two", SourceHarness: "test",
+	})
+
+	for i := 0; i < 3; i++ {
+		_, _ = st.GetMemory(ctx, r1.ID, "test")
+	}
+	_, _ = st.GetMemory(ctx, r2.ID, "test")
+
+	analytics, err := st.Analytics(ctx, AnalyticsParams{Namespace: "ns1", Limit: 10})
+	if err != nil {
+		t.Fatalf("Analytics ns1: %v", err)
+	}
+	if analytics.TotalMemories != 1 {
+		t.Fatalf("expected 1 memory for ns1, got %d", analytics.TotalMemories)
+	}
+	// 1 upsert access + 3 get accesses = 4 total for ns1.
+	if analytics.TotalAccesses != 4 {
+		t.Fatalf("expected 4 accesses for ns1, got %d", analytics.TotalAccesses)
+	}
+
+	all, err := st.Analytics(ctx, AnalyticsParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("Analytics all: %v", err)
+	}
+	// ns1: 1 upsert + 3 get = 4; ns2: 1 upsert + 1 get = 2; total = 6.
+	if all.TotalAccesses != 6 {
+		t.Fatalf("expected 6 total accesses, got %d", all.TotalAccesses)
+	}
+}

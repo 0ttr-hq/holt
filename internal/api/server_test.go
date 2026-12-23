@@ -511,3 +511,142 @@ func TestEdgeCasesDefaultsRecentAndFTSFallback(t *testing.T) {
 		t.Fatalf("expected 400 for non-array tags, got %d", status)
 	}
 }
+
+func TestImportanceBoostValidationHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// Inf should return 400.
+	status, _, _ := env.doJSON(http.MethodGet, "/memories/search?q=test&importance_boost=Inf", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for importance_boost=Inf, got %d", status)
+	}
+
+	// +Inf should also return 400.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=test&importance_boost=+Inf", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for importance_boost=+Inf, got %d", status)
+	}
+
+	// NaN should return 400.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=test&importance_boost=NaN", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for importance_boost=NaN, got %d", status)
+	}
+
+	// Negative should return 400.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=test&importance_boost=-1", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for importance_boost=-1, got %d", status)
+	}
+
+	// Non-numeric should return 400.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=test&importance_boost=abc", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for importance_boost=abc, got %d", status)
+	}
+
+	// Valid value should return 200.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=test&importance_boost=1.5", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for importance_boost=1.5, got %d", status)
+	}
+}
+
+func TestNamespaceFilteringHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	status, _, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "personal", "namespace": "ns-a", "title": "NS-A mem",
+		"content": "Namespace A content for filtering", "source_harness": "test",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", status)
+	}
+
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "personal", "namespace": "ns-b", "title": "NS-B mem",
+		"content": "Namespace B content for filtering", "source_harness": "test",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", status)
+	}
+
+	// Search with namespace filter.
+	status, body, _ := env.doJSON(http.MethodGet, "/memories/search?namespace=ns-a", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	if body["count"] != float64(1) {
+		t.Fatalf("expected 1 result for namespace=ns-a, got %v", body["count"])
+	}
+
+	// Index with namespace filter.
+	status, body, _ = env.doJSON(http.MethodGet, "/memories/index?namespace=ns-b", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	if body["total"] != float64(1) {
+		t.Fatalf("expected 1 item for namespace=ns-b index, got %v", body["total"])
+	}
+
+	// Analytics with namespace filter.
+	status, body, _ = env.doJSON(http.MethodGet, "/analytics?namespace=ns-a", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	if body["total_memories"] != float64(1) {
+		t.Fatalf("expected 1 memory for ns-a analytics, got %v", body["total_memories"])
+	}
+}
+
+func TestImportanceInHTTPResponses(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// Create a memory.
+	status, created, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "personal", "title": "Importance API test",
+		"content": "Check importance appears in HTTP responses", "source_harness": "test",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", status)
+	}
+	id := created["id"].(string)
+	if _, ok := created["importance"]; !ok {
+		t.Fatalf("importance missing from upsert response")
+	}
+
+	// GET single memory should include importance.
+	status, mem, _ := env.doJSON(http.MethodGet, "/memories/"+id, nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	if _, ok := mem["importance"]; !ok {
+		t.Fatalf("importance missing from get response")
+	}
+	if mem["importance"].(float64) <= 0 {
+		t.Fatalf("expected positive importance after access, got %v", mem["importance"])
+	}
+
+	// Search results should include importance.
+	status, searchRes, _ := env.doJSON(http.MethodGet, "/memories/search", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	results := searchRes["results"].([]any)
+	if len(results) == 0 {
+		t.Fatalf("expected search results")
+	}
+	result := results[0].(map[string]any)
+	if _, ok := result["importance"]; !ok {
+		t.Fatalf("importance missing from search result")
+	}
+
+	// Sort by importance should work.
+	status, sortRes, _ := env.doJSON(http.MethodGet, "/memories/search?sort=importance", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for sort=importance, got %d", status)
+	}
+	if sortRes["count"].(float64) < 1 {
+		t.Fatalf("expected at least 1 result with sort=importance")
+	}
+}

@@ -628,6 +628,7 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 
 	mem.AccessCount++
 	mem.LastAccessedAt = &now
+	mem.Importance = ComputeImportance(mem.AccessCount, mem.OccurrenceCount, &now, time.Now().UTC(), DefaultImportanceWeights())
 	return mem, nil
 }
 
@@ -684,6 +685,7 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 		}
 		mem.AccessCount++
 		mem.LastAccessedAt = &now
+		mem.Importance = ComputeImportance(mem.AccessCount, mem.OccurrenceCount, &now, time.Now().UTC(), DefaultImportanceWeights())
 		memories = append(memories, mem)
 	}
 

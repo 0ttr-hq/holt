@@ -125,7 +125,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 		return AnalyticsResponse{}, fmt.Errorf("count analytics memories: %w", err)
 	}
 
-	accessJoin, accessWhere, accessParams := buildAccessFilter(bucket, scope, since)
+	accessJoin, accessWhere, accessParams := buildAccessFilter(bucket, namespace, scope, since)
 	if err := s.db.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM access_log a "+accessJoin+" WHERE 1=1"+accessWhere,
@@ -191,17 +191,21 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 	return resp, nil
 }
 
-func buildAccessFilter(bucket, scope, since string) (string, string, []any) {
+func buildAccessFilter(bucket, namespace, scope, since string) (string, string, []any) {
 	var (
 		join    string
 		clauses []string
 		params  []any
 	)
-	if bucket != "" || scope != "" {
+	if bucket != "" || namespace != "" || scope != "" {
 		join = "JOIN memories m ON m.id = a.memory_id"
 		if bucket != "" {
 			clauses = append(clauses, "m.bucket = ?")
 			params = append(params, bucket)
+		}
+		if namespace != "" {
+			clauses = append(clauses, "m.namespace = ?")
+			params = append(params, namespace)
 		}
 		if scope != "" {
 			clauses = append(clauses, "m.scope = ?")

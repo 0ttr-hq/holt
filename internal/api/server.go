@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -325,9 +326,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	importanceBoost := 0.0
 	if raw := strings.TrimSpace(q.Get("importance_boost")); raw != "" {
-		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 0 {
-			importanceBoost = v
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || v < 0 || math.IsInf(v, 0) || math.IsNaN(v) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "importance_boost must be a finite non-negative number"})
+			return
 		}
+		importanceBoost = v
 	}
 
 	res, err := s.store.Search(r.Context(), store.SearchParams{
