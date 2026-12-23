@@ -272,6 +272,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 type upsertRequest struct {
 	ID            string   `json:"id"`
 	Bucket        string   `json:"bucket"`
+	Namespace     string   `json:"namespace"`
 	Scope         string   `json:"scope"`
 	Title         string   `json:"title"`
 	Content       string   `json:"content"`
@@ -288,6 +289,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 	res, created, err := s.store.UpsertMemory(r.Context(), store.UpsertInput{
 		ID:            req.ID,
 		Bucket:        req.Bucket,
+		Namespace:     req.Namespace,
 		Scope:         req.Scope,
 		Title:         req.Title,
 		Content:       req.Content,
@@ -321,12 +323,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	importanceBoost := 0.0
+	if raw := strings.TrimSpace(q.Get("importance_boost")); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 0 {
+			importanceBoost = v
+		}
+	}
+
 	res, err := s.store.Search(r.Context(), store.SearchParams{
-		Query:  q.Get("q"),
-		Bucket: q.Get("bucket"),
-		Scope:  q.Get("scope"),
-		Limit:  limit,
-		Caller: strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		Query:            q.Get("q"),
+		Bucket:           q.Get("bucket"),
+		Namespace:        q.Get("namespace"),
+		Scope:            q.Get("scope"),
+		Limit:            limit,
+		Caller:           strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		SortByImportance: strings.TrimSpace(q.Get("sort")) == "importance",
+		ImportanceBoost:  importanceBoost,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -349,12 +361,13 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.store.Index(r.Context(), store.IndexParams{
-		Query:  q.Get("q"),
-		Bucket: q.Get("bucket"),
-		Scope:  q.Get("scope"),
-		Tag:    q.Get("tag"),
-		Limit:  limit,
-		Offset: offset,
+		Query:     q.Get("q"),
+		Bucket:    q.Get("bucket"),
+		Namespace: q.Get("namespace"),
+		Scope:     q.Get("scope"),
+		Tag:       q.Get("tag"),
+		Limit:     limit,
+		Offset:    offset,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -419,10 +432,11 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.store.Analytics(r.Context(), store.AnalyticsParams{
-		Bucket: q.Get("bucket"),
-		Scope:  q.Get("scope"),
-		Since:  q.Get("since"),
-		Limit:  limit,
+		Bucket:    q.Get("bucket"),
+		Namespace: q.Get("namespace"),
+		Scope:     q.Get("scope"),
+		Since:     q.Get("since"),
+		Limit:     limit,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)

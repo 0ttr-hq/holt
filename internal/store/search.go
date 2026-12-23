@@ -52,22 +52,27 @@ func MakeSummary(content string) string {
 
 // SearchParams configures a GET /memories/search query.
 type SearchParams struct {
-	Query  string
-	Bucket string
-	Scope  string
-	Limit  int
-	Caller string
+	Query           string
+	Bucket          string
+	Namespace       string
+	Scope           string
+	Limit           int
+	Caller          string
+	SortByImportance bool
+	ImportanceBoost  float64
 }
 
 // SearchResult is a single scored memory returned by GET /memories/search.
 type SearchResult struct {
 	ID            string   `json:"id"`
 	Bucket        string   `json:"bucket"`
+	Namespace     string   `json:"namespace"`
 	Scope         string   `json:"scope"`
 	Title         string   `json:"title"`
 	Content       string   `json:"content"`
 	Tags          []string `json:"tags"`
 	SourceHarness string   `json:"source_harness"`
+	Importance    float64  `json:"importance"`
 	CreatedAt     string   `json:"created_at"`
 	UpdatedAt     string   `json:"updated_at"`
 	Score         float64  `json:"score"`
@@ -85,18 +90,20 @@ type SearchResponse struct {
 
 // IndexParams configures a Phase 1 GET /memories/index query.
 type IndexParams struct {
-	Query  string
-	Bucket string
-	Scope  string
-	Tag    string
-	Limit  int
-	Offset int
+	Query     string
+	Bucket    string
+	Namespace string
+	Scope     string
+	Tag       string
+	Limit     int
+	Offset    int
 }
 
 // IndexItem is a lightweight memory summary returned by GET /memories/index.
 type IndexItem struct {
 	ID              string   `json:"id"`
 	Bucket          string   `json:"bucket"`
+	Namespace       string   `json:"namespace"`
 	Scope           string   `json:"scope"`
 	Title           string   `json:"title"`
 	Tags            []string `json:"tags"`
@@ -104,6 +111,7 @@ type IndexItem struct {
 	SourceHarness   string   `json:"source_harness"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
+	Importance      float64  `json:"importance"`
 	UpdatedAt       string   `json:"updated_at"`
 	Score           *float64 `json:"score,omitempty"`
 }
@@ -126,12 +134,16 @@ type scoredMemory struct {
 	vectorScore float64
 }
 
-func buildWhereClause(bucket, scope string) (string, []any) {
+func buildWhereClause(bucket, namespace, scope string) (string, []any) {
 	var clauses []string
 	var params []any
 	if bucket != "" {
 		clauses = append(clauses, "m.bucket = ?")
 		params = append(params, bucket)
+	}
+	if namespace != "" {
+		clauses = append(clauses, "m.namespace = ?")
+		params = append(params, namespace)
 	}
 	if scope != "" {
 		clauses = append(clauses, "m.scope = ?")
@@ -164,6 +176,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		return SearchResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
 	scope := strings.TrimSpace(p.Scope)
+	namespace := strings.TrimSpace(p.Namespace)
 	limit := p.Limit
 	if limit < 1 {
 		limit = 1
@@ -171,15 +184,20 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		limit = 100
 	}
 	qClean := strings.TrimSpace(p.Query)
+	importanceBoost := p.ImportanceBoost
 
 	if qClean == "" {
-		whereSQL, whereParams := buildWhereClause(bucket, scope)
-		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+		whereSQL, whereParams := buildWhereClause(bucket, namespace, scope)
+		orderBy := "m.updated_at DESC"
+		if p.SortByImportance {
+			orderBy = "m.importance DESC, m.updated_at DESC"
+		}
+		sqlQuery := `SELECT m.id, m.bucket, m.namespace, m.scope, m.title, m.content, m.tags_json,
 		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at
+		                    m.importance, m.last_accessed_at, m.created_at, m.updated_at
 		             FROM memories m
 		             WHERE 1=1` + whereSQL + `
-		             ORDER BY m.updated_at DESC
+		             ORDER BY ` + orderBy + `
 		             LIMIT ?`
 		args := append(append([]any{}, whereParams...), limit)
 
@@ -213,11 +231,13 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			results = append(results, SearchResult{
 				ID:            m.ID,
 				Bucket:        m.Bucket,
+				Namespace:     m.Namespace,
 				Scope:         m.Scope,
 				Title:         m.Title,
 				Content:       m.Content,
 				Tags:          m.Tags,
 				SourceHarness: m.SourceHarness,
+				Importance:    m.Importance,
 				CreatedAt:     m.CreatedAt,
 				UpdatedAt:     m.UpdatedAt,
 				Score:         0,
@@ -242,9 +262,35 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if ftsLimit < 50 {
 		ftsLimit = 50
 	}
-	mode, scored, err := s.rankMemories(ctx, qClean, bucket, scope, "", ftsLimit)
+	mode, scored, err := s.rankMemories(ctx, qClean, bucket, namespace, scope, "", ftsLimit)
 	if err != nil {
 		return SearchResponse{}, err
+	}
+
+	// Apply importance boost if configured.
+	if importanceBoost > 0 {
+		for i := range scored {
+			scored[i].combined += importanceBoost * scored[i].memory.Importance
+		}
+		sort.Slice(scored, func(i, j int) bool {
+			if scored[i].combined != scored[j].combined {
+				return scored[i].combined > scored[j].combined
+			}
+			if scored[i].memory.UpdatedAt != scored[j].memory.UpdatedAt {
+				return scored[i].memory.UpdatedAt > scored[j].memory.UpdatedAt
+			}
+			return scored[i].memory.ID < scored[j].memory.ID
+		})
+	}
+
+	// If sort_by_importance, re-sort by importance descending.
+	if p.SortByImportance {
+		sort.Slice(scored, func(i, j int) bool {
+			if scored[i].memory.Importance != scored[j].memory.Importance {
+				return scored[i].memory.Importance > scored[j].memory.Importance
+			}
+			return scored[i].combined > scored[j].combined
+		})
 	}
 
 	if len(scored) > limit {
@@ -259,11 +305,13 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		results = append(results, SearchResult{
 			ID:            m.ID,
 			Bucket:        m.Bucket,
+			Namespace:     m.Namespace,
 			Scope:         m.Scope,
 			Title:         m.Title,
 			Content:       m.Content,
 			Tags:          m.Tags,
 			SourceHarness: m.SourceHarness,
+			Importance:    m.Importance,
 			CreatedAt:     m.CreatedAt,
 			UpdatedAt:     m.UpdatedAt,
 			Score:         round6(entry.combined),
@@ -291,6 +339,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 		return IndexResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
 	scope := strings.TrimSpace(p.Scope)
+	namespace := strings.TrimSpace(p.Namespace)
 	tag := strings.TrimSpace(p.Tag)
 	limit := p.Limit
 	if limit < 1 {
@@ -305,10 +354,10 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	qClean := strings.TrimSpace(p.Query)
 
 	if qClean == "" {
-		whereSQL, whereParams := buildWhereClause(bucket, scope)
-		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+		whereSQL, whereParams := buildWhereClause(bucket, namespace, scope)
+		sqlQuery := `SELECT m.id, m.bucket, m.namespace, m.scope, m.title, m.content, m.tags_json,
 		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at
+		                    m.importance, m.last_accessed_at, m.created_at, m.updated_at
 		             FROM memories m
 		             WHERE 1=1` + whereSQL + `
 		             ORDER BY m.updated_at DESC`
@@ -346,6 +395,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			items = append(items, IndexItem{
 				ID:              m.ID,
 				Bucket:          m.Bucket,
+				Namespace:       m.Namespace,
 				Scope:           m.Scope,
 				Title:           m.Title,
 				Tags:            m.Tags,
@@ -353,6 +403,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 				SourceHarness:   m.SourceHarness,
 				OccurrenceCount: m.OccurrenceCount,
 				AccessCount:     m.AccessCount,
+				Importance:      m.Importance,
 				UpdatedAt:       m.UpdatedAt,
 			})
 		}
@@ -371,7 +422,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if ftsLimit < 200 {
 		ftsLimit = 200
 	}
-	mode, scored, err := s.rankMemories(ctx, qClean, bucket, scope, tag, ftsLimit)
+	mode, scored, err := s.rankMemories(ctx, qClean, bucket, namespace, scope, tag, ftsLimit)
 	if err != nil {
 		return IndexResponse{}, err
 	}
@@ -385,6 +436,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 		items = append(items, IndexItem{
 			ID:              m.ID,
 			Bucket:          m.Bucket,
+			Namespace:       m.Namespace,
 			Scope:           m.Scope,
 			Title:           m.Title,
 			Tags:            m.Tags,
@@ -392,6 +444,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			SourceHarness:   m.SourceHarness,
 			OccurrenceCount: m.OccurrenceCount,
 			AccessCount:     m.AccessCount,
+			Importance:      m.Importance,
 			UpdatedAt:       m.UpdatedAt,
 			Score:           &scoreVal,
 		})
@@ -420,7 +473,7 @@ func sliceWindow[T any](items []T, offset, limit int) []T {
 
 func (s *Store) rankMemories(
 	ctx context.Context,
-	query, bucket, scope, tag string,
+	query, bucket, namespace, scope, tag string,
 	ftsLimit int,
 ) (string, []scoredMemory, error) {
 	var queryVec []float64
@@ -432,7 +485,7 @@ func (s *Store) rankMemories(
 	}
 
 	ftsQuery := BuildFTSQuery(query)
-	whereSQL, whereParams := buildWhereClause(bucket, scope)
+	whereSQL, whereParams := buildWhereClause(bucket, namespace, scope)
 
 	ftsScores := make(map[string]float64)
 	vectorScores := make(map[string]float64)
@@ -440,9 +493,9 @@ func (s *Store) rankMemories(
 
 	s.mu.RLock()
 	if ftsQuery != "" {
-		ftsSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+		ftsSQL := `SELECT m.id, m.bucket, m.namespace, m.scope, m.title, m.content, m.tags_json,
 		                  m.source_harness, m.occurrence_count, m.access_count,
-		                  m.last_accessed_at, m.created_at, m.updated_at,
+		                  m.importance, m.last_accessed_at, m.created_at, m.updated_at,
 		                  bm25(memories_fts) AS bm25_rank
 		           FROM memories_fts
 		           JOIN memories m ON m.id = memories_fts.memory_id
@@ -467,9 +520,9 @@ func (s *Store) rankMemories(
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
-				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
+				&m.ID, &m.Bucket, &m.Namespace, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &bm25Rank,
+				&m.Importance, &lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
 				s.mu.RUnlock()
@@ -499,9 +552,9 @@ func (s *Store) rankMemories(
 	}
 
 	if len(queryVec) > 0 {
-		vecSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+		vecSQL := `SELECT m.id, m.bucket, m.namespace, m.scope, m.title, m.content, m.tags_json,
 		                  m.source_harness, m.occurrence_count, m.access_count,
-		                  m.last_accessed_at, m.created_at, m.updated_at,
+		                  m.importance, m.last_accessed_at, m.created_at, m.updated_at,
 		                  m.embedding_json
 		           FROM memories m
 		           WHERE m.embedding_json IS NOT NULL` + whereSQL
@@ -519,9 +572,9 @@ func (s *Store) rankMemories(
 				embJSON        sql.NullString
 			)
 			if err := rows.Scan(
-				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
+				&m.ID, &m.Bucket, &m.Namespace, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
+				&m.Importance, &lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
 			); err != nil {
 				_ = rows.Close()
 				s.mu.RUnlock()

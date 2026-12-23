@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,7 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
@@ -60,10 +61,49 @@ func generateID() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
+// ImportanceWeights configures the composite importance scoring formula.
+type ImportanceWeights struct {
+	AccessCount     float64 `json:"access_count"`
+	OccurrenceCount float64 `json:"occurrence_count"`
+	RecencyDays     float64 `json:"recency_days"`
+}
+
+// DefaultImportanceWeights returns the default importance scoring weights.
+func DefaultImportanceWeights() ImportanceWeights {
+	return ImportanceWeights{
+		AccessCount:     0.4,
+		OccurrenceCount: 0.3,
+		RecencyDays:     0.3,
+	}
+}
+
+// ComputeImportance calculates a composite importance score for a memory.
+// The formula is: w_access * log(1+access_count) + w_occ * log(1+occurrence_count) + w_recency * recency_decay
+// where recency_decay = 1 / (1 + days_since_last_access / 30).
+func ComputeImportance(accessCount, occurrenceCount int, lastAccessedAt *string, now time.Time, w ImportanceWeights) float64 {
+	accessComponent := w.AccessCount * math.Log(1+float64(accessCount))
+	occComponent := w.OccurrenceCount * math.Log(1+float64(occurrenceCount))
+
+	var recencyDecay float64
+	if lastAccessedAt != nil && *lastAccessedAt != "" {
+		if t, err := time.Parse(time.RFC3339, *lastAccessedAt); err == nil {
+			daysSince := now.Sub(t).Hours() / 24.0
+			if daysSince < 0 {
+				daysSince = 0
+			}
+			recencyDecay = 1.0 / (1.0 + daysSince/30.0)
+		}
+	}
+	recencyComponent := w.RecencyDays * recencyDecay
+
+	return math.Round((accessComponent+occComponent+recencyComponent)*1e6) / 1e6
+}
+
 // Memory represents a full stored memory record.
 type Memory struct {
 	ID              string   `json:"id"`
 	Bucket          string   `json:"bucket"`
+	Namespace       string   `json:"namespace"`
 	Scope           string   `json:"scope"`
 	Title           string   `json:"title"`
 	Content         string   `json:"content"`
@@ -71,6 +111,7 @@ type Memory struct {
 	SourceHarness   string   `json:"source_harness"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
+	Importance      float64  `json:"importance"`
 	LastAccessedAt  *string  `json:"last_accessed_at"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
@@ -80,6 +121,7 @@ type Memory struct {
 type UpsertInput struct {
 	ID            string
 	Bucket        string
+	Namespace     string
 	Scope         string
 	Title         string
 	Content       string
@@ -91,6 +133,7 @@ type UpsertInput struct {
 type UpsertResult struct {
 	ID              string   `json:"id"`
 	Bucket          string   `json:"bucket"`
+	Namespace       string   `json:"namespace"`
 	Scope           string   `json:"scope"`
 	Title           string   `json:"title"`
 	Content         string   `json:"content"`
@@ -98,6 +141,7 @@ type UpsertResult struct {
 	SourceHarness   string   `json:"source_harness"`
 	Embedded        bool     `json:"embedded"`
 	OccurrenceCount int      `json:"occurrence_count"`
+	Importance      float64  `json:"importance"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
 }
@@ -182,6 +226,7 @@ func (s *Store) initSchema() error {
 		`CREATE TABLE IF NOT EXISTS memories (
 			id TEXT PRIMARY KEY,
 			bucket TEXT NOT NULL CHECK (bucket IN ('personal', 'team')),
+			namespace TEXT NOT NULL DEFAULT 'default',
 			scope TEXT NOT NULL,
 			title TEXT NOT NULL,
 			content TEXT NOT NULL,
@@ -190,6 +235,7 @@ func (s *Store) initSchema() error {
 			embedding_json TEXT,
 			occurrence_count INTEGER NOT NULL DEFAULT 1,
 			access_count INTEGER NOT NULL DEFAULT 0,
+			importance REAL NOT NULL DEFAULT 0,
 			last_accessed_at TEXT,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
@@ -275,6 +321,14 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			column: "last_accessed_at",
 			stmt:   "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT",
 		},
+		{
+			column: "namespace",
+			stmt:   "ALTER TABLE memories ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'",
+		},
+		{
+			column: "importance",
+			stmt:   "ALTER TABLE memories ADD COLUMN importance REAL NOT NULL DEFAULT 0",
+		},
 	}
 
 	for _, m := range migrations {
@@ -284,6 +338,18 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			}
 		}
 	}
+
+	// Ensure indexes exist for newly added columns (safe to run on every startup).
+	idxDDL := []string{
+		`CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace)`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_importance ON memories(importance DESC)`,
+	}
+	for _, stmt := range idxDDL {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("create migration index: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -357,6 +423,11 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		harnessClean = "unknown"
 	}
 
+	nsClean := strings.TrimSpace(in.Namespace)
+	if nsClean == "" {
+		nsClean = "default"
+	}
+
 	memID := strings.TrimSpace(in.ID)
 	if memID == "" {
 		var err error
@@ -422,19 +493,21 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	var (
 		createdAt       string
 		occurrenceCount int
+		importance      float64
 	)
 	if created {
 		createdAt = now
 		occurrenceCount = 1
+		importance = ComputeImportance(0, 1, nil, time.Now().UTC(), DefaultImportanceWeights())
 		_, err = tx.ExecContext(
 			ctx,
 			`INSERT INTO memories (
-				id, bucket, scope, title, content, tags_json,
+				id, bucket, namespace, scope, title, content, tags_json,
 				source_harness, embedding_json, occurrence_count,
-				access_count, last_accessed_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)`,
-			memID, in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, createdAt, now,
+				access_count, importance, last_accessed_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, NULL, ?, ?)`,
+			memID, in.Bucket, nsClean, scopeClean, titleClean, contentClean, tagsJSON,
+			harnessClean, embeddingJSON, importance, createdAt, now,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -443,6 +516,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			ctx,
 			`UPDATE memories SET
 				bucket = ?,
+				namespace = ?,
 				scope = ?,
 				title = ?,
 				content = ?,
@@ -452,9 +526,23 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				occurrence_count = occurrence_count + 1,
 				updated_at = ?
 			WHERE id = ?`,
-			in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
+			in.Bucket, nsClean, scopeClean, titleClean, contentClean, tagsJSON,
 			harnessClean, embeddingJSON, now, memID,
 		)
+		if err == nil {
+			// Recompute importance with updated occurrence_count.
+			var accCount int
+			var lastAcc sql.NullString
+			_ = tx.QueryRowContext(ctx,
+				"SELECT access_count, last_accessed_at FROM memories WHERE id = ?", memID,
+			).Scan(&accCount, &lastAcc)
+			var lastAccPtr *string
+			if lastAcc.Valid && lastAcc.String != "" {
+				lastAccPtr = &lastAcc.String
+			}
+			importance = ComputeImportance(accCount, occurrenceCount, lastAccPtr, time.Now().UTC(), DefaultImportanceWeights())
+			_, err = tx.ExecContext(ctx, "UPDATE memories SET importance = ? WHERE id = ?", importance, memID)
+		}
 	}
 	if err != nil {
 		return UpsertResult{}, false, fmt.Errorf("write memory row: %w", err)
@@ -482,6 +570,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	return UpsertResult{
 		ID:              memID,
 		Bucket:          in.Bucket,
+		Namespace:       nsClean,
 		Scope:           scopeClean,
 		Title:           titleClean,
 		Content:         contentClean,
@@ -489,6 +578,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		SourceHarness:   harnessClean,
 		Embedded:        embedded,
 		OccurrenceCount: occurrenceCount,
+		Importance:      importance,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
 	}, created, nil
@@ -512,8 +602,8 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at
+		`SELECT id, bucket, namespace, scope, title, content, tags_json, source_harness,
+		        occurrence_count, access_count, importance, last_accessed_at, created_at, updated_at
 		 FROM memories WHERE id = ?`,
 		memID,
 	))
@@ -573,8 +663,8 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 
 		mem, err := scanMemoryRow(tx.QueryRowContext(
 			ctx,
-			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-			        occurrence_count, access_count, last_accessed_at, created_at, updated_at
+			`SELECT id, bucket, namespace, scope, title, content, tags_json, source_harness,
+			        occurrence_count, access_count, importance, last_accessed_at, created_at, updated_at
 			 FROM memories WHERE id = ?`,
 			memID,
 		))
@@ -655,6 +745,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	err := scanner.Scan(
 		&m.ID,
 		&m.Bucket,
+		&m.Namespace,
 		&m.Scope,
 		&m.Title,
 		&m.Content,
@@ -662,6 +753,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&m.SourceHarness,
 		&m.OccurrenceCount,
 		&m.AccessCount,
+		&m.Importance,
 		&lastAccessedAt,
 		&m.CreatedAt,
 		&m.UpdatedAt,
@@ -692,6 +784,18 @@ func touchMemoryAccessTx(ctx context.Context, tx *sql.Tx, memoryID, accessedAt s
 		accessedAt, memoryID,
 	); err != nil {
 		return fmt.Errorf("update memory access_count: %w", err)
+	}
+
+	// Recompute importance score after access.
+	var accCount, occCount int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT access_count, occurrence_count FROM memories WHERE id = ?", memoryID,
+	).Scan(&accCount, &occCount); err != nil {
+		return fmt.Errorf("read counts for importance: %w", err)
+	}
+	importance := ComputeImportance(accCount, occCount, &accessedAt, time.Now().UTC(), DefaultImportanceWeights())
+	if _, err := tx.ExecContext(ctx, "UPDATE memories SET importance = ? WHERE id = ?", importance, memoryID); err != nil {
+		return fmt.Errorf("update importance: %w", err)
 	}
 	return nil
 }

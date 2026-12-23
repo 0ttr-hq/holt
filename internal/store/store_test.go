@@ -428,3 +428,277 @@ func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
 		t.Fatalf("expected %d memories, got cnt=%d err=%v", workers, cnt, err)
 	}
 }
+
+func TestNamespaceFiltering(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Create memories in different namespaces.
+	for _, ns := range []string{"alpha", "clara", "default"} {
+		_, _, err := st.UpsertMemory(ctx, UpsertInput{
+			Bucket:        "personal",
+			Namespace:     ns,
+			Scope:         "notes",
+			Title:         "Note from " + ns,
+			Content:       "This note belongs to namespace " + ns,
+			Tags:          []string{"test"},
+			SourceHarness: "test",
+		})
+		if err != nil {
+			t.Fatalf("UpsertMemory ns=%s: %v", ns, err)
+		}
+	}
+
+	// Search without namespace filter: should return all 3.
+	res, err := st.Search(ctx, SearchParams{Query: "namespace", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search all: %v", err)
+	}
+	if res.Count != 3 {
+		t.Fatalf("expected 3 results without namespace filter, got %d", res.Count)
+	}
+
+	// Search with namespace filter: should return only 1.
+	res, err = st.Search(ctx, SearchParams{Query: "namespace", Namespace: "clara", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search ns=clara: %v", err)
+	}
+	if res.Count != 1 {
+		t.Fatalf("expected 1 result for namespace=clara, got %d", res.Count)
+	}
+	if res.Results[0].Namespace != "clara" {
+		t.Fatalf("expected namespace=clara, got %q", res.Results[0].Namespace)
+	}
+
+	// Index without namespace filter: should return all 3.
+	idx, err := st.Index(ctx, IndexParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("Index all: %v", err)
+	}
+	if idx.Total != 3 {
+		t.Fatalf("expected 3 total in index without namespace filter, got %d", idx.Total)
+	}
+
+	// Index with namespace filter: should return only 1.
+	idx, err = st.Index(ctx, IndexParams{Namespace: "alpha", Limit: 10})
+	if err != nil {
+		t.Fatalf("Index ns=alpha: %v", err)
+	}
+	if idx.Total != 1 {
+		t.Fatalf("expected 1 total for namespace=alpha, got %d", idx.Total)
+	}
+	if idx.Items[0].Namespace != "alpha" {
+		t.Fatalf("expected namespace=alpha, got %q", idx.Items[0].Namespace)
+	}
+}
+
+func TestNamespaceDefaultValue(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Upsert without namespace should default to "default".
+	res, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "personal",
+		Scope:         "notes",
+		Title:         "No namespace set",
+		Content:       "Should default to default namespace",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+	if res.Namespace != "default" {
+		t.Fatalf("expected namespace=default, got %q", res.Namespace)
+	}
+
+	mem, err := st.GetMemory(ctx, res.ID, "test")
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+	if mem.Namespace != "default" {
+		t.Fatalf("expected namespace=default from get, got %q", mem.Namespace)
+	}
+}
+
+func TestImportanceComputation(t *testing.T) {
+	now := time.Now().UTC()
+	w := DefaultImportanceWeights()
+
+	// Freshly created memory: access_count=0, occurrence_count=1, never accessed.
+	imp0 := ComputeImportance(0, 1, nil, now, w)
+	if imp0 <= 0 {
+		t.Fatalf("expected positive importance for new memory, got %f", imp0)
+	}
+
+	// Memory accessed recently: should have higher importance.
+	recent := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	impRecent := ComputeImportance(5, 3, &recent, now, w)
+
+	// Memory accessed long ago: should have lower importance.
+	old := now.Add(-90 * 24 * time.Hour).Format(time.RFC3339)
+	impOld := ComputeImportance(5, 3, &old, now, w)
+
+	if impRecent <= impOld {
+		t.Fatalf("expected recently accessed > old accessed: recent=%f old=%f", impRecent, impOld)
+	}
+
+	// Higher access count: should have higher importance.
+	impHigh := ComputeImportance(100, 1, &recent, now, w)
+	impLow := ComputeImportance(1, 1, &recent, now, w)
+	if impHigh <= impLow {
+		t.Fatalf("expected high access > low access: high=%f low=%f", impHigh, impLow)
+	}
+}
+
+func TestImportanceInAPIResponses(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	res, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "personal",
+		Scope:         "notes",
+		Title:         "Test importance",
+		Content:       "Check that importance appears in responses",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+	if res.Importance <= 0 {
+		t.Fatalf("expected positive importance in upsert result, got %f", res.Importance)
+	}
+
+	mem, err := st.GetMemory(ctx, res.ID, "test")
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+	if mem.Importance <= 0 {
+		t.Fatalf("expected positive importance in get result, got %f", mem.Importance)
+	}
+
+	// Search should include importance.
+	sr, err := st.Search(ctx, SearchParams{Query: "importance", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if sr.Count != 1 {
+		t.Fatalf("expected 1 search result, got %d", sr.Count)
+	}
+	if sr.Results[0].Importance <= 0 {
+		t.Fatalf("expected positive importance in search result, got %f", sr.Results[0].Importance)
+	}
+
+	// Index should include importance.
+	ir, err := st.Index(ctx, IndexParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+	if ir.Items[0].Importance <= 0 {
+		t.Fatalf("expected positive importance in index item, got %f", ir.Items[0].Importance)
+	}
+}
+
+func TestImportanceRecomputedOnAccess(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	res, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "personal",
+		Scope:         "notes",
+		Title:         "Track importance changes",
+		Content:       "Importance should increase on access",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+	initialImportance := res.Importance
+
+	// Access it several times to increase importance.
+	for i := 0; i < 5; i++ {
+		_, err = st.GetMemory(ctx, res.ID, "test")
+		if err != nil {
+			t.Fatalf("GetMemory #%d: %v", i, err)
+		}
+	}
+
+	mem, err := st.GetMemory(ctx, res.ID, "test")
+	if err != nil {
+		t.Fatalf("GetMemory final: %v", err)
+	}
+	if mem.Importance <= initialImportance {
+		t.Fatalf("expected importance to increase after access: initial=%f final=%f", initialImportance, mem.Importance)
+	}
+}
+
+func TestSearchSortByImportance(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Create two memories with different importance.
+	r1, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "personal",
+		Scope:         "notes",
+		Title:         "Low importance item",
+		Content:       "This item has low importance for sorting test",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory 1: %v", err)
+	}
+
+	r2, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "personal",
+		Scope:         "notes",
+		Title:         "High importance item",
+		Content:       "This item has high importance for sorting test",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory 2: %v", err)
+	}
+
+	// Access the second memory many times to boost its importance.
+	for i := 0; i < 20; i++ {
+		_, _ = st.GetMemory(ctx, r2.ID, "test")
+	}
+
+	// Sort by importance: the high-access memory should be first.
+	sr, err := st.Search(ctx, SearchParams{
+		Query:            "importance sorting test",
+		Limit:            10,
+		SortByImportance: true,
+	})
+	if err != nil {
+		t.Fatalf("Search sort=importance: %v", err)
+	}
+	if sr.Count < 2 {
+		t.Fatalf("expected at least 2 results, got %d", sr.Count)
+	}
+	if sr.Results[0].ID != r2.ID {
+		t.Fatalf("expected high-access memory first when sort=importance, got ID=%s (wanted %s). imp[0]=%f imp[1]=%f",
+			sr.Results[0].ID, r2.ID, sr.Results[0].Importance, sr.Results[1].Importance)
+	}
+
+	_ = r1 // suppress unused
+}

@@ -139,6 +139,10 @@ func Tools() []Tool {
 		"type":        "string",
 		"description": "Scope such as global, myproject, backend",
 	}
+	namespaceProp := map[string]any{
+		"type":        "string",
+		"description": "Namespace for agent/project isolation (default: 'default')",
+	}
 	return []Tool{
 		{
 			Name:        "memory_search",
@@ -150,8 +154,21 @@ func Tools() []Tool {
 						"type":        "string",
 						"description": "Search text",
 					},
-					"bucket": bucketProp,
-					"scope":  scopeProp,
+					"bucket":    bucketProp,
+					"namespace": namespaceProp,
+					"scope":     scopeProp,
+					"sort": map[string]any{
+						"type":        "string",
+						"enum":        []string{"relevance", "importance"},
+						"default":     "relevance",
+						"description": "Sort order: relevance (default) or importance",
+					},
+					"importance_boost": map[string]any{
+						"type":        "number",
+						"minimum":     0,
+						"default":     0,
+						"description": "Weight to boost search ranking by importance score (0 = no boost)",
+					},
 					"limit": map[string]any{
 						"type":    "integer",
 						"minimum": 1,
@@ -168,8 +185,9 @@ func Tools() []Tool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"bucket": bucketProp,
-					"scope":  scopeProp,
+					"bucket":    bucketProp,
+					"namespace": namespaceProp,
+					"scope":     scopeProp,
 					"limit": map[string]any{
 						"type":    "integer",
 						"minimum": 1,
@@ -189,8 +207,9 @@ func Tools() []Tool {
 						"type":        "string",
 						"description": "Optional search text",
 					},
-					"bucket": bucketProp,
-					"scope":  scopeProp,
+					"bucket":    bucketProp,
+					"namespace": namespaceProp,
+					"scope":     scopeProp,
 					"tag": map[string]any{
 						"type":        "string",
 						"description": "Optional exact tag filter",
@@ -232,6 +251,11 @@ func Tools() []Tool {
 				"type": "object",
 				"properties": map[string]any{
 					"bucket": bucketProp,
+					"namespace": map[string]any{
+						"type":        "string",
+						"default":     "default",
+						"description": "Namespace for agent/project isolation",
+					},
 					"scope": map[string]any{
 						"type":        "string",
 						"default":     "global",
@@ -473,10 +497,13 @@ func decodeToolArgs(raw json.RawMessage, dst any) *RPCError {
 }
 
 type searchArgs struct {
-	Query  string `json:"query"`
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Limit  *int   `json:"limit"`
+	Query           string  `json:"query"`
+	Bucket          string  `json:"bucket"`
+	Namespace       string  `json:"namespace"`
+	Scope           string  `json:"scope"`
+	Sort            string  `json:"sort"`
+	ImportanceBoost *float64 `json:"importance_boost"`
+	Limit           *int    `json:"limit"`
 }
 
 func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -500,17 +527,27 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 	if b := strings.TrimSpace(args.Bucket); b != "" {
 		q.Set("bucket", b)
 	}
+	if ns := strings.TrimSpace(args.Namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
+	}
+	if strings.TrimSpace(args.Sort) == "importance" {
+		q.Set("sort", "importance")
+	}
+	if args.ImportanceBoost != nil && *args.ImportanceBoost > 0 {
+		q.Set("importance_boost", strconv.FormatFloat(*args.ImportanceBoost, 'f', -1, 64))
 	}
 	res, err := s.httpCall(ctx, http.MethodGet, "/memories/search?"+q.Encode(), nil)
 	return res, err, nil
 }
 
 type listArgs struct {
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Limit  *int   `json:"limit"`
+	Bucket    string `json:"bucket"`
+	Namespace string `json:"namespace"`
+	Scope     string `json:"scope"`
+	Limit     *int   `json:"limit"`
 }
 
 func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -531,6 +568,9 @@ func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, 
 	if b := strings.TrimSpace(args.Bucket); b != "" {
 		q.Set("bucket", b)
 	}
+	if ns := strings.TrimSpace(args.Namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
 	}
@@ -539,12 +579,13 @@ func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, 
 }
 
 type indexArgs struct {
-	Query  string `json:"query"`
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Tag    string `json:"tag"`
-	Limit  *int   `json:"limit"`
-	Offset *int   `json:"offset"`
+	Query     string `json:"query"`
+	Bucket    string `json:"bucket"`
+	Namespace string `json:"namespace"`
+	Scope     string `json:"scope"`
+	Tag       string `json:"tag"`
+	Limit     *int   `json:"limit"`
+	Offset    *int   `json:"offset"`
 }
 
 func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -575,6 +616,9 @@ func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any,
 	if b := strings.TrimSpace(args.Bucket); b != "" {
 		q.Set("bucket", b)
 	}
+	if ns := strings.TrimSpace(args.Namespace); ns != "" {
+		q.Set("namespace", ns)
+	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
 	}
@@ -604,12 +648,13 @@ func (s *Server) callMemoryFetch(ctx context.Context, raw json.RawMessage) (any,
 }
 
 type addArgs struct {
-	Bucket  string   `json:"bucket"`
-	Scope   string   `json:"scope"`
-	Title   string   `json:"title"`
-	Content string   `json:"content"`
-	Tags    []string `json:"tags"`
-	ID      string   `json:"id"`
+	Bucket    string   `json:"bucket"`
+	Namespace string   `json:"namespace"`
+	Scope     string   `json:"scope"`
+	Title     string   `json:"title"`
+	Content   string   `json:"content"`
+	Tags      []string `json:"tags"`
+	ID        string   `json:"id"`
 }
 
 func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -638,12 +683,17 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	if scope == "" {
 		scope = "global"
 	}
+	namespace := strings.TrimSpace(args.Namespace)
+	if namespace == "" {
+		namespace = "default"
+	}
 	tags := args.Tags
 	if tags == nil {
 		tags = []string{}
 	}
 	body := map[string]any{
 		"bucket":         bucket,
+		"namespace":      namespace,
 		"scope":          scope,
 		"title":          title,
 		"content":        content,

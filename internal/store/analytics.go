@@ -9,10 +9,11 @@ import (
 
 // AnalyticsParams configures a GET /analytics request.
 type AnalyticsParams struct {
-	Bucket string
-	Scope  string
-	Since  string
-	Limit  int
+	Bucket    string
+	Namespace string
+	Scope     string
+	Since     string
+	Limit     int
 }
 
 // MemoryMetric summarizes a memory in analytics rankings.
@@ -90,6 +91,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 		return AnalyticsResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
 	scope := strings.TrimSpace(p.Scope)
+	namespace := strings.TrimSpace(p.Namespace)
 	since, err := normalizeSince(p.Since)
 	if err != nil {
 		return AnalyticsResponse{}, err
@@ -101,7 +103,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 		limit = 100
 	}
 
-	whereSQL, whereParams := buildWhereClause(bucket, scope)
+	whereSQL, whereParams := buildWhereClause(bucket, namespace, scope)
 
 	resp := AnalyticsResponse{
 		ByBucket:       make(map[string]int),
@@ -243,9 +245,9 @@ func (s *Store) queryMemoryMetricsLocked(
 	orderSQL string,
 	limit int,
 ) ([]MemoryMetric, error) {
-	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+	sqlQuery := `SELECT m.id, m.bucket, m.namespace, m.scope, m.title, m.content, m.tags_json,
 	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at
+	                    m.importance, m.last_accessed_at, m.created_at, m.updated_at
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + " " + orderSQL + " LIMIT ?"
 	args := append(append([]any{}, whereParams...), limit)
@@ -320,9 +322,9 @@ func (s *Store) queryLoRACandidatesLocked(
 	whereParams []any,
 	limit int,
 ) ([]LoRACandidate, error) {
-	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+	sqlQuery := `SELECT m.id, m.bucket, m.namespace, m.scope, m.title, m.content, m.tags_json,
 	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at
+	                    m.importance, m.last_accessed_at, m.created_at, m.updated_at
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + `
 	             ORDER BY (m.access_count + m.occurrence_count) DESC, m.updated_at DESC
