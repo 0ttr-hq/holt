@@ -12,7 +12,9 @@ Built by [0ttr](https://github.com/0ttr-hq). MIT licensed.
 
 - **Single static binary**: compiles with `CGO_ENABLED=0` and zero CGo dependencies using `modernc.org/sqlite` (BSD-3-Clause) and the Go standard library.
 - **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, and write-gated `memory_add`.
-- **Hybrid search**: combines BM25 full-text ranking and cosine-similarity vector search with a 50/50 weighted score, falling back to FTS5-only when Ollama is unavailable.
+- **Hybrid search & passive dedup**: combines BM25 full-text ranking and cosine-similarity vector search with a 50/50 weighted score, falling back to FTS5-only when Ollama is unavailable. Inline passive deduplication merges new writes whose cosine similarity exceeds `0.92` into the existing memory and increments `occurrence_count`.
+- **Nightly distillation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics, condense verbose entries, resolve contradictions (keeping newer), and synthesize cross-cutting insights, plus decays stale access scores and prunes low-relevance memories.
+- **Event webhooks (`--webhook-url`)**: POSTs JSON events (`create`, `update`, `delete`) asynchronously on memory mutations.
 - **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
 - **Two-phase recall**: lets agents scan lightweight summaries through `GET /memories/index` before fetching full records by ID through `GET /memories/<id>` or `POST /memories/batch`.
 - **LoRA analytics & consolidation (`lora/`)**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, and an `access_log` table exposed via `GET /analytics`, plus a standalone nightly QLoRA training, GGUF export, and deployment suite under [`lora/`](lora/README.md).
@@ -47,6 +49,7 @@ curl -s http://127.0.0.1:8790/healthz
 | `holt serve [flags]` | Run the HTTP memory server |
 | `holt [flags]` | Default alias for `holt serve [flags]` (backwards compatible) |
 | `holt mcp [flags]` | Run the built-in MCP JSON-RPC 2.0 stdio server |
+| `holt distill [flags]` | Run nightly memory consolidation (dedup, LLM distill, decay, prune) |
 | `holt version` | Print `holt 1.0.0` |
 
 ## Configuration
@@ -64,8 +67,36 @@ CLI flags override environment variables:
 | `--embed-model` | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` |
 | `--embed-timeout` | `OLLAMA_EMBED_TIMEOUT` | `5.0` |
 | `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
+| `--webhook-url` | `MEMORY_SERVICE_WEBHOOK_URL` | *(unset, disables webhooks)* |
 
 Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
+
+When `--webhook-url` is set, Holt asynchronously POSTs a JSON event on every memory `create`, `update`, and `delete`:
+
+```json
+{"event": "create", "memory_id": "...", "title": "...", "bucket": "team", "timestamp": "2026-01-01T00:00:00Z"}
+```
+
+### Nightly consolidation (`holt distill`)
+
+Run nightly memory consolidation against a Holt SQLite database:
+
+```bash
+./holt distill --db ~/.memory-service/memory.db --ollama-url http://127.0.0.1:11434 --model qwen3.5:9b --dry-run
+```
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--ollama-url` | `OLLAMA_URL` | `http://127.0.0.1:11434` |
+| `--model` | `HOLT_DISTILL_MODEL` | `qwen3.5:9b` |
+| `--dry-run` | — | `false` |
+| `--db` | `MEMORY_SERVICE_DB` | `~/.memory-service/memory.db` |
+| `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
+| `--format` / `--json` | — | `text` |
+| `--dedup-threshold` | — | `0.85` |
+| `--stale-days` | — | `30` |
+| `--decay-factor` | — | `0.5` |
+| `--prune-threshold` | — | `0.5` |
 
 ### MCP stdio server (`holt mcp`)
 
@@ -260,11 +291,14 @@ python3 -m unittest discover -s lora -v
 ## Architecture
 
 ```
-cmd/holt/main.go          Subcommands (serve, mcp, version), flags, graceful shutdown
+cmd/holt/main.go          Subcommands (serve, mcp, distill, version), flags, graceful shutdown
 internal/
   api/server.go           net/http router, bearer auth, JSON and snapshot handlers
+  api/webhook.go          Asynchronous create/update/delete webhook dispatcher
+  distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
+  distill/llm.go          Ollama /api/chat and /api/generate JSON client
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
-  store/sqlite.go         Pure-Go SQLite store, WAL pragmas, schema migrations, CRUD
+  store/sqlite.go         Pure-Go SQLite store, WAL pragmas, passive dedup, CRUD
   store/search.go         BM25 + cosine 50/50 hybrid search, FTS5 sanitizer, index
   store/analytics.go      access_log telemetry and LoRA candidate aggregation
   sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
