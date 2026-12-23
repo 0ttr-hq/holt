@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 StateDirectory=holt
-# Install the static binary built with: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+# Install the static binary built with: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/holt ./cmd/holt
 # EnvironmentFile holds MEMORY_SERVICE_TOKEN; root-owned, mode 600, never in git.
 EnvironmentFile=/etc/holt/holt.env
 Environment=MEMORY_SERVICE_HOST=127.0.0.1

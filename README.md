@@ -27,16 +27,16 @@ Build the static binary and start the server:
 git clone https://github.com/0ttr-hq/holt.git
 cd holt
 
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/holt ./cmd/holt
 
 export MEMORY_SERVICE_TOKEN="$(openssl rand -base64 32)"
-./holt serve
+./build/holt serve
 ```
 
 Verify the server is healthy:
 
 ```bash
-./holt version
+./build/holt version
 curl -s http://127.0.0.1:8790/healthz
 ```
 
@@ -237,7 +237,7 @@ Holt connects to `http://127.0.0.1:11434/api/embed` by default. If Ollama is unr
 Build the binary and run the idempotent watchdog script from cron or init:
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/holt ./cmd/holt
 sh ensure.sh          # start if not running or unhealthy
 sh ensure.sh restart  # stop and restart
 ```
@@ -261,7 +261,7 @@ python3 -m unittest discover -s lora -v
 
 ```
 cmd/holt/main.go          Subcommands (serve, mcp, version), flags, graceful shutdown
-internal/
+holt/
   api/server.go           net/http router, bearer auth, JSON and snapshot handlers
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
   store/sqlite.go         Pure-Go SQLite store, WAL pragmas, schema migrations, CRUD

@@ -1,11 +1,9 @@
-/holt
-!/holt/
+/build/
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
 dist/
-build/
 .env
 *.db
 *.db-wal

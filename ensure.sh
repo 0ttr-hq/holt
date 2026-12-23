@@ -2,7 +2,7 @@
 # Keep the Holt memory service binary running.
 # Idempotent: exits 0 if already running and healthy on /healthz.
 # Build the binary first with:
-#   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
+#   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/holt ./cmd/holt
 #
 # Usage:
 #   sh ensure.sh          # start if not running or unhealthy
@@ -10,7 +10,7 @@
 set -eu
 
 REPO=${MEMORY_SERVICE_REPO:-$(cd "$(dirname "$0")" && pwd)}
-BIN=${HOLT_BIN:-$REPO/holt}
+BIN=${HOLT_BIN:-$REPO/build/holt}
 HOST=${MEMORY_SERVICE_HOST:-127.0.0.1}
 PORT=${MEMORY_SERVICE_PORT:-8790}
 DB=${MEMORY_SERVICE_DB:-$HOME/.memory-service/memory.db}
@@ -77,7 +77,7 @@ fi
 stop_existing
 
 if [ ! -x "$BIN" ]; then
-  echo "holt binary not found or not executable at $BIN (build with: CGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o holt ./cmd/holt)" >&2
+  echo "holt binary not found or not executable at $BIN (build with: CGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o build/holt ./cmd/holt)" >&2
   exit 1
 fi
 
