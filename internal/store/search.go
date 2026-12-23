@@ -52,12 +52,12 @@ func MakeSummary(content string) string {
 
 // SearchParams configures a GET /memories/search query.
 type SearchParams struct {
-	Query           string
-	Bucket          string
-	Namespace       string
-	Scope           string
-	Limit           int
-	Caller          string
+	Query            string
+	Bucket           string
+	Namespace        string
+	Scope            string
+	Limit            int
+	Caller           string
 	SortByImportance bool
 	ImportanceBoost  float64
 }

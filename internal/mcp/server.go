@@ -497,13 +497,13 @@ func decodeToolArgs(raw json.RawMessage, dst any) *RPCError {
 }
 
 type searchArgs struct {
-	Query           string  `json:"query"`
-	Bucket          string  `json:"bucket"`
-	Namespace       string  `json:"namespace"`
-	Scope           string  `json:"scope"`
-	Sort            string  `json:"sort"`
+	Query           string   `json:"query"`
+	Bucket          string   `json:"bucket"`
+	Namespace       string   `json:"namespace"`
+	Scope           string   `json:"scope"`
+	Sort            string   `json:"sort"`
 	ImportanceBoost *float64 `json:"importance_boost"`
-	Limit           *int    `json:"limit"`
+	Limit           *int     `json:"limit"`
 }
 
 func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {

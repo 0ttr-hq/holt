@@ -68,6 +68,25 @@ func TestCosineSimilarity(t *testing.T) {
 			if math.Abs(got-tc.want) > 1e-9 {
 				t.Fatalf("CosineSimilarity(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
 			}
+			gotPre := CosineSimilarityWithNorms(tc.a, Norm(tc.a), tc.b, Norm(tc.b))
+			if math.Abs(gotPre-tc.want) > 1e-9 {
+				t.Fatalf("CosineSimilarityWithNorms(%v, %v) = %v, want %v", tc.a, tc.b, gotPre, tc.want)
+			}
 		})
+	}
+}
+
+func TestNorm(t *testing.T) {
+	if got := Norm([]float64{3, 4}); math.Abs(got-5.0) > 1e-9 {
+		t.Fatalf("Norm([3,4]) = %v, want 5", got)
+	}
+	if got := Norm(nil); got != 0 {
+		t.Fatalf("Norm(nil) = %v, want 0", got)
+	}
+	if got := Norm([]float64{0, 0}); got != 0 {
+		t.Fatalf("Norm([0,0]) = %v, want 0", got)
+	}
+	if got := Norm([]float64{math.NaN(), 1}); got != 0 {
+		t.Fatalf("Norm([NaN,1]) = %v, want 0", got)
 	}
 }
