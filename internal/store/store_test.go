@@ -580,6 +580,214 @@ func TestDedupDifferentScopeAllowsSameContent(t *testing.T) {
 	}
 }
 
+func TestLegacyDBWithDuplicatesMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-dupes.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+
+	// Create a legacy schema (no content_hash, no occurrence_count columns).
+	legacyDDL := []string{
+		`CREATE TABLE memories (
+			id TEXT PRIMARY KEY,
+			bucket TEXT NOT NULL CHECK (bucket IN ('personal', 'team')),
+			scope TEXT NOT NULL,
+			title TEXT NOT NULL,
+			content TEXT NOT NULL,
+			tags_json TEXT NOT NULL,
+			source_harness TEXT NOT NULL,
+			embedding_json TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, title, content, tags, scope)`,
+		// Insert duplicate rows with identical title+content in the same bucket+scope.
+		`INSERT INTO memories (id, bucket, scope, title, content, tags_json, source_harness, created_at, updated_at)
+		 VALUES ('dup-1', 'team', 'backend', 'WAL mode', 'Enable WAL mode.', '["wal"]', 'cli', '2025-01-01T00:00:00Z', '2025-06-01T00:00:00Z')`,
+		`INSERT INTO memories_fts (memory_id, title, content, tags, scope)
+		 VALUES ('dup-1', 'WAL mode', 'Enable WAL mode.', 'wal', 'backend')`,
+		`INSERT INTO memories (id, bucket, scope, title, content, tags_json, source_harness, created_at, updated_at)
+		 VALUES ('dup-2', 'team', 'backend', 'WAL mode', 'Enable WAL mode.', '["wal"]', 'agent', '2025-02-01T00:00:00Z', '2025-07-01T00:00:00Z')`,
+		`INSERT INTO memories_fts (memory_id, title, content, tags, scope)
+		 VALUES ('dup-2', 'WAL mode', 'Enable WAL mode.', 'wal', 'backend')`,
+		`INSERT INTO memories (id, bucket, scope, title, content, tags_json, source_harness, created_at, updated_at)
+		 VALUES ('dup-3', 'team', 'backend', 'WAL mode', 'Enable WAL mode.', '["wal"]', 'agent', '2025-03-01T00:00:00Z', '2025-08-01T00:00:00Z')`,
+		`INSERT INTO memories_fts (memory_id, title, content, tags, scope)
+		 VALUES ('dup-3', 'WAL mode', 'Enable WAL mode.', 'wal', 'backend')`,
+		// A unique record in a different scope (should survive migration).
+		`INSERT INTO memories (id, bucket, scope, title, content, tags_json, source_harness, created_at, updated_at)
+		 VALUES ('unique-1', 'team', 'docs', 'WAL mode', 'Enable WAL mode.', '["wal"]', 'cli', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z')`,
+		`INSERT INTO memories_fts (memory_id, title, content, tags, scope)
+		 VALUES ('unique-1', 'WAL mode', 'Enable WAL mode.', 'wal', 'docs')`,
+	}
+	for _, stmt := range legacyDDL {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			t.Fatalf("exec legacy ddl: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw legacy db: %v", err)
+	}
+
+	ctx := context.Background()
+	// Open should NOT fail — it must deduplicate before creating the unique index.
+	st, err := Open(dbPath, nil)
+	if err != nil {
+		t.Fatalf("Open with duplicates: %v", err)
+	}
+	defer st.Close()
+
+	// Should have 2 rows total: 1 keeper from the dup group + 1 unique-1.
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected 2 memories after dedup migration, got %d (err=%v)", cnt, err)
+	}
+
+	// The keeper should be dup-1 (earliest created_at) with merged occurrence_count=3.
+	keeper, err := st.GetMemory(ctx, "dup-1", "test")
+	if err != nil {
+		t.Fatalf("GetMemory dup-1: %v", err)
+	}
+	if keeper.OccurrenceCount != 3 {
+		t.Fatalf("expected merged occurrence_count=3, got %d", keeper.OccurrenceCount)
+	}
+	if keeper.ContentHash == "" {
+		t.Fatalf("expected content_hash to be backfilled")
+	}
+
+	// dup-2 and dup-3 should be gone.
+	_, err = st.GetMemory(ctx, "dup-2", "test")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected dup-2 to be deleted, got err=%v", err)
+	}
+	_, err = st.GetMemory(ctx, "dup-3", "test")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected dup-3 to be deleted, got err=%v", err)
+	}
+
+	// unique-1 should still exist.
+	unique, err := st.GetMemory(ctx, "unique-1", "test")
+	if err != nil {
+		t.Fatalf("GetMemory unique-1: %v", err)
+	}
+	if unique.OccurrenceCount != 1 {
+		t.Fatalf("expected unique-1 occurrence_count=1, got %d", unique.OccurrenceCount)
+	}
+
+	// New upserts with same content should dedup normally.
+	res, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "WAL mode",
+		Content:       "Enable WAL mode.",
+		Tags:          []string{"wal"},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("post-migration dedup upsert: %v", err)
+	}
+	if created || !res.Deduplicated || res.OccurrenceCount != 4 {
+		t.Fatalf("expected dedup merge with occ=4, got created=%v dedup=%v occ=%d", created, res.Deduplicated, res.OccurrenceCount)
+	}
+}
+
+func TestExplicitIDHashCollision(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Create a record.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "existing-1",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Some fact",
+		Content:       "Some content here.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+
+	// Try to insert a new row with an explicit ID but same content in same bucket+scope.
+	// This should return a ValidationError, not an internal error from the unique index.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "new-collision",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Some fact",
+		Content:       "Some content here.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err == nil {
+		t.Fatalf("expected error on explicit-ID hash collision, got nil")
+	}
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError, got %T: %v", err, err)
+	}
+	if !strings.Contains(valErr.Message, "collision") {
+		t.Fatalf("expected collision message, got %q", valErr.Message)
+	}
+
+	// Update an existing row's content to match another row — should also be a ValidationError.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "other-1",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Different fact",
+		Content:       "Different content.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("create other-1: %v", err)
+	}
+
+	// Now update other-1 to have the same content as existing-1.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "other-1",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Some fact",
+		Content:       "Some content here.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err == nil {
+		t.Fatalf("expected error on update hash collision, got nil")
+	}
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError on update collision, got %T: %v", err, err)
+	}
+
+	// But updating existing-1 to its own content should be fine (hash matches itself).
+	res, created, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            "existing-1",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Some fact",
+		Content:       "Some content here.",
+		Tags:          []string{"updated"},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("self-update should succeed: %v", err)
+	}
+	if created {
+		t.Fatalf("expected update, got created=true")
+	}
+	if res.OccurrenceCount != 2 {
+		t.Fatalf("expected occurrence_count=2, got %d", res.OccurrenceCount)
+	}
+}
+
 func TestDedupExplicitIDBypassesHashCheck(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(":memory:", nil)

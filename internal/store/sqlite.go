@@ -294,20 +294,28 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 		}
 	}
 
-	// Backfill content_hash for rows that predate the column and create the
-	// partial unique index if it doesn't exist yet.
+	// Backfill content_hash for rows that predate the column, deduplicate
+	// any legacy rows that share the same (bucket, scope, content_hash), and
+	// create the partial unique index — all inside a transaction so a legacy
+	// DB with pre-existing duplicates does not permanently brick Open().
 	if !existing["content_hash"] {
-		rows2, err := s.db.Query("SELECT id, title, content FROM memories WHERE content_hash IS NULL")
+		tx, txErr := s.db.Begin()
+		if txErr != nil {
+			return fmt.Errorf("begin backfill tx: %w", txErr)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		rows2, err := tx.Query("SELECT id, bucket, scope, title, content FROM memories WHERE content_hash IS NULL")
 		if err != nil {
 			return fmt.Errorf("query backfill rows: %w", err)
 		}
 		type backfillRow struct {
-			id, title, content string
+			id, bucket, scope, title, content string
 		}
 		var pending []backfillRow
 		for rows2.Next() {
 			var r backfillRow
-			if err := rows2.Scan(&r.id, &r.title, &r.content); err != nil {
+			if err := rows2.Scan(&r.id, &r.bucket, &r.scope, &r.title, &r.content); err != nil {
 				_ = rows2.Close()
 				return fmt.Errorf("scan backfill row: %w", err)
 			}
@@ -318,11 +326,87 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			return fmt.Errorf("iterate backfill rows: %w", err)
 		}
 		_ = rows2.Close()
+
+		// Set content_hash on every row.
 		for _, r := range pending {
 			h := ContentHash(r.title, r.content)
-			if _, err := s.db.Exec("UPDATE memories SET content_hash = ? WHERE id = ?", h, r.id); err != nil {
+			if _, err := tx.Exec("UPDATE memories SET content_hash = ? WHERE id = ?", h, r.id); err != nil {
 				return fmt.Errorf("backfill content_hash for %s: %w", r.id, err)
 			}
+		}
+
+		// Deduplicate: for each set of rows sharing (bucket, scope, content_hash),
+		// keep the oldest row (MIN id as tiebreaker) and merge occurrence_count
+		// from the duplicates, then delete the extras.
+		dupRows, err := tx.Query(`
+			SELECT bucket, scope, content_hash, COUNT(*) AS cnt
+			FROM memories
+			WHERE content_hash IS NOT NULL
+			GROUP BY bucket, scope, content_hash
+			HAVING cnt > 1`)
+		if err != nil {
+			return fmt.Errorf("query duplicate groups: %w", err)
+		}
+		type dupGroup struct {
+			bucket, scope, hash string
+		}
+		var dups []dupGroup
+		for dupRows.Next() {
+			var g dupGroup
+			var cnt int
+			if err := dupRows.Scan(&g.bucket, &g.scope, &g.hash, &cnt); err != nil {
+				_ = dupRows.Close()
+				return fmt.Errorf("scan duplicate group: %w", err)
+			}
+			dups = append(dups, g)
+		}
+		if err := dupRows.Err(); err != nil {
+			_ = dupRows.Close()
+			return fmt.Errorf("iterate duplicate groups: %w", err)
+		}
+		_ = dupRows.Close()
+
+		for _, g := range dups {
+			// Pick the keeper (earliest created_at, then MIN(id) as tiebreaker).
+			var keeperID string
+			if err := tx.QueryRow(
+				`SELECT id FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ? ORDER BY created_at ASC, id ASC LIMIT 1`,
+				g.bucket, g.scope, g.hash,
+			).Scan(&keeperID); err != nil {
+				return fmt.Errorf("find keeper for dedup group: %w", err)
+			}
+			// Sum occurrence_count from all duplicates to merge into the keeper.
+			var totalOcc int
+			if err := tx.QueryRow(
+				`SELECT COALESCE(SUM(occurrence_count), 0) FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ? AND id != ?`,
+				g.bucket, g.scope, g.hash, keeperID,
+			).Scan(&totalOcc); err != nil {
+				return fmt.Errorf("sum duplicate occurrence_count: %w", err)
+			}
+			if _, err := tx.Exec(
+				`UPDATE memories SET occurrence_count = occurrence_count + ? WHERE id = ?`,
+				totalOcc, keeperID,
+			); err != nil {
+				return fmt.Errorf("merge occurrence_count into keeper: %w", err)
+			}
+			// Delete FTS rows for the duplicates.
+			if _, err := tx.Exec(
+				`DELETE FROM memories_fts WHERE memory_id IN (SELECT id FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ? AND id != ?)`,
+				g.bucket, g.scope, g.hash, keeperID,
+			); err != nil {
+				return fmt.Errorf("delete duplicate fts rows: %w", err)
+			}
+			// Delete the duplicate rows.
+			if _, err := tx.Exec(
+				`DELETE FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ? AND id != ?`,
+				g.bucket, g.scope, g.hash, keeperID,
+			); err != nil {
+				return fmt.Errorf("delete duplicate rows: %w", err)
+			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit backfill tx: %w", err)
 		}
 	}
 
@@ -500,6 +584,21 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				created = true
 			}
 		} else {
+			// Explicit ID for a new row. Check whether another row already
+			// occupies this (bucket, scope, content_hash) slot so we don't
+			// hit the unique index and return HTTP 500.
+			var conflictID string
+			conflictErr := tx.QueryRowContext(
+				ctx,
+				"SELECT id FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ?",
+				in.Bucket, scopeClean, hash,
+			).Scan(&conflictID)
+			if conflictErr == nil {
+				return UpsertResult{}, false, validationErr(
+					fmt.Sprintf("content hash collision: memory %q in the same bucket+scope already has identical content", conflictID))
+			} else if !errors.Is(conflictErr, sql.ErrNoRows) {
+				return UpsertResult{}, false, fmt.Errorf("check hash collision: %w", conflictErr)
+			}
 			created = true
 		}
 	case err != nil:
@@ -524,6 +623,22 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			harnessClean, embeddingJSON, hash, createdAt, now,
 		)
 	} else {
+		// Updating an existing row. If the content (and thus hash) changed,
+		// verify the new hash doesn't collide with a *different* row in the
+		// same (bucket, scope).
+		var conflictID string
+		conflictErr := tx.QueryRowContext(
+			ctx,
+			"SELECT id FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ? AND id != ?",
+			in.Bucket, scopeClean, hash, memID,
+		).Scan(&conflictID)
+		if conflictErr == nil {
+			return UpsertResult{}, false, validationErr(
+				fmt.Sprintf("content hash collision: memory %q in the same bucket+scope already has identical content", conflictID))
+		} else if !errors.Is(conflictErr, sql.ErrNoRows) {
+			return UpsertResult{}, false, fmt.Errorf("check update hash collision: %w", conflictErr)
+		}
+
 		createdAt = existingCreatedAt
 		occurrenceCount = existingOcc + 1
 		_, err = tx.ExecContext(

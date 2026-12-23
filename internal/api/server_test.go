@@ -574,4 +574,17 @@ func TestContentDeduplicationHTTP(t *testing.T) {
 	if got["content_hash"] == nil || got["content_hash"] == "" {
 		t.Fatalf("expected content_hash in GET response: %+v", got)
 	}
+
+	// Explicit-ID insert that collides on hash should return 400, not 500.
+	status, errBody, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id": "collision-id", "bucket": "team", "scope": "docs",
+		"title": "Dedup test", "content": "Same content for dedup testing.",
+		"tags": []string{"test"}, "source_harness": "agent-x",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for explicit-ID hash collision, got %d %+v", status, errBody)
+	}
+	if !strings.Contains(errBody["error"].(string), "collision") {
+		t.Fatalf("expected collision error message, got %+v", errBody)
+	}
 }
