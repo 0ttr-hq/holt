@@ -174,14 +174,15 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 
 	if qClean == "" {
 		whereSQL, whereParams := buildWhereClause(bucket, scope)
+		now := UTCNowISO()
 		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at
+		                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
 		             FROM memories m
-		             WHERE 1=1` + whereSQL + `
+		             WHERE 1=1` + whereSQL + expiryFilter() + `
 		             ORDER BY m.updated_at DESC
 		             LIMIT ?`
-		args := append(append([]any{}, whereParams...), limit)
+		args := append(append([]any{}, whereParams...), now, limit)
 
 		s.mu.RLock()
 		rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
@@ -306,15 +307,17 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 
 	if qClean == "" {
 		whereSQL, whereParams := buildWhereClause(bucket, scope)
+		now := UTCNowISO()
 		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at
+		                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
 		             FROM memories m
-		             WHERE 1=1` + whereSQL + `
+		             WHERE 1=1` + whereSQL + expiryFilter() + `
 		             ORDER BY m.updated_at DESC`
+		args := append(append([]any{}, whereParams...), now)
 
 		s.mu.RLock()
-		rows, err := s.db.QueryContext(ctx, sqlQuery, whereParams...)
+		rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 		if err != nil {
 			s.mu.RUnlock()
 			return IndexResponse{}, fmt.Errorf("query index memories: %w", err)
@@ -433,6 +436,7 @@ func (s *Store) rankMemories(
 
 	ftsQuery := BuildFTSQuery(query)
 	whereSQL, whereParams := buildWhereClause(bucket, scope)
+	now := UTCNowISO()
 
 	ftsScores := make(map[string]float64)
 	vectorScores := make(map[string]float64)
@@ -442,17 +446,17 @@ func (s *Store) rankMemories(
 	if ftsQuery != "" {
 		ftsSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 		                  m.source_harness, m.occurrence_count, m.access_count,
-		                  m.last_accessed_at, m.created_at, m.updated_at,
+		                  m.last_accessed_at, m.created_at, m.updated_at, m.expires_at,
 		                  bm25(memories_fts) AS bm25_rank
 		           FROM memories_fts
 		           JOIN memories m ON m.id = memories_fts.memory_id
-		           WHERE memories_fts MATCH ?` + whereSQL + `
+		           WHERE memories_fts MATCH ?` + whereSQL + expiryFilter() + `
 		           ORDER BY bm25_rank ASC
 		           LIMIT ?`
-		args := make([]any, 0, len(whereParams)+2)
+		args := make([]any, 0, len(whereParams)+3)
 		args = append(args, ftsQuery)
 		args = append(args, whereParams...)
-		args = append(args, ftsLimit)
+		args = append(args, now, ftsLimit)
 
 		rows, err := s.db.QueryContext(ctx, ftsSQL, args...)
 		if err != nil {
@@ -464,12 +468,13 @@ func (s *Store) rankMemories(
 				m              Memory
 				tagsJSON       string
 				lastAccessedAt sql.NullString
+				expiresAt      sql.NullString
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &bm25Rank,
+				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
 				s.mu.RUnlock()
@@ -479,6 +484,10 @@ func (s *Store) rankMemories(
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 				val := lastAccessedAt.String
 				m.LastAccessedAt = &val
+			}
+			if expiresAt.Valid && expiresAt.String != "" {
+				val := expiresAt.String
+				m.ExpiresAt = &val
 			}
 			if !hasExactTag(m.Tags, tag) {
 				continue
@@ -501,12 +510,13 @@ func (s *Store) rankMemories(
 	if len(queryVec) > 0 {
 		vecSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 		                  m.source_harness, m.occurrence_count, m.access_count,
-		                  m.last_accessed_at, m.created_at, m.updated_at,
+		                  m.last_accessed_at, m.created_at, m.updated_at, m.expires_at,
 		                  m.embedding_json
 		           FROM memories m
-		           WHERE m.embedding_json IS NOT NULL` + whereSQL
+		           WHERE m.embedding_json IS NOT NULL` + whereSQL + expiryFilter()
+		vecArgs := append(append([]any{}, whereParams...), now)
 
-		rows, err := s.db.QueryContext(ctx, vecSQL, whereParams...)
+		rows, err := s.db.QueryContext(ctx, vecSQL, vecArgs...)
 		if err != nil {
 			s.mu.RUnlock()
 			return "", nil, fmt.Errorf("query vector candidates: %w", err)
@@ -516,12 +526,13 @@ func (s *Store) rankMemories(
 				m              Memory
 				tagsJSON       string
 				lastAccessedAt sql.NullString
+				expiresAt      sql.NullString
 				embJSON        sql.NullString
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
+				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &embJSON,
 			); err != nil {
 				_ = rows.Close()
 				s.mu.RUnlock()
@@ -531,6 +542,10 @@ func (s *Store) rankMemories(
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 				val := lastAccessedAt.String
 				m.LastAccessedAt = &val
+			}
+			if expiresAt.Valid && expiresAt.String != "" {
+				val := expiresAt.String
+				m.ExpiresAt = &val
 			}
 			if !hasExactTag(m.Tags, tag) || !embJSON.Valid || embJSON.String == "" {
 				continue

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,7 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
@@ -52,6 +53,20 @@ func UTCNowISO() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
 
+func expiryFilter() string {
+	return " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+}
+
+func normalizeExpiresAt(raw string) (string, error) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+	return "", validationErr("expires_at must be an RFC3339 timestamp")
+}
+
 func generateID() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -74,6 +89,7 @@ type Memory struct {
 	LastAccessedAt  *string  `json:"last_accessed_at"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
+	ExpiresAt       *string  `json:"expires_at"`
 }
 
 // UpsertInput contains the fields for creating or updating a memory.
@@ -85,6 +101,7 @@ type UpsertInput struct {
 	Content       string
 	Tags          []string
 	SourceHarness string
+	ExpiresAt     *string
 }
 
 // UpsertResult is returned by POST /memories.
@@ -100,6 +117,7 @@ type UpsertResult struct {
 	OccurrenceCount int      `json:"occurrence_count"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
+	ExpiresAt       *string  `json:"expires_at"`
 }
 
 // BatchResult is returned by POST /memories/batch.
@@ -192,7 +210,8 @@ func (s *Store) initSchema() error {
 			access_count INTEGER NOT NULL DEFAULT 0,
 			last_accessed_at TEXT,
 			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL
+			updated_at TEXT NOT NULL,
+			expires_at TEXT
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_bucket_scope ON memories(bucket, scope)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at DESC)`,
@@ -223,6 +242,9 @@ func (s *Store) initSchema() error {
 
 	if err := s.migrateLegacyMemoriesLocked(); err != nil {
 		return err
+	}
+	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories(expires_at)"); err != nil {
+		return fmt.Errorf("create expires_at index: %w", err)
 	}
 	return nil
 }
@@ -275,6 +297,10 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			column: "last_accessed_at",
 			stmt:   "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT",
 		},
+		{
+			column: "expires_at",
+			stmt:   "ALTER TABLE memories ADD COLUMN expires_at TEXT",
+		},
 	}
 
 	for _, m := range migrations {
@@ -315,13 +341,17 @@ func (s *Store) RLock() { s.mu.RLock() }
 // RUnlock releases the store's shared read lock.
 func (s *Store) RUnlock() { s.mu.RUnlock() }
 
-// Count returns the total number of stored memories.
+// Count returns the total number of active (non-expired) stored memories.
 func (s *Store) Count(ctx context.Context) (int, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var cnt int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM memories").Scan(&cnt); err != nil {
+	if err := s.db.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM memories WHERE (expires_at IS NULL OR expires_at > ?)",
+		UTCNowISO(),
+	).Scan(&cnt); err != nil {
 		return 0, fmt.Errorf("count memories: %w", err)
 	}
 	return cnt, nil
@@ -385,6 +415,21 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	}
 
+	var (
+		expiresAtSQL sql.NullString
+		expiresAtOut *string
+	)
+	if in.ExpiresAt != nil {
+		if trimmed := strings.TrimSpace(*in.ExpiresAt); trimmed != "" {
+			normalized, err := normalizeExpiresAt(trimmed)
+			if err != nil {
+				return UpsertResult{}, false, err
+			}
+			expiresAtSQL = sql.NullString{String: normalized, Valid: true}
+			expiresAtOut = &normalized
+		}
+	}
+
 	tagsJSONBytes, err := json.Marshal(tagsClean)
 	if err != nil {
 		return UpsertResult{}, false, fmt.Errorf("marshal tags: %w", err)
@@ -431,10 +476,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			`INSERT INTO memories (
 				id, bucket, scope, title, content, tags_json,
 				source_harness, embedding_json, occurrence_count,
-				access_count, last_accessed_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)`,
+				access_count, last_accessed_at, created_at, updated_at, expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?)`,
 			memID, in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, createdAt, now,
+			harnessClean, embeddingJSON, createdAt, now, expiresAtSQL,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -450,10 +495,11 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				source_harness = ?,
 				embedding_json = ?,
 				occurrence_count = occurrence_count + 1,
-				updated_at = ?
+				updated_at = ?,
+				expires_at = ?
 			WHERE id = ?`,
 			in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, now, memID,
+			harnessClean, embeddingJSON, now, expiresAtSQL, memID,
 		)
 	}
 	if err != nil {
@@ -491,6 +537,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		OccurrenceCount: occurrenceCount,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
+		ExpiresAt:       expiresAtOut,
 	}, created, nil
 }
 
@@ -510,12 +557,13 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	now := UTCNowISO()
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
 		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at
-		 FROM memories WHERE id = ?`,
-		memID,
+		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+		 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+		memID, now,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Memory{}, ErrNotFound
@@ -524,7 +572,6 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 		return Memory{}, fmt.Errorf("query memory %q: %w", memID, err)
 	}
 
-	now := UTCNowISO()
 	if err := touchMemoryAccessTx(ctx, tx, memID, now); err != nil {
 		return Memory{}, err
 	}
@@ -574,9 +621,9 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 		mem, err := scanMemoryRow(tx.QueryRowContext(
 			ctx,
 			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-			        occurrence_count, access_count, last_accessed_at, created_at, updated_at
-			 FROM memories WHERE id = ?`,
-			memID,
+			        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+			 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+			memID, now,
 		))
 		if errors.Is(err, sql.ErrNoRows) {
 			missing = append(missing, memID)
@@ -642,6 +689,99 @@ func (s *Store) DeleteMemory(ctx context.Context, id string) (bool, error) {
 	return affected > 0, nil
 }
 
+// DeleteExpired removes all memories whose expires_at is in the past.
+// It also removes their FTS entries and access_log rows.
+func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
+	now := UTCNowISO()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin cleanup tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Get IDs of expired memories for FTS cleanup
+	rows, err := tx.QueryContext(ctx,
+		"SELECT id FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?", now)
+	if err != nil {
+		return 0, fmt.Errorf("query expired memories: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan expired id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate expired ids: %w", err)
+	}
+	_ = rows.Close()
+
+	if len(ids) == 0 {
+		_ = tx.Rollback()
+		return 0, nil
+	}
+
+	// Delete FTS entries, access logs, and memories
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", id); err != nil {
+			return 0, fmt.Errorf("delete expired fts: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM access_log WHERE memory_id = ?", id); err != nil {
+			return 0, fmt.Errorf("delete expired access log: %w", err)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx,
+		"DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?", now)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired memories: %w", err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("check expired rows affected: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit cleanup tx: %w", err)
+	}
+	return affected, nil
+}
+
+// StartCleanup starts a background goroutine that calls DeleteExpired every interval.
+// It stops when ctx is cancelled. Returns immediately.
+func (s *Store) StartCleanup(ctx context.Context, interval time.Duration, logger *slog.Logger) {
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				deleted, err := s.DeleteExpired(ctx)
+				if err != nil {
+					if logger != nil {
+						logger.Error("cleanup expired memories", "err", err)
+					}
+				} else if deleted > 0 {
+					if logger != nil {
+						logger.Info("cleaned up expired memories", "deleted", deleted)
+					}
+				}
+			}
+		}
+	}()
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -651,6 +791,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		m              Memory
 		tagsJSON       string
 		lastAccessedAt sql.NullString
+		expiresAt      sql.NullString
 	)
 	err := scanner.Scan(
 		&m.ID,
@@ -665,6 +806,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&lastAccessedAt,
 		&m.CreatedAt,
 		&m.UpdatedAt,
+		&expiresAt,
 	)
 	if err != nil {
 		return Memory{}, err
@@ -673,6 +815,10 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 		val := lastAccessedAt.String
 		m.LastAccessedAt = &val
+	}
+	if expiresAt.Valid && expiresAt.String != "" {
+		val := expiresAt.String
+		m.ExpiresAt = &val
 	}
 	return m, nil
 }

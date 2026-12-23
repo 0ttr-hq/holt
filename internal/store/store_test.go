@@ -428,3 +428,479 @@ func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
 		t.Fatalf("expected %d memories, got cnt=%d err=%v", workers, cnt, err)
 	}
 }
+
+func strPtr(s string) *string {
+	return &s
+}
+
+func TestTTLCreation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	future := "2099-01-01T00:00:00Z"
+	upserted, created, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            "ttl-future",
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "Temporary token note",
+		Content:       "Valid until 2099.",
+		Tags:          []string{"ttl"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr(future),
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+	if !created {
+		t.Fatalf("expected created=true")
+	}
+	if upserted.ExpiresAt == nil || *upserted.ExpiresAt != future {
+		t.Fatalf("expected upserted ExpiresAt=%q, got %v", future, upserted.ExpiresAt)
+	}
+
+	got, err := st.GetMemory(ctx, "ttl-future", "test")
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+	if got.ExpiresAt == nil || *got.ExpiresAt != future {
+		t.Fatalf("expected GetMemory ExpiresAt=%q, got %v", future, got.ExpiresAt)
+	}
+
+	// Updating expires_at on upsert persists the new value.
+	updatedFuture := "2099-06-01T00:00:00Z"
+	updated, created, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            "ttl-future",
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "Temporary token note v2",
+		Content:       "Extended expiry.",
+		Tags:          []string{"ttl"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr(updatedFuture),
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory update: %v", err)
+	}
+	if created {
+		t.Fatalf("expected created=false on update")
+	}
+	if updated.ExpiresAt == nil || *updated.ExpiresAt != updatedFuture {
+		t.Fatalf("expected updated ExpiresAt=%q, got %v", updatedFuture, updated.ExpiresAt)
+	}
+	got2, err := st.GetMemory(ctx, "ttl-future", "test")
+	if err != nil {
+		t.Fatalf("GetMemory after update: %v", err)
+	}
+	if got2.ExpiresAt == nil || *got2.ExpiresAt != updatedFuture {
+		t.Fatalf("expected GetMemory ExpiresAt=%q after update, got %v", updatedFuture, got2.ExpiresAt)
+	}
+}
+
+func TestExpiredNotReturnedByGet(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "ttl-expired",
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "Expired note",
+		Content:       "Should not be returned.",
+		Tags:          []string{"expired"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+
+	_, err = st.GetMemory(ctx, "ttl-expired", "test")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for expired memory, got %v", err)
+	}
+}
+
+func TestExpiredNotReturnedBySearch(t *testing.T) {
+	ctx := context.Background()
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		return deterministicVector(text), nil
+	}}
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "search-expired",
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Expired sqlite cluster note",
+		Content:       "Old sqlite storage config that expired.",
+		Tags:          []string{"sqlite"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert expired: %v", err)
+	}
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "search-active",
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Active sqlite cluster note",
+		Content:       "Current sqlite storage config.",
+		Tags:          []string{"sqlite"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2099-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+
+	// Hybrid (FTS + vector) search
+	res, err := st.Search(ctx, SearchParams{Query: "sqlite storage", Bucket: "team", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search query: %v", err)
+	}
+	if res.Count != 1 || len(res.Results) != 1 || res.Results[0].ID != "search-active" {
+		t.Fatalf("expected only search-active in query search, got %+v", res)
+	}
+
+	// Recent (empty query) search
+	recent, err := st.Search(ctx, SearchParams{Query: "", Bucket: "team", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search recent: %v", err)
+	}
+	if recent.Count != 1 || len(recent.Results) != 1 || recent.Results[0].ID != "search-active" {
+		t.Fatalf("expected only search-active in recent search, got %+v", recent)
+	}
+}
+
+func TestExpiredNotReturnedByIndex(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "idx-expired",
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Expired deploy checklist",
+		Content:       "Old deploy instructions.",
+		Tags:          []string{"deploy"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert expired: %v", err)
+	}
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "idx-active",
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Active deploy checklist",
+		Content:       "Current deploy instructions.",
+		Tags:          []string{"deploy"},
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2099-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+
+	// Empty query index
+	idxRecent, err := st.Index(ctx, IndexParams{Bucket: "team", Limit: 10, Offset: 0})
+	if err != nil {
+		t.Fatalf("Index recent: %v", err)
+	}
+	if idxRecent.Total != 1 || idxRecent.Count != 1 || idxRecent.Items[0].ID != "idx-active" {
+		t.Fatalf("expected only idx-active in recent index, got %+v", idxRecent)
+	}
+
+	// Non-empty query index
+	idxQuery, err := st.Index(ctx, IndexParams{Query: "deploy checklist", Bucket: "team", Limit: 10, Offset: 0})
+	if err != nil {
+		t.Fatalf("Index query: %v", err)
+	}
+	if idxQuery.Total != 1 || idxQuery.Count != 1 || idxQuery.Items[0].ID != "idx-active" {
+		t.Fatalf("expected only idx-active in query index, got %+v", idxQuery)
+	}
+}
+
+func TestExpiredNotReturnedByBatchGet(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "batch-expired",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Expired item",
+		Content:       "Gone.",
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert expired: %v", err)
+	}
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "batch-active",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Active item",
+		Content:       "Present.",
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2099-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+
+	batch, err := st.BatchGetMemories(ctx, []string{"batch-expired", "batch-active"}, "test")
+	if err != nil {
+		t.Fatalf("BatchGetMemories: %v", err)
+	}
+	if batch.Count != 1 || len(batch.Memories) != 1 || batch.Memories[0].ID != "batch-active" {
+		t.Fatalf("expected only batch-active returned, got %+v", batch)
+	}
+	if len(batch.Missing) != 1 || batch.Missing[0] != "batch-expired" {
+		t.Fatalf("expected batch-expired in missing, got %+v", batch.Missing)
+	}
+}
+
+func TestNullExpiresAtMeansNoExpiry(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	upserted, _, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            "no-expiry",
+		Bucket:        "personal",
+		Scope:         "global",
+		Title:         "Permanent note",
+		Content:       "Never expires.",
+		Tags:          []string{"permanent"},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+	if upserted.ExpiresAt != nil {
+		t.Fatalf("expected nil ExpiresAt on upsert, got %v", *upserted.ExpiresAt)
+	}
+
+	got, err := st.GetMemory(ctx, "no-expiry", "test")
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+	if got.ExpiresAt != nil {
+		t.Fatalf("expected nil ExpiresAt on get, got %v", *got.ExpiresAt)
+	}
+
+	res, err := st.Search(ctx, SearchParams{Query: "permanent", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if res.Count != 1 || res.Results[0].ID != "no-expiry" {
+		t.Fatalf("expected permanent memory in search, got %+v", res)
+	}
+}
+
+func TestDeleteExpired(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	for _, id := range []string{"exp-1", "exp-2"} {
+		_, _, err = st.UpsertMemory(ctx, UpsertInput{
+			ID:            id,
+			Bucket:        "team",
+			Scope:         "global",
+			Title:         "Expired " + id,
+			Content:       "Content for " + id,
+			Tags:          []string{"temp"},
+			SourceHarness: "test",
+			ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+		})
+		if err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
+	}
+
+	deleted, err := st.DeleteExpired(ctx)
+	if err != nil {
+		t.Fatalf("DeleteExpired: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("expected deleted=2, got %d", deleted)
+	}
+
+	for _, table := range []struct {
+		name  string
+		query string
+	}{
+		{"memories", "SELECT COUNT(*) FROM memories"},
+		{"memories_fts", "SELECT COUNT(*) FROM memories_fts"},
+		{"access_log", "SELECT COUNT(*) FROM access_log"},
+	} {
+		var cnt int
+		if err := st.DB().QueryRowContext(ctx, table.query).Scan(&cnt); err != nil {
+			t.Fatalf("count %s: %v", table.name, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 rows in %s after DeleteExpired, got %d", table.name, cnt)
+		}
+	}
+}
+
+func TestDeleteExpiredSkipsNonExpired(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "mix-expired",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Expired",
+		Content:       "Should be deleted.",
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert expired: %v", err)
+	}
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "mix-future",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Future",
+		Content:       "Should remain.",
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2099-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert future: %v", err)
+	}
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "mix-null",
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "No expiry",
+		Content:       "Should also remain.",
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("upsert null: %v", err)
+	}
+
+	deleted, err := st.DeleteExpired(ctx)
+	if err != nil {
+		t.Fatalf("DeleteExpired: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected deleted=1, got %d", deleted)
+	}
+
+	var rawCount int
+	if err := st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM memories").Scan(&rawCount); err != nil {
+		t.Fatalf("count memories: %v", err)
+	}
+	if rawCount != 2 {
+		t.Fatalf("expected 2 remaining rows in memories, got %d", rawCount)
+	}
+
+	if _, err := st.GetMemory(ctx, "mix-future", "test"); err != nil {
+		t.Fatalf("expected mix-future to remain: %v", err)
+	}
+	if _, err := st.GetMemory(ctx, "mix-null", "test"); err != nil {
+		t.Fatalf("expected mix-null to remain: %v", err)
+	}
+	if _, err := st.GetMemory(ctx, "mix-expired", "test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected mix-expired ErrNotFound, got %v", err)
+	}
+}
+
+func TestExpiredExcludedFromCountAndAnalytics(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "an-expired",
+		Bucket:        "team",
+		Scope:         "legacy",
+		Title:         "Expired analytics item",
+		Content:       "Old.",
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2020-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert expired: %v", err)
+	}
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "an-active",
+		Bucket:        "personal",
+		Scope:         "active",
+		Title:         "Active analytics item",
+		Content:       "Current.",
+		SourceHarness: "test",
+		ExpiresAt:     strPtr("2099-01-01T00:00:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected Count=1, got cnt=%d err=%v", cnt, err)
+	}
+
+	an, err := st.Analytics(ctx, AnalyticsParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("Analytics: %v", err)
+	}
+	if an.TotalMemories != 1 {
+		t.Fatalf("expected TotalMemories=1, got %d", an.TotalMemories)
+	}
+	if an.ByBucket["team"] != 0 || an.ByBucket["personal"] != 1 {
+		t.Fatalf("unexpected ByBucket: %+v", an.ByBucket)
+	}
+	if len(an.TopAccessed) != 1 || an.TopAccessed[0].ID != "an-active" {
+		t.Fatalf("unexpected TopAccessed: %+v", an.TopAccessed)
+	}
+	if len(an.TopOccurrences) != 1 || an.TopOccurrences[0].ID != "an-active" {
+		t.Fatalf("unexpected TopOccurrences: %+v", an.TopOccurrences)
+	}
+	if len(an.LoRACandidates) != 1 || an.LoRACandidates[0].ID != "an-active" {
+		t.Fatalf("unexpected LoRACandidates: %+v", an.LoRACandidates)
+	}
+}

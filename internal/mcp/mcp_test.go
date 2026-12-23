@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/0ttr-hq/holt/internal/api"
 	"github.com/0ttr-hq/holt/internal/store"
@@ -655,5 +656,60 @@ func TestServeLoopAndLargePayload(t *testing.T) {
 	// Ensure Serve handles empty reader cleanly.
 	if err := srv.Serve(context.Background(), strings.NewReader(""), io.Discard); err != nil {
 		t.Fatalf("Serve empty reader: %v", err)
+	}
+}
+
+func TestMemoryAddWithTTL(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	// Verify ttl_seconds is exposed in memory_add schema.
+	var foundTTLSchema bool
+	for _, tool := range Tools() {
+		if tool.Name == "memory_add" {
+			props := tool.InputSchema["properties"].(map[string]any)
+			if _, ok := props["ttl_seconds"]; ok {
+				foundTTLSchema = true
+			}
+		}
+	}
+	if !foundTTLSchema {
+		t.Fatalf("expected ttl_seconds property in memory_add schema")
+	}
+
+	const ttlSeconds = 3600
+	before := time.Now().UTC().Truncate(time.Second)
+	res := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":      "team",
+		"scope":       "ops",
+		"title":       "Short-lived alert",
+		"content":     "Maintenance window active.",
+		"ttl_seconds": ttlSeconds,
+	})
+	after := time.Now().UTC().Add(time.Second)
+
+	if isToolError(res) {
+		t.Fatalf("memory_add with ttl_seconds failed: %s", resultText(t, res))
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, res)), &payload); err != nil {
+		t.Fatalf("decode memory_add response: %v", err)
+	}
+	rawExpiresAt, ok := payload["expires_at"].(string)
+	if !ok || rawExpiresAt == "" {
+		t.Fatalf("expected non-empty expires_at string, got %+v", payload["expires_at"])
+	}
+	parsed, err := time.Parse(time.RFC3339, rawExpiresAt)
+	if err != nil {
+		t.Fatalf("parse expires_at %q: %v", rawExpiresAt, err)
+	}
+
+	minExpected := before.Add(ttlSeconds * time.Second)
+	maxExpected := after.Add(ttlSeconds * time.Second)
+	if parsed.Before(minExpected) || parsed.After(maxExpected) {
+		t.Fatalf("expires_at %s outside expected range [%s, %s]", parsed, minExpected, maxExpected)
 	}
 }
