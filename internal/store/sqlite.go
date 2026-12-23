@@ -762,7 +762,7 @@ func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (Patc
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(
+	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE memories SET
 			bucket = ?,
@@ -779,6 +779,13 @@ func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (Patc
 	)
 	if err != nil {
 		return PatchResult{}, fmt.Errorf("update memory row: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("rows affected: %w", err)
+	}
+	if affected == 0 {
+		return PatchResult{}, ErrNotFound
 	}
 
 	// Re-index FTS5.
