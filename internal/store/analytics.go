@@ -244,7 +244,7 @@ func (s *Store) queryMemoryMetricsLocked(
 	limit int,
 ) ([]MemoryMetric, error) {
 	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-	                    m.source_harness, m.occurrence_count, m.access_count,
+	                    m.source_harness, m.content_hash, m.occurrence_count, m.access_count,
 	                    m.last_accessed_at, m.created_at, m.updated_at
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + " " + orderSQL + " LIMIT ?"
@@ -321,7 +321,7 @@ func (s *Store) queryLoRACandidatesLocked(
 	limit int,
 ) ([]LoRACandidate, error) {
 	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-	                    m.source_harness, m.occurrence_count, m.access_count,
+	                    m.source_harness, m.content_hash, m.occurrence_count, m.access_count,
 	                    m.last_accessed_at, m.created_at, m.updated_at
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + `

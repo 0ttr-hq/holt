@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -20,7 +21,7 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
@@ -69,6 +70,7 @@ type Memory struct {
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
+	ContentHash     string   `json:"content_hash"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
 	LastAccessedAt  *string  `json:"last_accessed_at"`
@@ -96,7 +98,9 @@ type UpsertResult struct {
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
+	ContentHash     string   `json:"content_hash"`
 	Embedded        bool     `json:"embedded"`
+	Deduplicated    bool     `json:"deduplicated"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
@@ -188,6 +192,7 @@ func (s *Store) initSchema() error {
 			tags_json TEXT NOT NULL,
 			source_harness TEXT NOT NULL,
 			embedding_json TEXT,
+			content_hash TEXT,
 			occurrence_count INTEGER NOT NULL DEFAULT 1,
 			access_count INTEGER NOT NULL DEFAULT 0,
 			last_accessed_at TEXT,
@@ -275,6 +280,10 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			column: "last_accessed_at",
 			stmt:   "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT",
 		},
+		{
+			column: "content_hash",
+			stmt:   "ALTER TABLE memories ADD COLUMN content_hash TEXT",
+		},
 	}
 
 	for _, m := range migrations {
@@ -284,6 +293,44 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			}
 		}
 	}
+
+	// Backfill content_hash for rows that predate the column and create the
+	// partial unique index if it doesn't exist yet.
+	if !existing["content_hash"] {
+		rows2, err := s.db.Query("SELECT id, title, content FROM memories WHERE content_hash IS NULL")
+		if err != nil {
+			return fmt.Errorf("query backfill rows: %w", err)
+		}
+		type backfillRow struct {
+			id, title, content string
+		}
+		var pending []backfillRow
+		for rows2.Next() {
+			var r backfillRow
+			if err := rows2.Scan(&r.id, &r.title, &r.content); err != nil {
+				_ = rows2.Close()
+				return fmt.Errorf("scan backfill row: %w", err)
+			}
+			pending = append(pending, r)
+		}
+		if err := rows2.Err(); err != nil {
+			_ = rows2.Close()
+			return fmt.Errorf("iterate backfill rows: %w", err)
+		}
+		_ = rows2.Close()
+		for _, r := range pending {
+			h := ContentHash(r.title, r.content)
+			if _, err := s.db.Exec("UPDATE memories SET content_hash = ? WHERE id = ?", h, r.id); err != nil {
+				return fmt.Errorf("backfill content_hash for %s: %w", r.id, err)
+			}
+		}
+	}
+
+	// Always ensure the dedup index exists (safe with IF NOT EXISTS).
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup ON memories(bucket, scope, content_hash) WHERE content_hash IS NOT NULL`); err != nil {
+		return fmt.Errorf("create dedup index: %w", err)
+	}
+
 	return nil
 }
 
@@ -327,9 +374,19 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 	return cnt, nil
 }
 
+// ContentHash returns the SHA-256 hex digest of normalized title+content,
+// used for content-based deduplication within a (bucket, scope) pair.
+func ContentHash(title, content string) string {
+	normalized := strings.ToLower(strings.TrimSpace(title)) + "\n" + strings.ToLower(strings.TrimSpace(content))
+	h := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(h[:])
+}
+
 // UpsertMemory inserts a new memory or updates an existing memory by ID.
-// It returns the stored record, a boolean indicating whether a new row was
-// created, and any error.
+// When no ID is provided and the content hash matches an existing record in
+// the same bucket+scope, the existing record's occurrence_count is incremented
+// (content-based deduplication). It returns the stored record, a boolean
+// indicating whether a new row was created, and any error.
 func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult, bool, error) {
 	if !IsValidBucket(in.Bucket) {
 		return UpsertResult{}, false, validationErr("bucket must be 'personal' or 'team'")
@@ -365,6 +422,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			return UpsertResult{}, false, err
 		}
 	}
+
+	hash := ContentHash(titleClean, contentClean)
 
 	embedText := titleClean + "\n\n" + contentClean
 	if len(tagsClean) > 0 {
@@ -406,7 +465,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		existingCreatedAt string
 		existingOcc       int
 		created           bool
+		deduplicated      bool
 	)
+
+	// First check by explicit ID.
 	err = tx.QueryRowContext(
 		ctx,
 		"SELECT created_at, occurrence_count FROM memories WHERE id = ?",
@@ -414,7 +476,32 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	).Scan(&existingCreatedAt, &existingOcc)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		created = true
+		// No row with this ID. If the caller did NOT supply an explicit ID,
+		// check for a content hash match in the same bucket+scope (dedup).
+		if strings.TrimSpace(in.ID) == "" {
+			var dupID string
+			var dupCreatedAt string
+			var dupOcc int
+			dupErr := tx.QueryRowContext(
+				ctx,
+				"SELECT id, created_at, occurrence_count FROM memories WHERE bucket = ? AND scope = ? AND content_hash = ?",
+				in.Bucket, scopeClean, hash,
+			).Scan(&dupID, &dupCreatedAt, &dupOcc)
+			if dupErr == nil {
+				// Found a duplicate — merge into the existing record.
+				memID = dupID
+				existingCreatedAt = dupCreatedAt
+				existingOcc = dupOcc
+				created = false
+				deduplicated = true
+			} else if !errors.Is(dupErr, sql.ErrNoRows) {
+				return UpsertResult{}, false, fmt.Errorf("query dedup match: %w", dupErr)
+			} else {
+				created = true
+			}
+		} else {
+			created = true
+		}
 	case err != nil:
 		return UpsertResult{}, false, fmt.Errorf("query existing memory: %w", err)
 	}
@@ -430,11 +517,11 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			ctx,
 			`INSERT INTO memories (
 				id, bucket, scope, title, content, tags_json,
-				source_harness, embedding_json, occurrence_count,
+				source_harness, embedding_json, content_hash, occurrence_count,
 				access_count, last_accessed_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?)`,
 			memID, in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, createdAt, now,
+			harnessClean, embeddingJSON, hash, createdAt, now,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -449,11 +536,12 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				tags_json = ?,
 				source_harness = ?,
 				embedding_json = ?,
+				content_hash = ?,
 				occurrence_count = occurrence_count + 1,
 				updated_at = ?
 			WHERE id = ?`,
 			in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, now, memID,
+			harnessClean, embeddingJSON, hash, now, memID,
 		)
 	}
 	if err != nil {
@@ -487,7 +575,9 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		Content:         contentClean,
 		Tags:            tagsClean,
 		SourceHarness:   harnessClean,
+		ContentHash:     hash,
 		Embedded:        embedded,
+		Deduplicated:    deduplicated,
 		OccurrenceCount: occurrenceCount,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
@@ -513,7 +603,7 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
 		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at
+		        content_hash, occurrence_count, access_count, last_accessed_at, created_at, updated_at
 		 FROM memories WHERE id = ?`,
 		memID,
 	))
@@ -574,7 +664,7 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 		mem, err := scanMemoryRow(tx.QueryRowContext(
 			ctx,
 			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-			        occurrence_count, access_count, last_accessed_at, created_at, updated_at
+			        content_hash, occurrence_count, access_count, last_accessed_at, created_at, updated_at
 			 FROM memories WHERE id = ?`,
 			memID,
 		))
@@ -650,6 +740,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	var (
 		m              Memory
 		tagsJSON       string
+		contentHash    sql.NullString
 		lastAccessedAt sql.NullString
 	)
 	err := scanner.Scan(
@@ -660,6 +751,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&m.Content,
 		&tagsJSON,
 		&m.SourceHarness,
+		&contentHash,
 		&m.OccurrenceCount,
 		&m.AccessCount,
 		&lastAccessedAt,
@@ -670,6 +762,9 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		return Memory{}, err
 	}
 	m.Tags = decodeTags(tagsJSON)
+	if contentHash.Valid {
+		m.ContentHash = contentHash.String
+	}
 	if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 		val := lastAccessedAt.String
 		m.LastAccessedAt = &val

@@ -511,3 +511,67 @@ func TestEdgeCasesDefaultsRecentAndFTSFallback(t *testing.T) {
 		t.Fatalf("expected 400 for non-array tags, got %d", status)
 	}
 }
+
+func TestContentDeduplicationHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// First insert
+	status, res1, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "scope": "docs",
+		"title": "Dedup test", "content": "Same content for dedup testing.",
+		"tags": []string{"test"}, "source_harness": "agent-1",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", status)
+	}
+	if res1["deduplicated"] != false {
+		t.Fatalf("first insert should not be deduplicated: %+v", res1)
+	}
+	if res1["content_hash"] == nil || res1["content_hash"] == "" {
+		t.Fatalf("expected content_hash in response: %+v", res1)
+	}
+
+	// Second insert with same content (no ID): should merge
+	status, res2, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "scope": "docs",
+		"title": "Dedup test", "content": "Same content for dedup testing.",
+		"tags": []string{"test"}, "source_harness": "agent-2",
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for dedup merge, got %d", status)
+	}
+	if res2["deduplicated"] != true {
+		t.Fatalf("expected deduplicated=true: %+v", res2)
+	}
+	if res2["id"] != res1["id"] {
+		t.Fatalf("expected same ID on dedup, got %v vs %v", res2["id"], res1["id"])
+	}
+	if res2["occurrence_count"] != float64(2) {
+		t.Fatalf("expected occurrence_count=2, got %v", res2["occurrence_count"])
+	}
+
+	// Same content, different scope: should create new
+	status, res3, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "scope": "other-scope",
+		"title": "Dedup test", "content": "Same content for dedup testing.",
+		"tags": []string{"test"}, "source_harness": "agent-3",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201 for different scope, got %d", status)
+	}
+	if res3["deduplicated"] != false {
+		t.Fatalf("different scope should not dedup: %+v", res3)
+	}
+	if res3["id"] == res1["id"] {
+		t.Fatalf("different scope should get different ID")
+	}
+
+	// Verify GetMemory returns content_hash
+	status, got, _ := env.doJSON(http.MethodGet, "/memories/"+res1["id"].(string), nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("GET /memories failed: %d", status)
+	}
+	if got["content_hash"] == nil || got["content_hash"] == "" {
+		t.Fatalf("expected content_hash in GET response: %+v", got)
+	}
+}

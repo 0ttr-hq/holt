@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -403,8 +404,8 @@ func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
 			_, _, err := st.UpsertMemory(ctx, UpsertInput{
 				Bucket:        "team",
 				Scope:         "myproject",
-				Title:         "Concurrent note",
-				Content:       "Testing WAL write serialization under concurrency.",
+				Title:         fmt.Sprintf("Concurrent note %d", n),
+				Content:       fmt.Sprintf("Testing WAL write serialization worker %d.", n),
 				Tags:          []string{"wal", "test"},
 				SourceHarness: "worker",
 			})
@@ -426,5 +427,206 @@ func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
 	cnt, err := st.Count(context.Background())
 	if err != nil || cnt != workers {
 		t.Fatalf("expected %d memories, got cnt=%d err=%v", workers, cnt, err)
+	}
+}
+
+func TestContentHashDeterministic(t *testing.T) {
+	h1 := ContentHash("My Title", "My Content")
+	h2 := ContentHash("My Title", "My Content")
+	if h1 != h2 {
+		t.Fatalf("expected identical hashes, got %q and %q", h1, h2)
+	}
+	if len(h1) != 64 {
+		t.Fatalf("expected 64-char hex hash, got len=%d", len(h1))
+	}
+
+	// Case-insensitive normalization
+	h3 := ContentHash("MY TITLE", "MY CONTENT")
+	if h1 != h3 {
+		t.Fatalf("expected case-insensitive match, got %q vs %q", h1, h3)
+	}
+
+	// Different content = different hash
+	h4 := ContentHash("Other Title", "Other Content")
+	if h1 == h4 {
+		t.Fatalf("expected different hashes for different content")
+	}
+}
+
+func TestContentDeduplication(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// First insert: creates a new record
+	res1, created1, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "SQLite WAL mode",
+		Content:       "Use WAL mode for concurrent reads.",
+		Tags:          []string{"sqlite"},
+		SourceHarness: "agent-a",
+	})
+	if err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	if !created1 {
+		t.Fatalf("expected first insert to be created=true")
+	}
+	if res1.Deduplicated {
+		t.Fatalf("expected first insert not to be deduplicated")
+	}
+	if res1.OccurrenceCount != 1 {
+		t.Fatalf("expected occurrence_count=1, got %d", res1.OccurrenceCount)
+	}
+	if res1.ContentHash == "" {
+		t.Fatalf("expected content_hash to be set")
+	}
+
+	// Second insert with same content (no ID): should deduplicate
+	res2, created2, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "SQLite WAL mode",
+		Content:       "Use WAL mode for concurrent reads.",
+		Tags:          []string{"sqlite"},
+		SourceHarness: "agent-b",
+	})
+	if err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+	if created2 {
+		t.Fatalf("expected dedup merge, got created=true")
+	}
+	if !res2.Deduplicated {
+		t.Fatalf("expected deduplicated=true")
+	}
+	if res2.ID != res1.ID {
+		t.Fatalf("expected dedup to reuse ID %q, got %q", res1.ID, res2.ID)
+	}
+	if res2.OccurrenceCount != 2 {
+		t.Fatalf("expected occurrence_count=2, got %d", res2.OccurrenceCount)
+	}
+
+	// Should still be only 1 record
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected 1 memory, got %d (err=%v)", cnt, err)
+	}
+
+	// Third insert: same content but case variation should also dedup
+	res3, created3, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "SQLITE WAL MODE",
+		Content:       "USE WAL MODE FOR CONCURRENT READS.",
+		Tags:          []string{"sqlite"},
+		SourceHarness: "agent-c",
+	})
+	if err != nil {
+		t.Fatalf("third upsert: %v", err)
+	}
+	if created3 || !res3.Deduplicated || res3.OccurrenceCount != 3 {
+		t.Fatalf("expected dedup with occ=3, got created=%v dedup=%v occ=%d", created3, res3.Deduplicated, res3.OccurrenceCount)
+	}
+}
+
+func TestDedupDifferentScopeAllowsSameContent(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Insert into scope-a
+	res1, created1, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "scope-a",
+		Title:         "Common fact",
+		Content:       "Water boils at 100C.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err != nil || !created1 {
+		t.Fatalf("first insert: err=%v created=%v", err, created1)
+	}
+
+	// Same content, different scope: should create a new record (no dedup)
+	res2, created2, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "scope-b",
+		Title:         "Common fact",
+		Content:       "Water boils at 100C.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err != nil || !created2 {
+		t.Fatalf("second insert: err=%v created=%v", err, created2)
+	}
+	if res2.Deduplicated {
+		t.Fatalf("different scope should not deduplicate")
+	}
+	if res1.ID == res2.ID {
+		t.Fatalf("expected different IDs for different scopes")
+	}
+
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected 2 memories, got %d", cnt)
+	}
+}
+
+func TestDedupExplicitIDBypassesHashCheck(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Create a record without explicit ID
+	res1, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Some fact",
+		Content:       "Some content here.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+
+	// Upsert with same explicit ID: triggers ID-based update, not dedup
+	res2, created2, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            res1.ID,
+		Bucket:        "team",
+		Scope:         "global",
+		Title:         "Updated fact",
+		Content:       "Updated content here.",
+		Tags:          []string{},
+		SourceHarness: "test",
+	})
+	if err != nil {
+		t.Fatalf("explicit ID upsert: %v", err)
+	}
+	if created2 {
+		t.Fatalf("expected update of existing ID, got created=true")
+	}
+	if res2.Deduplicated {
+		t.Fatalf("explicit ID upsert should not be marked deduplicated")
+	}
+	if res2.OccurrenceCount != 2 {
+		t.Fatalf("expected occurrence_count=2, got %d", res2.OccurrenceCount)
+	}
+
+	// Still only 1 record
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected 1 memory, got %d", cnt)
 	}
 }

@@ -175,7 +175,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if qClean == "" {
 		whereSQL, whereParams := buildWhereClause(bucket, scope)
 		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                    m.source_harness, m.occurrence_count, m.access_count,
+		                    m.source_harness, m.content_hash, m.occurrence_count, m.access_count,
 		                    m.last_accessed_at, m.created_at, m.updated_at
 		             FROM memories m
 		             WHERE 1=1` + whereSQL + `
@@ -307,7 +307,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if qClean == "" {
 		whereSQL, whereParams := buildWhereClause(bucket, scope)
 		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                    m.source_harness, m.occurrence_count, m.access_count,
+		                    m.source_harness, m.content_hash, m.occurrence_count, m.access_count,
 		                    m.last_accessed_at, m.created_at, m.updated_at
 		             FROM memories m
 		             WHERE 1=1` + whereSQL + `
@@ -441,7 +441,7 @@ func (s *Store) rankMemories(
 	s.mu.RLock()
 	if ftsQuery != "" {
 		ftsSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                  m.source_harness, m.occurrence_count, m.access_count,
+		                  m.source_harness, m.content_hash, m.occurrence_count, m.access_count,
 		                  m.last_accessed_at, m.created_at, m.updated_at,
 		                  bm25(memories_fts) AS bm25_rank
 		           FROM memories_fts
@@ -463,12 +463,13 @@ func (s *Store) rankMemories(
 			var (
 				m              Memory
 				tagsJSON       string
+				contentHash    sql.NullString
 				lastAccessedAt sql.NullString
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
-				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
+				&m.SourceHarness, &contentHash, &m.OccurrenceCount, &m.AccessCount,
 				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
@@ -476,6 +477,9 @@ func (s *Store) rankMemories(
 				return "", nil, fmt.Errorf("scan fts5 row: %w", err)
 			}
 			m.Tags = decodeTags(tagsJSON)
+			if contentHash.Valid {
+				m.ContentHash = contentHash.String
+			}
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 				val := lastAccessedAt.String
 				m.LastAccessedAt = &val
@@ -500,7 +504,7 @@ func (s *Store) rankMemories(
 
 	if len(queryVec) > 0 {
 		vecSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                  m.source_harness, m.occurrence_count, m.access_count,
+		                  m.source_harness, m.content_hash, m.occurrence_count, m.access_count,
 		                  m.last_accessed_at, m.created_at, m.updated_at,
 		                  m.embedding_json
 		           FROM memories m
@@ -515,12 +519,13 @@ func (s *Store) rankMemories(
 			var (
 				m              Memory
 				tagsJSON       string
+				contentHash    sql.NullString
 				lastAccessedAt sql.NullString
 				embJSON        sql.NullString
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
-				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
+				&m.SourceHarness, &contentHash, &m.OccurrenceCount, &m.AccessCount,
 				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
 			); err != nil {
 				_ = rows.Close()
@@ -528,6 +533,9 @@ func (s *Store) rankMemories(
 				return "", nil, fmt.Errorf("scan vector row: %w", err)
 			}
 			m.Tags = decodeTags(tagsJSON)
+			if contentHash.Valid {
+				m.ContentHash = contentHash.String
+			}
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 				val := lastAccessedAt.String
 				m.LastAccessedAt = &val
