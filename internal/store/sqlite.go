@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/0ttr-hq/holt/internal/embed"
+	"github.com/0ttr-hq/holt/internal/vector"
 	_ "modernc.org/sqlite"
 )
 
@@ -25,6 +26,10 @@ const (
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
+
+	// DefaultDedupThreshold is the cosine similarity threshold above which
+	// passive deduplication merges a new write into an existing memory.
+	DefaultDedupThreshold = 0.92
 )
 
 // ErrNotFound indicates a requested memory does not exist.
@@ -92,6 +97,12 @@ type Memory struct {
 	ExpiresAt       *string  `json:"expires_at"`
 }
 
+// MemoryWithEmbedding pairs a stored Memory with its parsed embedding vector.
+type MemoryWithEmbedding struct {
+	Memory
+	Embedding []float64 `json:"embedding,omitempty"`
+}
+
 // UpsertInput contains the fields for creating or updating a memory.
 type UpsertInput struct {
 	ID            string
@@ -114,6 +125,7 @@ type UpsertResult struct {
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
 	Embedded        bool     `json:"embedded"`
+	Deduplicated    bool     `json:"deduplicated,omitempty"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
@@ -127,12 +139,28 @@ type BatchResult struct {
 	Missing  []string `json:"missing"`
 }
 
+type bucketScope struct {
+	bucket string
+	scope  string
+}
+
+type cachedEmbedding struct {
+	id   string
+	vec  []float64
+	norm float64
+}
+
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
 type Store struct {
-	db       *sql.DB
-	dbPath   string
-	embedder embed.Embedder
-	mu       sync.RWMutex
+	db              *sql.DB
+	dbPath          string
+	embedder        embed.Embedder
+	dedupThreshold  float64
+	vecCache        map[bucketScope]map[string]cachedEmbedding
+	vecCacheByID    map[string]bucketScope
+	vecCacheVersion int64
+	vecCacheLoaded  bool
+	mu              sync.RWMutex
 }
 
 // Open initializes a SQLite-backed memory store, creating parent directories
@@ -164,9 +192,12 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 	db.SetConnMaxLifetime(0)
 
 	s := &Store{
-		db:       db,
-		dbPath:   dbPath,
-		embedder: embedder,
+		db:             db,
+		dbPath:         dbPath,
+		embedder:       embedder,
+		dedupThreshold: DefaultDedupThreshold,
+		vecCache:       make(map[bucketScope]map[string]cachedEmbedding),
+		vecCacheByID:   make(map[string]bucketScope),
 	}
 
 	if err := s.initSchema(); err != nil {
@@ -329,6 +360,187 @@ func (s *Store) DBPath() string { return s.dbPath }
 // SchemaVersion returns the current schema version integer.
 func (s *Store) SchemaVersion() int { return SchemaVersion }
 
+// SetDedupThreshold sets the cosine similarity threshold for passive dedup on write.
+// A value <= 0 disables passive deduplication.
+func (s *Store) SetDedupThreshold(threshold float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dedupThreshold = threshold
+}
+
+// DedupThreshold returns the current passive deduplication cosine threshold.
+func (s *Store) DedupThreshold() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dedupThreshold
+}
+
+// Embedder returns the configured embedder (may be nil).
+func (s *Store) Embedder() embed.Embedder { return s.embedder }
+
+func (s *Store) queryDataVersionLocked(ctx context.Context) (int64, bool) {
+	var ver int64
+	if err := s.db.QueryRowContext(ctx, "PRAGMA data_version").Scan(&ver); err != nil {
+		return 0, false
+	}
+	return ver, true
+}
+
+func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
+	ver, hasVer := s.queryDataVersionLocked(ctx)
+	if s.vecCacheLoaded && hasVer && ver == s.vecCacheVersion {
+		return nil
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		"SELECT id, bucket, scope, embedding_json FROM memories WHERE embedding_json IS NOT NULL",
+	)
+	if err != nil {
+		return fmt.Errorf("load vector cache: %w", err)
+	}
+	defer rows.Close()
+
+	cache := make(map[bucketScope]map[string]cachedEmbedding)
+	byID := make(map[string]bucketScope)
+
+	for rows.Next() {
+		var (
+			id      string
+			bucket  string
+			scope   string
+			embJSON sql.NullString
+		)
+		if err := rows.Scan(&id, &bucket, &scope, &embJSON); err != nil {
+			return fmt.Errorf("scan vector cache row: %w", err)
+		}
+		if !embJSON.Valid || embJSON.String == "" {
+			continue
+		}
+		var vec []float64
+		if err := json.Unmarshal([]byte(embJSON.String), &vec); err != nil || len(vec) == 0 {
+			continue
+		}
+		norm := vector.Norm(vec)
+		if norm <= 0 {
+			continue
+		}
+		bs := bucketScope{bucket: bucket, scope: scope}
+		if cache[bs] == nil {
+			cache[bs] = make(map[string]cachedEmbedding)
+		}
+		cache[bs][id] = cachedEmbedding{id: id, vec: vec, norm: norm}
+		byID[id] = bs
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate vector cache rows: %w", err)
+	}
+
+	s.vecCache = cache
+	s.vecCacheByID = byID
+	s.vecCacheVersion = ver
+	s.vecCacheLoaded = true
+	return nil
+}
+
+func (s *Store) putVectorCacheLocked(id, bucket, scope string, vec []float64) {
+	if !s.vecCacheLoaded {
+		return
+	}
+	if oldBS, exists := s.vecCacheByID[id]; exists {
+		if m := s.vecCache[oldBS]; m != nil {
+			delete(m, id)
+		}
+		delete(s.vecCacheByID, id)
+	}
+	if len(vec) == 0 {
+		return
+	}
+	norm := vector.Norm(vec)
+	if norm <= 0 {
+		return
+	}
+	bs := bucketScope{bucket: bucket, scope: scope}
+	if s.vecCache[bs] == nil {
+		s.vecCache[bs] = make(map[string]cachedEmbedding)
+	}
+	copied := make([]float64, len(vec))
+	copy(copied, vec)
+	s.vecCache[bs][id] = cachedEmbedding{id: id, vec: copied, norm: norm}
+	s.vecCacheByID[id] = bs
+}
+
+func (s *Store) deleteVectorCacheLocked(id string) {
+	if !s.vecCacheLoaded {
+		return
+	}
+	if oldBS, exists := s.vecCacheByID[id]; exists {
+		if m := s.vecCache[oldBS]; m != nil {
+			delete(m, id)
+		}
+		delete(s.vecCacheByID, id)
+	}
+}
+
+func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope string, vec []float64) (string, float64, error) {
+	if s.dedupThreshold <= 0 || len(vec) == 0 {
+		return "", 0, nil
+	}
+	queryNorm := vector.Norm(vec)
+	if queryNorm <= 0 {
+		return "", 0, nil
+	}
+	if err := s.ensureVectorCacheLocked(ctx); err != nil {
+		return "", 0, err
+	}
+
+	candidates := s.vecCache[bucketScope{bucket: bucket, scope: scope}]
+	if len(candidates) == 0 {
+		return "", 0, nil
+	}
+
+	var (
+		bestID  string
+		bestSim float64
+	)
+	for _, entry := range candidates {
+		sim := vector.CosineSimilarityWithNorms(vec, queryNorm, entry.vec, entry.norm)
+		if sim > s.dedupThreshold && (sim > bestSim || (sim == bestSim && (bestID == "" || entry.id < bestID))) {
+			bestSim = sim
+			bestID = entry.id
+		}
+	}
+	return bestID, bestSim, nil
+}
+
+func mergeTags(existing, incoming []string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	out := make([]string, 0, len(existing)+len(incoming))
+	for _, t := range existing {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	for _, t := range incoming {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func buildEmbedText(title, content string, tags []string) string {
+	embedText := title + "\n\n" + content
+	if len(tags) > 0 {
+		embedText += "\n\n" + strings.Join(tags, " ")
+	}
+	return embedText
+}
+
 // Lock acquires the store's exclusive lock.
 func (s *Store) Lock() { s.mu.Lock() }
 
@@ -358,6 +570,9 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 }
 
 // UpsertMemory inserts a new memory or updates an existing memory by ID.
+// When ID is empty and embeddings are available, passive deduplication checks
+// existing memories in the same bucket and scope and merges into the best match
+// whose cosine similarity exceeds the configured threshold (default 0.92).
 // It returns the stored record, a boolean indicating whether a new row was
 // created, and any error.
 func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult, bool, error) {
@@ -387,21 +602,11 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		harnessClean = "unknown"
 	}
 
-	memID := strings.TrimSpace(in.ID)
-	if memID == "" {
-		var err error
-		memID, err = generateID()
-		if err != nil {
-			return UpsertResult{}, false, err
-		}
-	}
-
-	embedText := titleClean + "\n\n" + contentClean
-	if len(tagsClean) > 0 {
-		embedText += "\n\n" + strings.Join(tagsClean, " ")
-	}
+	explicitID := strings.TrimSpace(in.ID)
+	embedText := buildEmbedText(titleClean, contentClean, tagsClean)
 
 	var (
+		embedVec      []float64
 		embeddingJSON sql.NullString
 		embedded      bool
 	)
@@ -409,6 +614,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		vec, err := s.embedder.Embed(ctx, embedText)
 		if err == nil && len(vec) > 0 {
 			if raw, merr := json.Marshal(vec); merr == nil {
+				embedVec = vec
 				embeddingJSON = sql.NullString{String: string(raw), Valid: true}
 				embedded = true
 			}
@@ -430,16 +636,26 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	}
 
-	tagsJSONBytes, err := json.Marshal(tagsClean)
-	if err != nil {
-		return UpsertResult{}, false, fmt.Errorf("marshal tags: %w", err)
-	}
-	tagsJSON := string(tagsJSONBytes)
-	tagsText := strings.Join(tagsClean, " ")
 	now := UTCNowISO()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	memID := explicitID
+	deduped := false
+	if memID == "" && len(embedVec) > 0 && s.dedupThreshold > 0 {
+		if matchID, _, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, embedVec); err == nil && matchID != "" {
+			memID = matchID
+			deduped = true
+		}
+	}
+	if memID == "" {
+		var err error
+		memID, err = generateID()
+		if err != nil {
+			return UpsertResult{}, false, err
+		}
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -448,21 +664,75 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	defer func() { _ = tx.Rollback() }()
 
 	var (
+		existingTitle     string
+		existingContent   string
+		existingTagsJSON  string
+		existingHarness   string
+		existingEmbJSON   sql.NullString
 		existingCreatedAt string
 		existingOcc       int
 		created           bool
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		"SELECT created_at, occurrence_count FROM memories WHERE id = ?",
+		`SELECT title, content, tags_json, source_harness, embedding_json, created_at, occurrence_count
+		 FROM memories WHERE id = ?`,
 		memID,
-	).Scan(&existingCreatedAt, &existingOcc)
+	).Scan(
+		&existingTitle,
+		&existingContent,
+		&existingTagsJSON,
+		&existingHarness,
+		&existingEmbJSON,
+		&existingCreatedAt,
+		&existingOcc,
+	)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		created = true
+		deduped = false
 	case err != nil:
 		return UpsertResult{}, false, fmt.Errorf("query existing memory: %w", err)
 	}
+
+	finalTitle := titleClean
+	finalContent := contentClean
+	finalTags := tagsClean
+	finalHarness := harnessClean
+	finalEmbJSON := embeddingJSON
+	finalVec := embedVec
+	finalEmbedded := embedded
+	logAction := "upsert"
+
+	if !created && deduped {
+		logAction = "dedup_merge"
+		existingTags := decodeTags(existingTagsJSON)
+		finalTags = mergeTags(existingTags, tagsClean)
+		if harnessClean == "unknown" && existingHarness != "" {
+			finalHarness = existingHarness
+		}
+		if strings.EqualFold(existingContent, contentClean) || strings.Contains(existingContent, contentClean) {
+			finalContent = existingContent
+			if existingTitle != "" {
+				finalTitle = existingTitle
+			}
+			if existingEmbJSON.Valid && existingEmbJSON.String != "" {
+				finalEmbJSON = existingEmbJSON
+				var prevVec []float64
+				if uerr := json.Unmarshal([]byte(existingEmbJSON.String), &prevVec); uerr == nil && len(prevVec) > 0 {
+					finalVec = prevVec
+					finalEmbedded = true
+				}
+			}
+		}
+	}
+
+	tagsJSONBytes, err := json.Marshal(finalTags)
+	if err != nil {
+		return UpsertResult{}, false, fmt.Errorf("marshal tags: %w", err)
+	}
+	tagsJSON := string(tagsJSONBytes)
+	tagsText := strings.Join(finalTags, " ")
 
 	var (
 		createdAt       string
@@ -478,8 +748,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				source_harness, embedding_json, occurrence_count,
 				access_count, last_accessed_at, created_at, updated_at, expires_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?)`,
-			memID, in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, createdAt, now, expiresAtSQL,
+			memID, in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
+			finalHarness, finalEmbJSON, createdAt, now, expiresAtSQL,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -498,8 +768,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				updated_at = ?,
 				expires_at = ?
 			WHERE id = ?`,
-			in.Bucket, scopeClean, titleClean, contentClean, tagsJSON,
-			harnessClean, embeddingJSON, now, expiresAtSQL, memID,
+			in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
+			finalHarness, finalEmbJSON, now, expiresAtSQL, memID,
 		)
 	}
 	if err != nil {
@@ -512,12 +782,12 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	if _, err := tx.ExecContext(
 		ctx,
 		"INSERT INTO memories_fts (memory_id, title, content, tags, scope) VALUES (?, ?, ?, ?, ?)",
-		memID, titleClean, contentClean, tagsText, scopeClean,
+		memID, finalTitle, finalContent, tagsText, scopeClean,
 	); err != nil {
 		return UpsertResult{}, false, fmt.Errorf("insert fts row: %w", err)
 	}
 
-	if err := logAccessTx(ctx, tx, memID, "upsert", "", harnessClean, now); err != nil {
+	if err := logAccessTx(ctx, tx, memID, logAction, "", finalHarness, now); err != nil {
 		return UpsertResult{}, false, err
 	}
 
@@ -525,15 +795,18 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, fmt.Errorf("commit upsert tx: %w", err)
 	}
 
+	s.putVectorCacheLocked(memID, in.Bucket, scopeClean, finalVec)
+
 	return UpsertResult{
 		ID:              memID,
 		Bucket:          in.Bucket,
 		Scope:           scopeClean,
-		Title:           titleClean,
-		Content:         contentClean,
-		Tags:            tagsClean,
-		SourceHarness:   harnessClean,
-		Embedded:        embedded,
+		Title:           finalTitle,
+		Content:         finalContent,
+		Tags:            finalTags,
+		SourceHarness:   finalHarness,
+		Embedded:        finalEmbedded,
+		Deduplicated:    deduped,
 		OccurrenceCount: occurrenceCount,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
@@ -657,9 +930,15 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 
 // DeleteMemory deletes a memory from both memories and memories_fts.
 func (s *Store) DeleteMemory(ctx context.Context, id string) (bool, error) {
+	_, deleted, err := s.DeleteMemoryReturning(ctx, id)
+	return deleted, err
+}
+
+// DeleteMemoryReturning deletes a memory and returns its metadata before deletion.
+func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, bool, error) {
 	memID := strings.TrimSpace(id)
 	if memID == "" {
-		return false, nil
+		return Memory{}, false, nil
 	}
 
 	s.mu.Lock()
@@ -667,26 +946,285 @@ func (s *Store) DeleteMemory(ctx context.Context, id string) (bool, error) {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("begin delete tx: %w", err)
+		return Memory{}, false, fmt.Errorf("begin delete tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, "DELETE FROM memories WHERE id = ?", memID)
-	if err != nil {
-		return false, fmt.Errorf("delete memory: %w", err)
+	mem, err := scanMemoryRow(tx.QueryRowContext(
+		ctx,
+		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
+		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+		 FROM memories WHERE id = ?`,
+		memID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Memory{}, false, nil
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
-		return false, fmt.Errorf("delete fts row: %w", err)
+	if err != nil {
+		return Memory{}, false, fmt.Errorf("query memory before delete: %w", err)
 	}
 
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memories WHERE id = ?", memID); err != nil {
+		return Memory{}, false, fmt.Errorf("delete memory: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
+		return Memory{}, false, fmt.Errorf("delete fts row: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Memory{}, false, fmt.Errorf("commit delete tx: %w", err)
+	}
+
+	s.deleteVectorCacheLocked(memID)
+	return mem, true, nil
+}
+
+// ListMemoriesWithEmbeddings returns all stored memories (optionally filtered by
+// bucket) along with their parsed embedding vectors.
+func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) ([]MemoryWithEmbedding, error) {
+	bucket = strings.TrimSpace(bucket)
+	if bucket != "" && !IsValidBucket(bucket) {
+		return nil, validationErr("bucket must be 'personal' or 'team'")
+	}
+
+	query := `SELECT id, bucket, scope, title, content, tags_json, source_harness,
+	                 occurrence_count, access_count, last_accessed_at, created_at, updated_at,
+	                 embedding_json
+	          FROM memories`
+	var args []any
+	if bucket != "" {
+		query += " WHERE bucket = ?"
+		args = append(args, bucket)
+	}
+	query += " ORDER BY updated_at DESC, id ASC"
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list memories with embeddings: %w", err)
+	}
+	defer rows.Close()
+
+	var result []MemoryWithEmbedding
+	for rows.Next() {
+		var (
+			m              Memory
+			tagsJSON       string
+			lastAccessedAt sql.NullString
+			embJSON        sql.NullString
+		)
+		if err := rows.Scan(
+			&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
+			&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
+			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan memory with embedding: %w", err)
+		}
+		m.Tags = decodeTags(tagsJSON)
+		if lastAccessedAt.Valid && lastAccessedAt.String != "" {
+			val := lastAccessedAt.String
+			m.LastAccessedAt = &val
+		}
+		var vec []float64
+		if embJSON.Valid && embJSON.String != "" {
+			_ = json.Unmarshal([]byte(embJSON.String), &vec)
+		}
+		result = append(result, MemoryWithEmbedding{
+			Memory:    m,
+			Embedding: vec,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate memories with embeddings: %w", err)
+	}
+	return result, nil
+}
+
+// UpdateMemoryConsolidated updates a memory's text, tags, embedding, FTS index,
+// and frequency counters in place during distillation.
+func (s *Store) UpdateMemoryConsolidated(
+	ctx context.Context,
+	id, title, content string,
+	tags []string,
+	occurrenceCount, accessCount int,
+	lastAccessedAt *string,
+) (Memory, error) {
+	memID := strings.TrimSpace(id)
+	titleClean := strings.TrimSpace(title)
+	contentClean := strings.TrimSpace(content)
+	if memID == "" || titleClean == "" || contentClean == "" {
+		return Memory{}, validationErr("id, title, and content must be non-empty")
+	}
+	if occurrenceCount < 1 {
+		occurrenceCount = 1
+	}
+	if accessCount < 0 {
+		accessCount = 0
+	}
+
+	tagsClean := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, t := range tags {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		tagsClean = append(tagsClean, trimmed)
+	}
+
+	var (
+		newVec     []float64
+		newEmbJSON sql.NullString
+		hasNewEmb  bool
+	)
+	if s.embedder != nil {
+		vec, err := s.embedder.Embed(ctx, buildEmbedText(titleClean, contentClean, tagsClean))
+		if err == nil && len(vec) > 0 {
+			if raw, merr := json.Marshal(vec); merr == nil {
+				newVec = vec
+				newEmbJSON = sql.NullString{String: string(raw), Valid: true}
+				hasNewEmb = true
+			}
+		}
+	}
+
+	tagsJSONBytes, err := json.Marshal(tagsClean)
+	if err != nil {
+		return Memory{}, fmt.Errorf("marshal tags: %w", err)
+	}
+	tagsJSON := string(tagsJSONBytes)
+	tagsText := strings.Join(tagsClean, " ")
+	now := UTCNowISO()
+
+	var lastAcc sql.NullString
+	if lastAccessedAt != nil && strings.TrimSpace(*lastAccessedAt) != "" {
+		lastAcc = sql.NullString{String: strings.TrimSpace(*lastAccessedAt), Valid: true}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Memory{}, fmt.Errorf("begin consolidated update tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	mem, err := scanMemoryRow(tx.QueryRowContext(
+		ctx,
+		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
+		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+		 FROM memories WHERE id = ?`,
+		memID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Memory{}, ErrNotFound
+	}
+	if err != nil {
+		return Memory{}, fmt.Errorf("query memory for consolidation: %w", err)
+	}
+
+	if hasNewEmb {
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE memories SET
+				title = ?,
+				content = ?,
+				tags_json = ?,
+				embedding_json = ?,
+				occurrence_count = ?,
+				access_count = ?,
+				last_accessed_at = ?,
+				updated_at = ?
+			WHERE id = ?`,
+			titleClean, contentClean, tagsJSON, newEmbJSON,
+			occurrenceCount, accessCount, lastAcc, now, memID,
+		)
+	} else {
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE memories SET
+				title = ?,
+				content = ?,
+				tags_json = ?,
+				occurrence_count = ?,
+				access_count = ?,
+				last_accessed_at = ?,
+				updated_at = ?
+			WHERE id = ?`,
+			titleClean, contentClean, tagsJSON,
+			occurrenceCount, accessCount, lastAcc, now, memID,
+		)
+	}
+	if err != nil {
+		return Memory{}, fmt.Errorf("update consolidated memory: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
+		return Memory{}, fmt.Errorf("delete fts row: %w", err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		"INSERT INTO memories_fts (memory_id, title, content, tags, scope) VALUES (?, ?, ?, ?, ?)",
+		memID, titleClean, contentClean, tagsText, mem.Scope,
+	); err != nil {
+		return Memory{}, fmt.Errorf("insert fts row: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Memory{}, fmt.Errorf("commit consolidated update tx: %w", err)
+	}
+
+	if hasNewEmb {
+		s.putVectorCacheLocked(memID, mem.Bucket, mem.Scope, newVec)
+	}
+
+	mem.Title = titleClean
+	mem.Content = contentClean
+	mem.Tags = tagsClean
+	mem.OccurrenceCount = occurrenceCount
+	mem.AccessCount = accessCount
+	if lastAcc.Valid {
+		val := lastAcc.String
+		mem.LastAccessedAt = &val
+	} else {
+		mem.LastAccessedAt = nil
+	}
+	mem.UpdatedAt = now
+	return mem, nil
+}
+
+// UpdateMemoryAccessCount updates a memory's access_count in place without
+// modifying updated_at or last_accessed_at (used for staleness decay).
+func (s *Store) UpdateMemoryAccessCount(ctx context.Context, id string, accessCount int) error {
+	if accessCount < 0 {
+		accessCount = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(
+		ctx,
+		"UPDATE memories SET access_count = ? WHERE id = ?",
+		accessCount, strings.TrimSpace(id),
+	)
+	if err != nil {
+		return fmt.Errorf("update access_count: %w", err)
+	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("check rows affected: %w", err)
+		return fmt.Errorf("check access_count rows affected: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit delete tx: %w", err)
+	if affected == 0 {
+		return ErrNotFound
 	}
-	return affected > 0, nil
+	return nil
 }
 
 // DeleteExpired removes all memories whose expires_at is in the past.

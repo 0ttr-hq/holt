@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -19,25 +20,61 @@ import (
 // MaxBodyBytes limits JSON request bodies to 2 MiB.
 const MaxBodyBytes int64 = 2 * 1024 * 1024
 
+// Option configures optional Server behavior.
+type Option func(*serverConfig)
+
+type serverConfig struct {
+	webhookURL    string
+	webhookClient *http.Client
+}
+
+// WithWebhookURL configures an HTTP endpoint that receives POSTed JSON events
+// on every memory create, update, or delete.
+func WithWebhookURL(url string) Option {
+	return func(cfg *serverConfig) {
+		cfg.webhookURL = strings.TrimSpace(url)
+	}
+}
+
+// WithWebhookClient overrides the *http.Client used for webhook deliveries.
+func WithWebhookClient(client *http.Client) Option {
+	return func(cfg *serverConfig) {
+		cfg.webhookClient = client
+	}
+}
+
 // Server implements Holt's HTTP API.
 type Server struct {
 	store     *store.Store
 	syncMgr   *holtsync.Manager
 	authToken string
 	logger    *slog.Logger
+	webhooks  *webhookDispatcher
 }
 
 // NewServer creates a new HTTP API handler backed by st and authToken.
-func NewServer(st *store.Store, authToken string, logger *slog.Logger) *Server {
+func NewServer(st *store.Store, authToken string, logger *slog.Logger, opts ...Option) *Server {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	return &Server{
 		store:     st,
 		syncMgr:   holtsync.NewManager(st),
 		authToken: authToken,
 		logger:    logger,
+		webhooks:  newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
 	}
+}
+
+// WaitWebhooks blocks until all in-flight webhook deliveries finish or ctx expires.
+func (s *Server) WaitWebhooks(ctx context.Context) error {
+	return s.webhooks.Wait(ctx)
 }
 
 // ServeHTTP dispatches all Holt HTTP routes with consistent JSON error handling.
@@ -302,9 +339,18 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := http.StatusOK
+	eventType := "update"
 	if created {
 		status = http.StatusCreated
+		eventType = "create"
 	}
+	s.webhooks.Emit(WebhookEvent{
+		Event:     eventType,
+		MemoryID:  res.ID,
+		Title:     res.Title,
+		Bucket:    res.Bucket,
+		Timestamp: res.UpdatedAt,
+	})
 	writeJSON(w, status, res)
 }
 
@@ -397,7 +443,7 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id string) {
-	deleted, err := s.store.DeleteMemory(r.Context(), id)
+	deletedMem, deleted, err := s.store.DeleteMemoryReturning(r.Context(), id)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -406,6 +452,13 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory not found"})
 		return
 	}
+	s.webhooks.Emit(WebhookEvent{
+		Event:     "delete",
+		MemoryID:  deletedMem.ID,
+		Title:     deletedMem.Title,
+		Bucket:    deletedMem.Bucket,
+		Timestamp: store.UTCNowISO(),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted": true,
 		"id":      id,
