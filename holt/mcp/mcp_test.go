@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/0ttr-hq/holt/internal/api"
-	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/holt/api"
+	"github.com/0ttr-hq/holt/holt/store"
 )
 
 const testToken = "test-mcp-token-98765"

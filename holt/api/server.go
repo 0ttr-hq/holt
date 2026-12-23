@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/0ttr-hq/holt/internal/store"
-	holtsync "github.com/0ttr-hq/holt/internal/sync"
+	"github.com/0ttr-hq/holt/holt/store"
+	holtsync "github.com/0ttr-hq/holt/holt/sync"
 )
 
 // MaxBodyBytes limits JSON request bodies to 2 MiB.

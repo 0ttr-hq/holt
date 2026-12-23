@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0ttr-hq/holt/internal/embed"
-	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/holt/embed"
+	"github.com/0ttr-hq/holt/holt/store"
 	_ "modernc.org/sqlite"
 )
 

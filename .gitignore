@@ -1,4 +1,5 @@
 /holt
+!/holt/
 __pycache__/
 *.pyc
 *.pyo

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/holt/store"
 	_ "modernc.org/sqlite"
 )
 

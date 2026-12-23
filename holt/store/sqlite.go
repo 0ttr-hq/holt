@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/0ttr-hq/holt/internal/embed"
+	"github.com/0ttr-hq/holt/holt/embed"
 	_ "modernc.org/sqlite"
 )
 

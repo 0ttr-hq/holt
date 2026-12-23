@@ -17,10 +17,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/0ttr-hq/holt/internal/api"
-	"github.com/0ttr-hq/holt/internal/embed"
-	"github.com/0ttr-hq/holt/internal/mcp"
-	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/holt/api"
+	"github.com/0ttr-hq/holt/holt/embed"
+	"github.com/0ttr-hq/holt/holt/mcp"
+	"github.com/0ttr-hq/holt/holt/store"
 )
 
 const (

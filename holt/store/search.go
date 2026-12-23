@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/0ttr-hq/holt/internal/vector"
+	"github.com/0ttr-hq/holt/holt/vector"
 )
 
 const summaryMaxRunes = 160
