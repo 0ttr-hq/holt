@@ -805,17 +805,8 @@ func (s *Server) callMemoryBulkAdd(ctx context.Context, raw json.RawMessage) (an
 	items := make([]map[string]any, len(args.Items))
 	for i, item := range args.Items {
 		bucket := strings.TrimSpace(item.Bucket)
-		if bucket == "" {
-			return nil, newToolError("item %d: bucket is required", i), nil
-		}
 		title := strings.TrimSpace(item.Title)
-		if title == "" {
-			return nil, newToolError("item %d: title is required", i), nil
-		}
 		content := strings.TrimSpace(item.Content)
-		if content == "" {
-			return nil, newToolError("item %d: content is required", i), nil
-		}
 		scope := strings.TrimSpace(item.Scope)
 		if scope == "" {
 			scope = "global"

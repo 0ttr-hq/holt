@@ -728,4 +728,24 @@ func TestMemoryBulkAddTool(t *testing.T) {
 	if mixedPayload["succeeded"] != float64(1) || mixedPayload["failed"] != float64(1) {
 		t.Fatalf("unexpected mixed result: %+v", mixedPayload)
 	}
+
+	// Partial failure: empty title/content alongside a valid item.
+	// These should NOT abort the entire batch; the store validates per-item.
+	mixedEmpty := env.callTool(rwSrv, "memory_bulk_add", map[string]any{
+		"items": []map[string]any{
+			{"bucket": "team", "title": "Valid", "content": "This one is fine"},
+			{"bucket": "team", "title": "", "content": "Missing title"},
+			{"bucket": "team", "title": "No content", "content": ""},
+		},
+	})
+	if isToolError(mixedEmpty) {
+		t.Fatalf("expected partial success for empty title/content, got tool error: %s", resultText(t, mixedEmpty))
+	}
+	var emptyPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, mixedEmpty)), &emptyPayload); err != nil {
+		t.Fatalf("decode empty-field response: %v", err)
+	}
+	if emptyPayload["succeeded"] != float64(1) || emptyPayload["failed"] != float64(2) {
+		t.Fatalf("expected 1 succeeded and 2 failed for empty title/content mix: %+v", emptyPayload)
+	}
 }
