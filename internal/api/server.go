@@ -158,6 +158,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			s.handleGetMemory(w, r, memID)
+		case http.MethodPatch:
+			s.handlePatchMemory(w, r, memID)
 		case http.MethodDelete:
 			s.handleDeleteMemory(w, r, memID)
 		default:
@@ -387,6 +389,43 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.store.BatchGetMemories(r.Context(), req.IDs, strings.TrimSpace(r.Header.Get("X-Holt-Caller")))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+type patchRequest struct {
+	Title    *string   `json:"title"`
+	Content  *string   `json:"content"`
+	Tags     *[]string `json:"tags"`
+	Scope    *string   `json:"scope"`
+	Bucket   *string   `json:"bucket"`
+	Metadata *string   `json:"metadata"`
+}
+
+func (s *Server) handlePatchMemory(w http.ResponseWriter, r *http.Request, id string) {
+	var req patchRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+
+	// At least one field must be provided.
+	if req.Title == nil && req.Content == nil && req.Tags == nil &&
+		req.Scope == nil && req.Bucket == nil && req.Metadata == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "at least one field must be provided"})
+		return
+	}
+
+	res, err := s.store.PatchMemory(r.Context(), id, store.PatchInput{
+		Title:    req.Title,
+		Content:  req.Content,
+		Tags:     req.Tags,
+		Scope:    req.Scope,
+		Bucket:   req.Bucket,
+		Metadata: req.Metadata,
+	})
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

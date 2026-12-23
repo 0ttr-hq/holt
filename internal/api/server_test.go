@@ -511,3 +511,152 @@ func TestEdgeCasesDefaultsRecentAndFTSFallback(t *testing.T) {
 		t.Fatalf("expected 400 for non-array tags, got %d", status)
 	}
 }
+
+func TestPatchMemoryPartialUpdate(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "holt.db")
+	env := newTestEnv(t, dbPath, testToken)
+
+	// Seed a memory with known content and embedding.
+	status, created, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id": "patch-1", "bucket": "team", "scope": "backend",
+		"title": "Original title", "content": "Original sqlite content for FTS5 indexing.",
+		"tags": []string{"sqlite", "ops"}, "source_harness": "cli",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d %+v", status, created)
+	}
+	if created["embedded"] != true {
+		t.Fatalf("expected initial embedding, got embedded=%v", created["embedded"])
+	}
+	origContent := created["content"].(string)
+
+	// --- AC1: PATCH with only tags updates tags without touching content ---
+	status, patched, _ := env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"tags": []string{"sqlite", "ops", "patched"},
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on tags-only patch, got %d %+v", status, patched)
+	}
+	if patched["content"] != origContent {
+		t.Fatalf("content changed on tags-only patch: got %q want %q", patched["content"], origContent)
+	}
+	patchedTags := patched["tags"].([]any)
+	if len(patchedTags) != 3 || patchedTags[2] != "patched" {
+		t.Fatalf("unexpected tags after patch: %+v", patchedTags)
+	}
+	// occurrence_count should increment (was 1, now 2).
+	if patched["occurrence_count"] != float64(2) {
+		t.Fatalf("expected occurrence_count=2, got %v", patched["occurrence_count"])
+	}
+
+	// --- AC3: Embedding unchanged if content unchanged ---
+	if patched["embedded"] != true {
+		t.Fatalf("expected embedding preserved on tags-only patch, got embedded=%v", patched["embedded"])
+	}
+
+	// --- AC2: FTS5 reflects the change (new tag is searchable) ---
+	status, searchRes, _ := env.doJSON(http.MethodGet, "/memories/search?q=patched&bucket=team", nil, testToken, true)
+	if status != http.StatusOK || searchRes["count"] != float64(1) {
+		t.Fatalf("expected 1 search result for new tag, got %d %+v", status, searchRes)
+	}
+	results := searchRes["results"].([]any)
+	if results[0].(map[string]any)["id"] != "patch-1" {
+		t.Fatalf("expected patch-1 in search results, got %+v", results)
+	}
+
+	// --- AC4: Partial update of title only ---
+	status, titlePatch, _ := env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"title": "Updated title",
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on title-only patch, got %d", status)
+	}
+	if titlePatch["title"] != "Updated title" || titlePatch["content"] != origContent {
+		t.Fatalf("title patch failed: %+v", titlePatch)
+	}
+	if titlePatch["occurrence_count"] != float64(3) {
+		t.Fatalf("expected occurrence_count=3, got %v", titlePatch["occurrence_count"])
+	}
+
+	// FTS5: search by new title.
+	status, titleSearch, _ := env.doJSON(http.MethodGet, "/memories/search?q=Updated+title", nil, testToken, true)
+	if status != http.StatusOK || titleSearch["count"] != float64(1) {
+		t.Fatalf("expected title searchable after patch: %d %+v", status, titleSearch)
+	}
+
+	// --- AC4: Partial update of content only (triggers re-embed) ---
+	status, contentPatch, _ := env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"content": "New deployment terraform content for infrastructure.",
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on content-only patch, got %d", status)
+	}
+	if contentPatch["content"] != "New deployment terraform content for infrastructure." {
+		t.Fatalf("content not updated: %+v", contentPatch)
+	}
+	if contentPatch["embedded"] != true {
+		t.Fatalf("expected re-embedding on content change, got embedded=%v", contentPatch["embedded"])
+	}
+
+	// FTS5: search by new content.
+	status, contentSearch, _ := env.doJSON(http.MethodGet, "/memories/search?q=terraform+infrastructure", nil, testToken, true)
+	if status != http.StatusOK || contentSearch["count"] != float64(1) {
+		t.Fatalf("expected new content searchable: %d %+v", status, contentSearch)
+	}
+
+	// --- AC4: Partial update of scope ---
+	status, scopePatch, _ := env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"scope": "frontend",
+	}, testToken, true)
+	if status != http.StatusOK || scopePatch["scope"] != "frontend" {
+		t.Fatalf("scope patch failed: %d %+v", status, scopePatch)
+	}
+
+	// --- AC4: Partial update of bucket ---
+	status, bucketPatch, _ := env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"bucket": "personal",
+	}, testToken, true)
+	if status != http.StatusOK || bucketPatch["bucket"] != "personal" {
+		t.Fatalf("bucket patch failed: %d %+v", status, bucketPatch)
+	}
+
+	// --- Error cases ---
+
+	// PATCH nonexistent memory returns 404.
+	status, _, _ = env.doJSON(http.MethodPatch, "/memories/nonexistent", map[string]any{
+		"title": "Nope",
+	}, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent memory patch, got %d", status)
+	}
+
+	// PATCH with empty body returns 400.
+	status, _, _ = env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty patch, got %d", status)
+	}
+
+	// PATCH with invalid bucket returns 400.
+	status, _, _ = env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"bucket": "invalid",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid bucket in patch, got %d", status)
+	}
+
+	// PATCH with empty title returns 400.
+	status, _, _ = env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"title": "",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty title in patch, got %d", status)
+	}
+
+	// PATCH with empty content returns 400.
+	status, _, _ = env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"content": "",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty content in patch, got %d", status)
+	}
+}

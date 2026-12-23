@@ -384,6 +384,124 @@ func TestTwoPhaseIndexBatchAndAnalytics(t *testing.T) {
 	}
 }
 
+func TestPatchMemoryStoreLevel(t *testing.T) {
+	ctx := context.Background()
+	embedCalls := 0
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		embedCalls++
+		return deterministicVector(text), nil
+	}}
+
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Seed.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "pm-1",
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "SQLite setup",
+		Content:       "Use WAL mode for sqlite databases.",
+		Tags:          []string{"sqlite", "config"},
+		SourceHarness: "cli",
+	})
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	embedCallsAfterCreate := embedCalls
+
+	// Patch tags only - should NOT call embedder.
+	tags := []string{"sqlite", "config", "patched"}
+	res, err := st.PatchMemory(ctx, "pm-1", PatchInput{Tags: &tags})
+	if err != nil {
+		t.Fatalf("PatchMemory tags-only: %v", err)
+	}
+	if res.Content != "Use WAL mode for sqlite databases." {
+		t.Fatalf("content changed on tags-only patch: %q", res.Content)
+	}
+	if len(res.Tags) != 3 || res.Tags[2] != "patched" {
+		t.Fatalf("tags not updated: %+v", res.Tags)
+	}
+	if res.OccurrenceCount != 2 {
+		t.Fatalf("expected occurrence_count=2, got %d", res.OccurrenceCount)
+	}
+	if res.Embedded != true {
+		t.Fatalf("expected existing embedding preserved")
+	}
+	if embedCalls != embedCallsAfterCreate {
+		t.Fatalf("embedder called on tags-only patch: calls=%d want=%d", embedCalls, embedCallsAfterCreate)
+	}
+
+	// Patch content - SHOULD call embedder.
+	newContent := "Deploy terraform infrastructure with docker."
+	res, err = st.PatchMemory(ctx, "pm-1", PatchInput{Content: &newContent})
+	if err != nil {
+		t.Fatalf("PatchMemory content: %v", err)
+	}
+	if res.Content != newContent {
+		t.Fatalf("content not updated: %q", res.Content)
+	}
+	if embedCalls != embedCallsAfterCreate+1 {
+		t.Fatalf("expected embedder called on content change: calls=%d want=%d", embedCalls, embedCallsAfterCreate+1)
+	}
+	if res.OccurrenceCount != 3 {
+		t.Fatalf("expected occurrence_count=3, got %d", res.OccurrenceCount)
+	}
+
+	// Patch nonexistent memory.
+	title := "Nope"
+	_, err = st.PatchMemory(ctx, "nonexistent", PatchInput{Title: &title})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Patch with invalid bucket.
+	badBucket := "invalid"
+	_, err = st.PatchMemory(ctx, "pm-1", PatchInput{Bucket: &badBucket})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for invalid bucket, got %v", err)
+	}
+
+	// Patch with empty title.
+	emptyTitle := ""
+	_, err = st.PatchMemory(ctx, "pm-1", PatchInput{Title: &emptyTitle})
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for empty title, got %v", err)
+	}
+
+	// Patch with empty content.
+	emptyContent := "   "
+	_, err = st.PatchMemory(ctx, "pm-1", PatchInput{Content: &emptyContent})
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for empty content, got %v", err)
+	}
+
+	// Verify FTS5 reflects content change: search for new content.
+	searchRes, err := st.Search(ctx, SearchParams{Query: "terraform docker", Bucket: "team", Limit: 5})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if searchRes.Count != 1 || searchRes.Results[0].ID != "pm-1" {
+		t.Fatalf("FTS5 not updated after patch: %+v", searchRes)
+	}
+
+	// Verify old content is NOT in FTS5 (vector may still match via embedding similarity,
+	// but FTS5 text search for the exact old words should not match).
+	oldSearch, err := st.Search(ctx, SearchParams{Query: "WAL mode", Bucket: "team", Limit: 5})
+	if err != nil {
+		t.Fatalf("Search old content: %v", err)
+	}
+	for _, r := range oldSearch.Results {
+		if r.ID == "pm-1" && r.FTSScore > 0 {
+			t.Fatalf("old content still in FTS5 index (fts_score > 0): %+v", r)
+		}
+	}
+}
+
 func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
 	st, err := Open(dbPath, nil)

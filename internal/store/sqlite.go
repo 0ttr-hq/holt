@@ -608,6 +608,204 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 	}, nil
 }
 
+// PatchInput contains optional fields for a partial memory update.
+// Only non-nil fields are applied. At least one field must be non-nil.
+type PatchInput struct {
+	Title    *string
+	Content  *string
+	Tags     *[]string
+	Scope    *string
+	Bucket   *string
+	Metadata *string
+}
+
+// PatchResult is returned by PATCH /memories/{id}.
+type PatchResult struct {
+	ID              string   `json:"id"`
+	Bucket          string   `json:"bucket"`
+	Scope           string   `json:"scope"`
+	Title           string   `json:"title"`
+	Content         string   `json:"content"`
+	Tags            []string `json:"tags"`
+	SourceHarness   string   `json:"source_harness"`
+	Embedded        bool     `json:"embedded"`
+	OccurrenceCount int      `json:"occurrence_count"`
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at"`
+}
+
+// PatchMemory applies a partial update to an existing memory by ID.
+// Only non-nil fields in PatchInput are changed. It increments occurrence_count,
+// re-indexes FTS5, and re-embeds only if content changed.
+func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (PatchResult, error) {
+	memID := strings.TrimSpace(id)
+	if memID == "" {
+		return PatchResult{}, ErrNotFound
+	}
+
+	// Validate bucket if provided.
+	if in.Bucket != nil && !IsValidBucket(*in.Bucket) {
+		return PatchResult{}, validationErr("bucket must be 'personal' or 'team'")
+	}
+
+	// Validate title/content if provided.
+	if in.Title != nil && strings.TrimSpace(*in.Title) == "" {
+		return PatchResult{}, validationErr("title must be a non-empty string")
+	}
+	if in.Content != nil && strings.TrimSpace(*in.Content) == "" {
+		return PatchResult{}, validationErr("content must be a non-empty string")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("begin patch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Read existing memory.
+	var (
+		existing       Memory
+		tagsJSON       string
+		lastAccessedAt sql.NullString
+		embeddingJSON  sql.NullString
+	)
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
+		        embedding_json, occurrence_count, access_count, last_accessed_at,
+		        created_at, updated_at
+		 FROM memories WHERE id = ?`,
+		memID,
+	).Scan(
+		&existing.ID, &existing.Bucket, &existing.Scope,
+		&existing.Title, &existing.Content, &tagsJSON,
+		&existing.SourceHarness, &embeddingJSON,
+		&existing.OccurrenceCount, &existing.AccessCount,
+		&lastAccessedAt, &existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PatchResult{}, ErrNotFound
+	}
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("query memory for patch: %w", err)
+	}
+	existing.Tags = decodeTags(tagsJSON)
+
+	// Apply patches.
+	contentChanged := false
+	if in.Title != nil {
+		existing.Title = strings.TrimSpace(*in.Title)
+	}
+	if in.Content != nil {
+		newContent := strings.TrimSpace(*in.Content)
+		if newContent != existing.Content {
+			contentChanged = true
+		}
+		existing.Content = newContent
+	}
+	if in.Tags != nil {
+		cleaned := make([]string, 0, len(*in.Tags))
+		for _, t := range *in.Tags {
+			if trimmed := strings.TrimSpace(t); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		existing.Tags = cleaned
+	}
+	if in.Scope != nil {
+		scopeClean := strings.TrimSpace(*in.Scope)
+		if scopeClean == "" {
+			scopeClean = "global"
+		}
+		existing.Scope = scopeClean
+	}
+	if in.Bucket != nil {
+		existing.Bucket = *in.Bucket
+	}
+
+	// Re-embed only if content changed.
+	var embedded bool
+	if contentChanged && s.embedder != nil {
+		embedText := existing.Title + "\n\n" + existing.Content
+		if len(existing.Tags) > 0 {
+			embedText += "\n\n" + strings.Join(existing.Tags, " ")
+		}
+		vec, embedErr := s.embedder.Embed(ctx, embedText)
+		if embedErr == nil && len(vec) > 0 {
+			if raw, merr := json.Marshal(vec); merr == nil {
+				embeddingJSON = sql.NullString{String: string(raw), Valid: true}
+				embedded = true
+			}
+		}
+	} else if !contentChanged && embeddingJSON.Valid {
+		// Keep existing embedding.
+		embedded = true
+	}
+
+	newTagsJSONBytes, err := json.Marshal(existing.Tags)
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("marshal tags: %w", err)
+	}
+	now := UTCNowISO()
+
+	_, err = tx.ExecContext(
+		ctx,
+		`UPDATE memories SET
+			bucket = ?,
+			scope = ?,
+			title = ?,
+			content = ?,
+			tags_json = ?,
+			embedding_json = ?,
+			occurrence_count = occurrence_count + 1,
+			updated_at = ?
+		WHERE id = ?`,
+		existing.Bucket, existing.Scope, existing.Title, existing.Content,
+		string(newTagsJSONBytes), embeddingJSON, now, memID,
+	)
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("update memory row: %w", err)
+	}
+
+	// Re-index FTS5.
+	tagsText := strings.Join(existing.Tags, " ")
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
+		return PatchResult{}, fmt.Errorf("delete fts row: %w", err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		"INSERT INTO memories_fts (memory_id, title, content, tags, scope) VALUES (?, ?, ?, ?, ?)",
+		memID, existing.Title, existing.Content, tagsText, existing.Scope,
+	); err != nil {
+		return PatchResult{}, fmt.Errorf("insert fts row: %w", err)
+	}
+
+	if err := logAccessTx(ctx, tx, memID, "patch", "", "", now); err != nil {
+		return PatchResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PatchResult{}, fmt.Errorf("commit patch tx: %w", err)
+	}
+
+	return PatchResult{
+		ID:              memID,
+		Bucket:          existing.Bucket,
+		Scope:           existing.Scope,
+		Title:           existing.Title,
+		Content:         existing.Content,
+		Tags:            existing.Tags,
+		SourceHarness:   existing.SourceHarness,
+		Embedded:        embedded,
+		OccurrenceCount: existing.OccurrenceCount + 1,
+		CreatedAt:       existing.CreatedAt,
+		UpdatedAt:       now,
+	}, nil
+}
+
 // DeleteMemory deletes a memory from both memories and memories_fts.
 func (s *Store) DeleteMemory(ctx context.Context, id string) (bool, error) {
 	memID := strings.TrimSpace(id)
