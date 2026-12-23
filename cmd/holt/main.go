@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/0ttr-hq/holt/holt/api"
+	"github.com/0ttr-hq/holt/holt/distill"
 	"github.com/0ttr-hq/holt/holt/embed"
 	"github.com/0ttr-hq/holt/holt/mcp"
 	"github.com/0ttr-hq/holt/holt/store"
@@ -91,6 +92,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  holt [serve] [flags]   Run the HTTP memory server")
 	fmt.Fprintln(w, "  holt mcp [flags]       Run the MCP JSON-RPC 2.0 stdio server")
+	fmt.Fprintln(w, "  holt distill [flags]   Run nightly memory consolidation")
 	fmt.Fprintln(w, "  holt version           Print version information")
 }
 
@@ -104,6 +106,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runServe(args[1:], stderr)
 	case "mcp":
 		return runMCP(args[1:], stdin, stdout, stderr)
+	case "distill":
+		return runDistill(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "holt %s\n", Version)
 		return 0
@@ -132,6 +136,7 @@ func runServe(args []string, stderr io.Writer) int {
 	embedModel := fs.String("embed-model", envOrDefault("OLLAMA_EMBED_MODEL", embed.DefaultEmbedModel), "Ollama embedding model name")
 	embedTimeout := fs.Float64("embed-timeout", envFloatOrDefault("OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama request timeout in seconds")
 	tokenFlag := fs.String("token", os.Getenv("MEMORY_SERVICE_TOKEN"), "Bearer auth token")
+	webhookURL := fs.String("webhook-url", envOrDefault("MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -159,7 +164,7 @@ func runServe(args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	handler := api.NewServer(st, token, logger)
+	handler := api.NewServer(st, token, logger, api.WithWebhookURL(*webhookURL))
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	httpServer := &http.Server{
 		Addr:              addr,
@@ -173,7 +178,12 @@ func runServe(args []string, stderr io.Writer) int {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("holt server listening", "addr", addr, "db", resolvedDB, "embeddings", strings.TrimSpace(*ollamaURL) != "")
+		logger.Info("holt server listening",
+			"addr", addr,
+			"db", resolvedDB,
+			"embeddings", strings.TrimSpace(*ollamaURL) != "",
+			"webhook", strings.TrimSpace(*webhookURL) != "",
+		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -195,6 +205,9 @@ func runServe(args []string, stderr io.Writer) int {
 
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http server shutdown error", "err", err)
+	}
+	if err := handler.WaitWebhooks(shutdownCtx); err != nil {
+		logger.Warn("timed out waiting for in-flight webhooks", "err", err)
 	}
 	if err := st.Close(); err != nil {
 		logger.Error("store close error", "err", err)
@@ -240,6 +253,107 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "holt mcp error: %v\n", err)
 		return 1
+	}
+	return 0
+}
+
+func runDistill(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("distill", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	ollamaURL := fs.String("ollama-url", envOrDefault("OLLAMA_URL", distill.DefaultOllamaBaseURL), "Ollama base URL (empty disables LLM consolidation and re-embedding)")
+	model := fs.String("model", envOrDefault("HOLT_DISTILL_MODEL", distill.DefaultModel), "Ollama LLM model name")
+	embedModel := fs.String("embed-model", envOrDefault("OLLAMA_EMBED_MODEL", embed.DefaultEmbedModel), "Ollama embedding model name")
+	dryRun := fs.Bool("dry-run", false, "Preview consolidation changes without modifying the database")
+	dbPath := fs.String("db", envOrDefault("MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path or :memory:")
+	tokenFlag := fs.String("token", os.Getenv("MEMORY_SERVICE_TOKEN"), "Bearer auth token")
+	format := fs.String("format", "text", "Output format: text or json")
+	jsonOut := fs.Bool("json", false, "Output summary as JSON (shorthand for --format json)")
+	bucket := fs.String("bucket", "", "Optional bucket filter (personal or team)")
+	dedupThreshold := fs.Float64("dedup-threshold", distill.DefaultDedupThreshold, "Cosine similarity threshold for near-duplicate merging")
+	staleDays := fs.Int("stale-days", distill.DefaultStaleDays, "Days without access before decaying access_count")
+	decayFactor := fs.Float64("decay-factor", distill.DefaultDecayFactor, "Multiplicative decay factor for stale access_count")
+	pruneThreshold := fs.Float64("prune-threshold", distill.DefaultPruneThreshold, "Minimum relevance score to keep a memory (0 disables pruning)")
+	llmTimeout := fs.Float64("llm-timeout", distill.DefaultLLMTimeout.Seconds(), "Ollama LLM request timeout in seconds")
+	embedTimeout := fs.Float64("embed-timeout", envFloatOrDefault("OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama embed timeout in seconds")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	outFormat := strings.ToLower(strings.TrimSpace(*format))
+	if *jsonOut {
+		outFormat = "json"
+	}
+	if outFormat != "text" && outFormat != "json" {
+		fmt.Fprintf(stderr, "holt distill error: invalid format %q (expected text or json)\n", outFormat)
+		return 2
+	}
+
+	bucketClean := strings.TrimSpace(*bucket)
+	if bucketClean != "" && !store.IsValidBucket(bucketClean) {
+		fmt.Fprintf(stderr, "holt distill error: bucket must be 'personal' or 'team'\n")
+		return 2
+	}
+
+	if _, err := resolveToken(*tokenFlag); err != nil {
+		fmt.Fprintf(stderr, "holt distill error: failed to resolve token: %v\n", err)
+		return 1
+	}
+
+	resolvedDB := mcp.ExpandHome(strings.TrimSpace(*dbPath))
+	embedDur := time.Duration(*embedTimeout * float64(time.Second))
+	if embedDur <= 0 {
+		embedDur = embed.DefaultEmbedTimeout
+	}
+	llmDur := time.Duration(*llmTimeout * float64(time.Second))
+	if llmDur <= 0 {
+		llmDur = distill.DefaultLLMTimeout
+	}
+
+	var embedder embed.Embedder
+	var llmClient distill.LLMClient
+	if strings.TrimSpace(*ollamaURL) != "" {
+		embedder = embed.NewOllamaEmbedder(distill.EmbedEndpointFromURL(*ollamaURL), *embedModel, embedDur)
+		llmClient = distill.NewOllamaClient(*ollamaURL, *model, llmDur)
+	}
+
+	st, err := store.Open(resolvedDB, embedder)
+	if err != nil {
+		fmt.Fprintf(stderr, "holt distill error: failed to open sqlite store: %v\n", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := distill.Config{
+		DedupThreshold: *dedupThreshold,
+		StaleDays:      *staleDays,
+		DecayFactor:    *decayFactor,
+		PruneThreshold: *pruneThreshold,
+		DryRun:         *dryRun,
+		Bucket:         bucketClean,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	d := distill.NewDistiller(st, llmClient, cfg)
+	summary, err := d.Run(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "holt distill error: %v\n", err)
+		return 1
+	}
+
+	if outFormat == "json" {
+		if err := summary.FormatJSON(stdout); err != nil {
+			fmt.Fprintf(stderr, "holt distill error: encode json summary: %v\n", err)
+			return 1
+		}
+	} else {
+		summary.FormatText(stdout)
 	}
 	return 0
 }
