@@ -659,4 +659,12 @@ func TestPatchMemoryPartialUpdate(t *testing.T) {
 	if status != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty content in patch, got %d", status)
 	}
+
+	// PATCH with metadata-only (removed field) returns 400 since no recognized field is set.
+	status, _, _ = env.doJSON(http.MethodPatch, "/memories/patch-1", map[string]any{
+		"metadata": "some value",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for metadata-only patch (unrecognized field), got %d", status)
+	}
 }

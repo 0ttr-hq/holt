@@ -611,12 +611,11 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 // PatchInput contains optional fields for a partial memory update.
 // Only non-nil fields are applied. At least one field must be non-nil.
 type PatchInput struct {
-	Title    *string
-	Content  *string
-	Tags     *[]string
-	Scope    *string
-	Bucket   *string
-	Metadata *string
+	Title   *string
+	Content *string
+	Tags    *[]string
+	Scope   *string
+	Bucket  *string
 }
 
 // PatchResult is returned by PATCH /memories/{id}.
@@ -656,23 +655,15 @@ func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (Patc
 		return PatchResult{}, validationErr("content must be a non-empty string")
 	}
 
+	// Phase 1: read existing record under the lock.
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return PatchResult{}, fmt.Errorf("begin patch tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Read existing memory.
 	var (
 		existing       Memory
 		tagsJSON       string
 		lastAccessedAt sql.NullString
-		embeddingJSON  sql.NullString
+		oldEmbedJSON   sql.NullString
 	)
-	err = tx.QueryRowContext(
+	err := s.db.QueryRowContext(
 		ctx,
 		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
 		        embedding_json, occurrence_count, access_count, last_accessed_at,
@@ -682,10 +673,12 @@ func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (Patc
 	).Scan(
 		&existing.ID, &existing.Bucket, &existing.Scope,
 		&existing.Title, &existing.Content, &tagsJSON,
-		&existing.SourceHarness, &embeddingJSON,
+		&existing.SourceHarness, &oldEmbedJSON,
 		&existing.OccurrenceCount, &existing.AccessCount,
 		&lastAccessedAt, &existing.CreatedAt, &existing.UpdatedAt,
 	)
+	s.mu.Unlock()
+
 	if errors.Is(err, sql.ErrNoRows) {
 		return PatchResult{}, ErrNotFound
 	}
@@ -726,22 +719,30 @@ func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (Patc
 		existing.Bucket = *in.Bucket
 	}
 
-	// Re-embed only if content changed.
-	var embedded bool
-	if contentChanged && s.embedder != nil {
-		embedText := existing.Title + "\n\n" + existing.Content
-		if len(existing.Tags) > 0 {
-			embedText += "\n\n" + strings.Join(existing.Tags, " ")
-		}
-		vec, embedErr := s.embedder.Embed(ctx, embedText)
-		if embedErr == nil && len(vec) > 0 {
-			if raw, merr := json.Marshal(vec); merr == nil {
-				embeddingJSON = sql.NullString{String: string(raw), Valid: true}
-				embedded = true
+	// Embed outside the lock (HTTP call with 5s timeout).
+	var (
+		embeddingJSON sql.NullString
+		embedded      bool
+	)
+	if contentChanged {
+		// Content changed: clear stale embedding, then re-embed if possible.
+		if s.embedder != nil {
+			embedText := existing.Title + "\n\n" + existing.Content
+			if len(existing.Tags) > 0 {
+				embedText += "\n\n" + strings.Join(existing.Tags, " ")
+			}
+			vec, embedErr := s.embedder.Embed(ctx, embedText)
+			if embedErr == nil && len(vec) > 0 {
+				if raw, merr := json.Marshal(vec); merr == nil {
+					embeddingJSON = sql.NullString{String: string(raw), Valid: true}
+					embedded = true
+				}
 			}
 		}
-	} else if !contentChanged && embeddingJSON.Valid {
-		// Keep existing embedding.
+		// If embedder is nil or failed, embeddingJSON stays NULL (stale cleared).
+	} else if oldEmbedJSON.Valid {
+		// Content unchanged: preserve existing embedding.
+		embeddingJSON = oldEmbedJSON
 		embedded = true
 	}
 
@@ -750,6 +751,16 @@ func (s *Store) PatchMemory(ctx context.Context, id string, in PatchInput) (Patc
 		return PatchResult{}, fmt.Errorf("marshal tags: %w", err)
 	}
 	now := UTCNowISO()
+
+	// Phase 2: write under the lock.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("begin patch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	_, err = tx.ExecContext(
 		ctx,

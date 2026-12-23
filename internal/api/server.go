@@ -397,12 +397,11 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchRequest struct {
-	Title    *string   `json:"title"`
-	Content  *string   `json:"content"`
-	Tags     *[]string `json:"tags"`
-	Scope    *string   `json:"scope"`
-	Bucket   *string   `json:"bucket"`
-	Metadata *string   `json:"metadata"`
+	Title   *string   `json:"title"`
+	Content *string   `json:"content"`
+	Tags    *[]string `json:"tags"`
+	Scope   *string   `json:"scope"`
+	Bucket  *string   `json:"bucket"`
 }
 
 func (s *Server) handlePatchMemory(w http.ResponseWriter, r *http.Request, id string) {
@@ -413,18 +412,17 @@ func (s *Server) handlePatchMemory(w http.ResponseWriter, r *http.Request, id st
 
 	// At least one field must be provided.
 	if req.Title == nil && req.Content == nil && req.Tags == nil &&
-		req.Scope == nil && req.Bucket == nil && req.Metadata == nil {
+		req.Scope == nil && req.Bucket == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "at least one field must be provided"})
 		return
 	}
 
 	res, err := s.store.PatchMemory(r.Context(), id, store.PatchInput{
-		Title:    req.Title,
-		Content:  req.Content,
-		Tags:     req.Tags,
-		Scope:    req.Scope,
-		Bucket:   req.Bucket,
-		Metadata: req.Metadata,
+		Title:   req.Title,
+		Content: req.Content,
+		Tags:    req.Tags,
+		Scope:   req.Scope,
+		Bucket:  req.Bucket,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)

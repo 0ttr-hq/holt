@@ -500,6 +500,28 @@ func TestPatchMemoryStoreLevel(t *testing.T) {
 			t.Fatalf("old content still in FTS5 index (fts_score > 0): %+v", r)
 		}
 	}
+
+	// Stale embedding cleared when content changes and embedder is nil.
+	stNoEmbed, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open without embedder: %v", err)
+	}
+	defer stNoEmbed.Close()
+	_, _, err = stNoEmbed.UpsertMemory(ctx, UpsertInput{
+		ID: "pm-stale", Bucket: "team", Scope: "global",
+		Title: "Stale embed", Content: "Original content", Tags: nil, SourceHarness: "cli",
+	})
+	if err != nil {
+		t.Fatalf("upsert for stale embed test: %v", err)
+	}
+	newStaleContent := "Changed content"
+	res, err = stNoEmbed.PatchMemory(ctx, "pm-stale", PatchInput{Content: &newStaleContent})
+	if err != nil {
+		t.Fatalf("PatchMemory stale embed: %v", err)
+	}
+	if res.Embedded != false {
+		t.Fatalf("expected Embedded=false when content changed and no embedder, got true")
+	}
 }
 
 func TestConcurrentWritesNoSQLiteBusy(t *testing.T) {
