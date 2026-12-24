@@ -314,6 +314,7 @@ type upsertRequest struct {
 	Content       string   `json:"content"`
 	Tags          []string `json:"tags"`
 	SourceHarness string   `json:"source_harness"`
+	ExpiresAt     *string  `json:"expires_at"`
 }
 
 func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
@@ -330,6 +331,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		Content:       req.Content,
 		Tags:          req.Tags,
 		SourceHarness: req.SourceHarness,
+		ExpiresAt:     req.ExpiresAt,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)

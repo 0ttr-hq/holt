@@ -176,6 +176,8 @@ func runServe(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	st.StartCleanup(ctx, 1*time.Hour, logger)
+
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("holt server listening",
@@ -199,6 +201,8 @@ func runServe(args []string, stderr io.Writer) int {
 			logger.Error("http server exited unexpectedly", "err", serveErr)
 		}
 	}
+
+	stop()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

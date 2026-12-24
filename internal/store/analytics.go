@@ -102,6 +102,8 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 	}
 
 	whereSQL, whereParams := buildWhereClause(bucket, scope)
+	whereSQL += expiryFilter()
+	whereParams = append(whereParams, UTCNowISO())
 
 	resp := AnalyticsResponse{
 		ByBucket:       make(map[string]int),
@@ -245,7 +247,7 @@ func (s *Store) queryMemoryMetricsLocked(
 ) ([]MemoryMetric, error) {
 	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at
+	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + " " + orderSQL + " LIMIT ?"
 	args := append(append([]any{}, whereParams...), limit)
@@ -322,7 +324,7 @@ func (s *Store) queryLoRACandidatesLocked(
 ) ([]LoRACandidate, error) {
 	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at
+	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + `
 	             ORDER BY (m.access_count + m.occurrence_count) DESC, m.updated_at DESC

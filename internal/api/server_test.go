@@ -511,3 +511,45 @@ func TestEdgeCasesDefaultsRecentAndFTSFallback(t *testing.T) {
 		t.Fatalf("expected 400 for non-array tags, got %d", status)
 	}
 }
+
+func TestExpiresAtHTTPAPI(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	future := "2099-01-01T00:00:00Z"
+	status, created, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id": "api-ttl-active", "bucket": "team", "scope": "ops",
+		"title": "Active TTL", "content": "Still valid.",
+		"expires_at": future,
+	}, testToken, true)
+	if status != http.StatusCreated || created["expires_at"] != future {
+		t.Fatalf("expected 201 with expires_at=%q, got %d %+v", future, status, created)
+	}
+
+	status, got, _ := env.doJSON(http.MethodGet, "/memories/api-ttl-active", nil, testToken, true)
+	if status != http.StatusOK || got["expires_at"] != future {
+		t.Fatalf("expected 200 with expires_at=%q, got %d %+v", future, status, got)
+	}
+
+	past := "2020-01-01T00:00:00Z"
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id": "api-ttl-expired", "bucket": "team", "scope": "ops",
+		"title": "Expired TTL", "content": "No longer valid.",
+		"expires_at": past,
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201 creating expired memory, got %d", status)
+	}
+
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/api-ttl-expired", nil, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for expired memory, got %d", status)
+	}
+
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "title": "Bad TTL", "content": "Invalid date.",
+		"expires_at": "not-a-timestamp",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid expires_at, got %d", status)
+	}
+}

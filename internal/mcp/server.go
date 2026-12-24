@@ -251,6 +251,11 @@ func Tools() []Tool {
 						"type":        "string",
 						"description": "Existing id to update in place",
 					},
+					"ttl_seconds": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Optional TTL in seconds; sets expires_at relative to now",
+					},
 				},
 				"required": []string{"bucket", "title", "content"},
 			},
@@ -604,12 +609,13 @@ func (s *Server) callMemoryFetch(ctx context.Context, raw json.RawMessage) (any,
 }
 
 type addArgs struct {
-	Bucket  string   `json:"bucket"`
-	Scope   string   `json:"scope"`
-	Title   string   `json:"title"`
-	Content string   `json:"content"`
-	Tags    []string `json:"tags"`
-	ID      string   `json:"id"`
+	Bucket     string   `json:"bucket"`
+	Scope      string   `json:"scope"`
+	Title      string   `json:"title"`
+	Content    string   `json:"content"`
+	Tags       []string `json:"tags"`
+	ID         string   `json:"id"`
+	TTLSeconds *int     `json:"ttl_seconds"`
 }
 
 func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -652,6 +658,10 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	if id := strings.TrimSpace(args.ID); id != "" {
 		body["id"] = id
+	}
+	if args.TTLSeconds != nil && *args.TTLSeconds > 0 {
+		ea := time.Now().UTC().Add(time.Duration(*args.TTLSeconds) * time.Second).Format(time.RFC3339)
+		body["expires_at"] = ea
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
 	return res, err, nil
