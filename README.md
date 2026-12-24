@@ -324,9 +324,9 @@ Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](b
 | Logo mark (256x256) | <img src="brand/logo-mark.svg" alt="Holt logo mark" width="64"/> | [`brand/logo-mark.svg`](brand/logo-mark.svg) |
 | README banner (1200x400) | Shown at top of this page | [`brand/banner.svg`](brand/banner.svg) |
 
-## License
+## Licensing
 
-MIT. See [LICENSE](LICENSE).
+Holt is currently published in full under the [MIT License](LICENSE). See [LICENSING.md](LICENSING.md) for the directory-by-directory license map and contributor guidance, and [docs/OPEN_CORE.md](docs/OPEN_CORE.md) for the open-core strategy and planned commercial boundary.
 
 ---
 
