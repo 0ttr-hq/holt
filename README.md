@@ -326,7 +326,9 @@ Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](b
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+The entire Holt repository is published under the [MIT License](LICENSE), including the core Go engine, HTTP API, MCP server, search, sync, distill CLI, LoRA suite, and all examples. No Contributor License Agreement (CLA) is required for contributions.
+
+You can use, copy, modify, self-host, distribute, and embed Holt in personal or commercial software under MIT terms. Preserve the copyright and permission notice from [LICENSE](LICENSE).
 
 ---
 
