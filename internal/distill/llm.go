@@ -60,6 +60,7 @@ type OllamaClient struct {
 	Model   string
 	Timeout time.Duration
 	Client  *http.Client
+	Think   *bool
 	useGen  bool
 }
 
@@ -101,6 +102,7 @@ type ollamaChatRequest struct {
 	Model    string              `json:"model"`
 	Messages []ollamaChatMessage `json:"messages"`
 	Stream   bool                `json:"stream"`
+	Think    bool                `json:"think"`
 	Format   string              `json:"format,omitempty"`
 }
 
@@ -117,6 +119,7 @@ type ollamaGenerateRequest struct {
 	System string `json:"system,omitempty"`
 	Prompt string `json:"prompt"`
 	Stream bool   `json:"stream"`
+	Think  bool   `json:"think"`
 	Format string `json:"format,omitempty"`
 }
 
@@ -124,6 +127,11 @@ type ollamaGenerateRequest struct {
 func (c *OllamaClient) GenerateJSON(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	if c == nil || strings.TrimSpace(c.URL) == "" {
 		return "", errors.New("ollama url is not configured")
+	}
+
+	think := false
+	if c.Think != nil {
+		think = *c.Think
 	}
 
 	var (
@@ -136,6 +144,7 @@ func (c *OllamaClient) GenerateJSON(ctx context.Context, systemPrompt, userPromp
 			System: systemPrompt,
 			Prompt: userPrompt,
 			Stream: false,
+			Think:  think,
 			Format: "json",
 		})
 	} else {
@@ -146,6 +155,7 @@ func (c *OllamaClient) GenerateJSON(ctx context.Context, systemPrompt, userPromp
 				{Role: "user", Content: userPrompt},
 			},
 			Stream: false,
+			Think:  think,
 			Format: "json",
 		})
 	}

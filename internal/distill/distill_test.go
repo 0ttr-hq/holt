@@ -65,8 +65,20 @@ func TestNormalizeOllamaURLAndExtractJSON(t *testing.T) {
 
 func TestOllamaClientChatAndGenerateEndpoints(t *testing.T) {
 	var seenPaths []string
+	var seenThink []bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenPaths = append(seenPaths, r.URL.Path)
+		var reqBody struct {
+			Think *bool `json:"think"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			t.Errorf("decode request body for %s: %v", r.URL.Path, err)
+		}
+		if reqBody.Think == nil {
+			t.Errorf("expected explicit think field in request to %s", r.URL.Path)
+		} else {
+			seenThink = append(seenThink, *reqBody.Think)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/chat":
@@ -99,6 +111,9 @@ func TestOllamaClientChatAndGenerateEndpoints(t *testing.T) {
 
 	if !slices.Equal(seenPaths, []string{"/api/chat", "/api/generate"}) {
 		t.Fatalf("unexpected endpoint paths: %v", seenPaths)
+	}
+	if !slices.Equal(seenThink, []bool{false, false}) {
+		t.Fatalf("expected think=false for both endpoints, got: %v", seenThink)
 	}
 }
 
