@@ -21,6 +21,24 @@ Built by [0ttr](https://github.com/0ttr-hq). MIT licensed.
 - **WAL and snapshot sync**: runs SQLite in WAL mode with `GET /sync/status`, `GET /sync/snapshot` (`VACUUM INTO`), and `POST /sync/checkpoint`.
 - **Constant-time bearer auth**: validates `Authorization: Bearer <token>` with `crypto/subtle.ConstantTimeCompare` on every endpoint except `GET /healthz`.
 
+## Why Holt
+
+Your data never leaves. Your model gets smarter.
+
+Holt gives you shared agent memory in one static Go binary without cloud lock-in, external vector databases, or a heavyweight agent framework. Your memories stay in a local SQLite file, remain searchable when Ollama is offline, and feed nightly distillation and LoRA training.
+
+| Dimension | Holt | Mem0 | Zep | Letta (MemGPT) | chromem-go |
+| --- | --- | --- | --- | --- | --- |
+| **Deployment** | Single static Go binary (`CGO_ENABLED=0`) | Cloud SaaS by default; self-hosted needs multiple services | Server with external services (or Zep Cloud) | Full Python agent runtime and server | Embedded Go library (no server) |
+| **Storage** | Pure-Go SQLite file (`modernc.org/sqlite`, WAL mode) | Hosted API or self-hosted external vector store | External services (such as Postgres and vector storage) | Database backend managed by Python runtime | In-process Go structs with optional file persistence |
+| **Full-text + vector hybrid** | Built-in 50/50 SQLite FTS5 BM25 + optional Ollama vectors; FTS5-only fallback | Vector-first; depends on external vector store and embeddings | Hybrid search via external service stack | Managed via agent memory blocks and external stores | Vector similarity only (no FTS5 full-text search) |
+| **Built-in MCP server** | Built-in `holt mcp` JSON-RPC 2.0 stdio server (5 tools) | External integration or hosted tooling | External integration | Agent runtime tooling | None |
+| **Nightly distillation / LoRA pipeline** | Built-in `holt distill` + standalone `lora/` QLoRA, GGUF export, and deployment suite | Memory extraction API; no LoRA pipeline | Session summarization and extraction; no LoRA pipeline | Agent-driven memory edits; no LoRA pipeline | None |
+| **Data locality** | Local-first by default; single SQLite file with WAL snapshot sync | Cloud-hosted by default; self-hosting adds external infra | Cloud or self-hosted multi-service stack | Local or self-hosted Python stack | In-process inside your Go binary |
+| **License** | MIT | Apache-2.0 (OSS) / Proprietary SaaS | Apache-2.0 (OSS) / Proprietary Cloud | Apache-2.0 | MIT |
+
+See [brand/MESSAGING.md](brand/MESSAGING.md) for detailed architectural comparisons and guidance on when to choose Holt.
+
 ## Quickstart
 
 Build the static binary and start the server:
@@ -89,14 +107,14 @@ Run nightly memory consolidation against a Holt SQLite database:
 | --- | --- | --- |
 | `--ollama-url` | `OLLAMA_URL` | `http://127.0.0.1:11434` |
 | `--model` | `HOLT_DISTILL_MODEL` | `qwen3.5:9b` |
-| `--dry-run` | — | `false` |
+| `--dry-run` | *(none)* | `false` |
 | `--db` | `MEMORY_SERVICE_DB` | `~/.memory-service/memory.db` |
 | `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
-| `--format` / `--json` | — | `text` |
-| `--dedup-threshold` | — | `0.85` |
-| `--stale-days` | — | `30` |
-| `--decay-factor` | — | `0.5` |
-| `--prune-threshold` | — | `0.5` |
+| `--format` / `--json` | *(none)* | `text` |
+| `--dedup-threshold` | *(none)* | `0.85` |
+| `--stale-days` | *(none)* | `30` |
+| `--decay-factor` | *(none)* | `0.5` |
+| `--prune-threshold` | *(none)* | `0.5` |
 
 ### MCP stdio server (`holt mcp`)
 
@@ -316,13 +334,14 @@ lora/
 
 ## Brand Assets
 
-Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](brand/BRAND_GUIDE.md).
+Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](brand/BRAND_GUIDE.md) and [Holt Positioning and Messaging](brand/MESSAGING.md).
 
 | Asset | Preview | File |
 | --- | --- | --- |
 | Full logo (512x512) | <img src="brand/logo.svg" alt="Holt full logo" width="96"/> | [`brand/logo.svg`](brand/logo.svg) |
 | Logo mark (256x256) | <img src="brand/logo-mark.svg" alt="Holt logo mark" width="64"/> | [`brand/logo-mark.svg`](brand/logo-mark.svg) |
 | README banner (1200x400) | Shown at top of this page | [`brand/banner.svg`](brand/banner.svg) |
+| Positioning and messaging | Competitive matrix, taglines, and pitches | [`brand/MESSAGING.md`](brand/MESSAGING.md) |
 
 ## License
 
