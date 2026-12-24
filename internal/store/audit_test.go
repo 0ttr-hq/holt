@@ -407,24 +407,39 @@ func TestAccessFrequencyAndTopAccessedMemories(t *testing.T) {
 		{EventType: "get", MemoryID: "m3", Bucket: "personal", CreatedAt: "2026-01-03T11:00:00Z"},
 		{EventType: "get", MemoryID: "m3", Bucket: "personal", CreatedAt: "2026-01-03T12:00:00Z"},
 		{EventType: "get", MemoryID: "m3", Bucket: "personal", CreatedAt: "2026-01-03T13:00:00Z"},
-		// Search event has empty memory_id and must be excluded from TopAccessedMemories.
-		{EventType: "search", MemoryID: "", Bucket: "team", Query: "test", CreatedAt: "2026-01-07T10:00:00Z"},
+		// Search event with result_ids — counts toward m1 and m2 via json_each unpacking.
+		{EventType: "search", MemoryID: "", Bucket: "team", Query: "test", ResultIDs: []string{"m1", "m2"}, ResultCount: 2, CreatedAt: "2026-01-07T10:00:00Z"},
+		// Search event with no results — should not add any counts.
+		{EventType: "search", MemoryID: "", Bucket: "team", Query: "nothing", ResultIDs: []string{}, ResultCount: 0, CreatedAt: "2026-01-07T11:00:00Z"},
+		// batch_get event with result_ids — counts toward m1 and m3.
+		{EventType: "batch_get", MemoryID: "", Bucket: "team", ResultIDs: []string{"m1", "m3"}, ResultCount: 2, CreatedAt: "2026-01-08T10:00:00Z"},
 	}
 	for _, r := range rows {
 		st.logAudit(ctx, r)
 	}
 
-	// AccessFrequency counts only read events (get, search, batch_get), not creates.
+	// AccessFrequency counts get, search (via result_ids), and batch_get (via result_ids), not creates.
+	// m1: 2 gets + 1 search result + 1 batch_get result = 4
 	freq1, err := st.AccessFrequency(ctx, "m1")
-	if err != nil || freq1 != 2 {
-		t.Fatalf("AccessFrequency(m1) = %d, err=%v; want 2", freq1, err)
+	if err != nil || freq1 != 4 {
+		t.Fatalf("AccessFrequency(m1) = %d, err=%v; want 4", freq1, err)
+	}
+	// m2: 1 get + 1 search result = 2
+	freq2, err := st.AccessFrequency(ctx, "m2")
+	if err != nil || freq2 != 2 {
+		t.Fatalf("AccessFrequency(m2) = %d, err=%v; want 2", freq2, err)
+	}
+	// m3: 3 gets + 1 batch_get result = 4
+	freq3, err := st.AccessFrequency(ctx, "m3")
+	if err != nil || freq3 != 4 {
+		t.Fatalf("AccessFrequency(m3) = %d, err=%v; want 4", freq3, err)
 	}
 	freqMissing, err := st.AccessFrequency(ctx, "does-not-exist")
 	if err != nil || freqMissing != 0 {
 		t.Fatalf("AccessFrequency(missing) = %d, err=%v; want 0", freqMissing, err)
 	}
 
-	// All buckets (only read events: get, search, batch_get — creates excluded)
+	// All buckets: m1=4, m3=4, m2=2 (gets + search/batch_get result_ids)
 	topAll, err := st.TopAccessedMemories(ctx, "", 10, "")
 	if err != nil {
 		t.Fatalf("TopAccessedMemories all: %v", err)
@@ -432,31 +447,38 @@ func TestAccessFrequencyAndTopAccessedMemories(t *testing.T) {
 	if len(topAll) != 3 {
 		t.Fatalf("expected 3 memories, got %+v", topAll)
 	}
-	if topAll[0].MemoryID != "m3" || topAll[0].AccessCount != 3 ||
-		topAll[1].MemoryID != "m1" || topAll[1].AccessCount != 2 ||
-		topAll[2].MemoryID != "m2" || topAll[2].AccessCount != 1 {
+	// m1 and m3 both have 4 accesses; m1 last_access is 2026-01-08 (batch_get), m3 last_access is 2026-01-08 (batch_get)
+	// but m3 last_access from get is 2026-01-03T13:00, while m1 also appears in the 2026-01-08 batch_get.
+	// Both have last_access 2026-01-08T10:00:00Z, so ASC mid breaks the tie: m1 < m3.
+	if topAll[0].MemoryID != "m1" || topAll[0].AccessCount != 4 ||
+		topAll[1].MemoryID != "m3" || topAll[1].AccessCount != 4 ||
+		topAll[2].MemoryID != "m2" || topAll[2].AccessCount != 2 {
 		t.Fatalf("unexpected topAll ranking: %+v", topAll)
 	}
 
-	// Team bucket only with limit
+	// Team bucket only with limit: m1 has 4 (2 get + 1 search + 1 batch_get)
 	topTeam, err := st.TopAccessedMemories(ctx, "team", 1, "")
 	if err != nil {
 		t.Fatalf("TopAccessedMemories team: %v", err)
 	}
-	if len(topTeam) != 1 || topTeam[0].MemoryID != "m1" || topTeam[0].AccessCount != 2 {
+	if len(topTeam) != 1 || topTeam[0].MemoryID != "m1" || topTeam[0].AccessCount != 4 {
 		t.Fatalf("unexpected topTeam: %+v", topTeam)
 	}
 
-	// With since filter (only events >= 2026-01-04 -> m1 has 1 get, m2 has 1 get; m3 has 0)
+	// With since filter (only events >= 2026-01-04)
+	// m1: 1 get(Jan5) + 1 search(Jan7) + 1 batch_get(Jan8) = 3
+	// m2: 1 get(Jan6) + 1 search(Jan7) = 2
+	// m3: 1 batch_get(Jan8) = 1
 	topRecent, err := st.TopAccessedMemories(ctx, "", 10, "2026-01-04T00:00:00Z")
 	if err != nil {
 		t.Fatalf("TopAccessedMemories since: %v", err)
 	}
-	if len(topRecent) != 2 {
+	if len(topRecent) != 3 {
 		t.Fatalf("unexpected topRecent count: %+v", topRecent)
 	}
-	// m1 and m2 each have 1 access in the range; order by count desc, then last_access desc
-	if topRecent[0].AccessCount != 1 || topRecent[1].AccessCount != 1 {
+	if topRecent[0].MemoryID != "m1" || topRecent[0].AccessCount != 3 ||
+		topRecent[1].MemoryID != "m2" || topRecent[1].AccessCount != 2 ||
+		topRecent[2].MemoryID != "m3" || topRecent[2].AccessCount != 1 {
 		t.Fatalf("unexpected topRecent: %+v", topRecent)
 	}
 

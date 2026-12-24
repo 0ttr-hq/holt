@@ -213,8 +213,8 @@ func (s *Store) QueryAuditLog(ctx context.Context, p AuditQueryParams) (AuditQue
 		params = append(params, caller)
 	}
 	if memID := strings.TrimSpace(p.MemoryID); memID != "" {
-		clauses = append(clauses, "(memory_id = ? OR (result_ids LIKE ? AND result_ids != ''))")
-		params = append(params, memID, "%\""+memID+"\"%")
+		clauses = append(clauses, "(memory_id = ? OR (result_ids != '' AND EXISTS (SELECT 1 FROM json_each(result_ids) WHERE value = ?)))")
+		params = append(params, memID, memID)
 	}
 	if bucket != "" {
 		clauses = append(clauses, "bucket = ?")
@@ -340,8 +340,8 @@ func (s *Store) AccessFrequency(ctx context.Context, memoryID string) (int, erro
 	var count int
 	if err := s.db.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM audit_log WHERE "+accessEventFilter()+" AND (memory_id = ? OR (result_ids LIKE ? AND result_ids != ''))",
-		memID, "%\""+memID+"\"%",
+		"SELECT COUNT(*) FROM audit_log WHERE "+accessEventFilter()+" AND (memory_id = ? OR (result_ids != '' AND EXISTS (SELECT 1 FROM json_each(result_ids) WHERE value = ?)))",
+		memID, memID,
 	).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count audit_log frequency for %q: %w", memID, err)
 	}
@@ -367,23 +367,39 @@ func (s *Store) TopAccessedMemories(ctx context.Context, bucket string, limit in
 		limit = maxAuditLimit
 	}
 
-	clauses := []string{"memory_id != ''", accessEventFilter()}
+	// Build a WHERE clause for the base audit_log filter (event type, bucket, since).
+	baseClauses := []string{accessEventFilter()}
 	var params []any
 	if bucketClean != "" {
-		clauses = append(clauses, "bucket = ?")
+		baseClauses = append(baseClauses, "bucket = ?")
 		params = append(params, bucketClean)
 	}
 	if sinceNorm != "" {
-		clauses = append(clauses, "created_at >= ?")
+		baseClauses = append(baseClauses, "created_at >= ?")
 		params = append(params, sinceNorm)
 	}
+	baseWhere := strings.Join(baseClauses, " AND ")
 
-	query := `SELECT memory_id, COUNT(*) AS access_count, MAX(created_at) AS last_access
-	          FROM audit_log
-	          WHERE ` + strings.Join(clauses, " AND ") + `
-	          GROUP BY memory_id
-	          ORDER BY access_count DESC, last_access DESC, memory_id ASC
+	// Use a UNION ALL of two sources:
+	// 1) Direct memory_id from get events (memory_id != '')
+	// 2) Unpacked result_ids from search/batch_get events via json_each
+	// This ensures all access types are counted consistently.
+	query := `SELECT mid, COUNT(*) AS access_count, MAX(ts) AS last_access FROM (
+	            SELECT memory_id AS mid, created_at AS ts
+	            FROM audit_log
+	            WHERE ` + baseWhere + ` AND memory_id != ''
+	          UNION ALL
+	            SELECT je.value AS mid, a.created_at AS ts
+	            FROM audit_log a, json_each(a.result_ids) je
+	            WHERE ` + baseWhere + ` AND a.memory_id = '' AND a.result_ids != '' AND a.result_ids != '[]'
+	          )
+	          GROUP BY mid
+	          ORDER BY access_count DESC, last_access DESC, mid ASC
 	          LIMIT ?`
+	// Params are used twice (once per UNION branch), so duplicate them.
+	branchParams := make([]any, len(params))
+	copy(branchParams, params)
+	params = append(params, branchParams...)
 	params = append(params, limit)
 
 	s.mu.RLock()
