@@ -1,28 +1,170 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">
+    <!-- Container clip for ambient glows -->
+    <clipPath id="mark-clip">
+      <rect x="0" y="0" width="256" height="256" rx="36"/>
+    </clipPath>
+
+    <!-- Surface gradient (Charcoal upper focal point to Void edges) -->
+    <radialGradient id="mark-bg" cx="50%" cy="38%" r="72%" fx="50%" fy="34%">
+      <stop offset="0%" stop-color="#0F0D16"/>
+      <stop offset="68%" stop-color="#09070E"/>
+      <stop offset="100%" stop-color="#09070E"/>
+    </radialGradient>
+
+    <!-- Subtle inset border gradient for dark and light GitHub backgrounds -->
+    <linearGradient id="mark-border" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#1BA8AB" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#8A8694" stop-opacity="0.18"/>
+    </linearGradient>
+
+    <!-- Ambient cyan aura behind the arch -->
+    <radialGradient id="mark-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.18"/>
+      <stop offset="48%" stop-color="#1BA8AB" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Interior cavern depth fill -->
+    <radialGradient id="mark-cavern" cx="50%" cy="52%" r="58%">
+      <stop offset="0%" stop-color="#1BA8AB" stop-opacity="0.16"/>
+      <stop offset="52%" stop-color="#0F0D16" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0.96"/>
+    </radialGradient>
+
+    <!-- Outer arch primary stroke gradient -->
+    <linearGradient id="mark-arch-outer" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="55%" stop-color="#2DE2E6"/>
       <stop offset="100%" stop-color="#1BA8AB"/>
     </linearGradient>
+
+    <!-- Outer arch luminous crown rim highlight -->
+    <linearGradient id="mark-crown-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E8E6ED" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#2DE2E6" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Concentric inner depth arch gradients -->
+    <linearGradient id="mark-arch-mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.62"/>
+      <stop offset="65%" stop-color="#1BA8AB" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <linearGradient id="mark-arch-inner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.38"/>
+      <stop offset="70%" stop-color="#1BA8AB" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Threshold waterline gradient -->
+    <linearGradient id="mark-waterline" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1BA8AB" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#1BA8AB" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#2DE2E6" stop-opacity="0.85"/>
+      <stop offset="82%" stop-color="#1BA8AB" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Zero-stone sculpted gradient -->
+    <linearGradient id="mark-stone-grad" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="52%" stop-color="#2DE2E6"/>
+      <stop offset="100%" stop-color="#1BA8AB"/>
+    </linearGradient>
+
+    <!-- Zero-stone backlight halo -->
+    <radialGradient id="mark-stone-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#1BA8AB" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft glow filter with generous bounds to avoid clipping -->
+    <filter id="mark-glow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="4.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
 
-  <!-- Background -->
-  <rect width="256" height="256" rx="32" fill="#09070E"/>
+  <!-- Base container -->
+  <rect x="0" y="0" width="256" height="256" rx="36" fill="url(#mark-bg)"/>
 
-  <!-- Holt arch -->
-  <path d="M 68 200 L 68 112 A 60 68 0 0 1 188 112 L 188 200 Z"
-        fill="none" stroke="url(#ag)" stroke-width="5" stroke-linecap="round"/>
+  <!-- Clipped ambient lighting -->
+  <g clip-path="url(#mark-clip)">
+    <ellipse cx="128" cy="134" rx="116" ry="108" fill="url(#mark-aura)"/>
+    <ellipse cx="128" cy="206" rx="92" ry="22" fill="url(#mark-aura)" opacity="0.75"/>
+  </g>
 
-  <!-- Inner arch -->
-  <path d="M 88 200 L 88 125 A 40 50 0 0 1 168 125 L 168 200"
-        fill="none" stroke="#2DE2E6" stroke-width="2.5" stroke-opacity="0.5" stroke-linecap="round"/>
+  <!-- Arch interior cavern silhouette -->
+  <path d="M 60 204 L 60 112 A 68 65 0 0 1 196 112 L 196 204 Z"
+        fill="url(#mark-cavern)"/>
 
-  <!-- Zero stone -->
-  <ellipse cx="128" cy="155" rx="14" ry="20" fill="none" stroke="#2DE2E6" stroke-width="3"/>
-  <ellipse cx="128" cy="155" rx="6" ry="10" fill="#09070E"/>
+  <!-- Concentric inner depth arch 2 (deepest layer) -->
+  <path d="M 92 195 L 92 124 A 36 36 0 0 1 164 124 L 164 195"
+        fill="none" stroke="url(#mark-arch-inner)" stroke-width="2.5" stroke-linecap="round"/>
 
-  <!-- Data dots -->
-  <circle cx="108" cy="185" r="3.5" fill="#2DE2E6" opacity="0.7"/>
-  <circle cx="128" cy="192" r="3.5" fill="#2DE2E6" opacity="0.5"/>
-  <circle cx="148" cy="185" r="3.5" fill="#2DE2E6" opacity="0.7"/>
+  <!-- Concentric inner depth arch 1 (middle layer) -->
+  <path d="M 76 200 L 76 118 A 52 50 0 0 1 180 118 L 180 200"
+        fill="none" stroke="url(#mark-arch-mid)" stroke-width="3.8" stroke-linecap="round"/>
+
+  <!-- Primary architectural outer arch -->
+  <path d="M 60 204 L 60 112 A 68 65 0 0 1 196 112 L 196 204"
+        fill="none" stroke="url(#mark-arch-outer)" stroke-width="7.5" stroke-linecap="round"
+        filter="url(#mark-glow)"/>
+
+  <!-- Luminous top-crown rim highlight -->
+  <path d="M 86 62 A 68 65 0 0 1 170 62"
+        fill="none" stroke="url(#mark-crown-rim)" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Tapered threshold waterline anchoring the arch -->
+  <line x1="38" y1="204" x2="218" y2="204"
+        stroke="url(#mark-waterline)" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="72" y1="213" x2="184" y2="213"
+        stroke="url(#mark-waterline)" stroke-width="1.2" stroke-opacity="0.32" stroke-linecap="round"/>
+
+  <!-- Zero-stone backlight -->
+  <ellipse cx="128" cy="133" rx="36" ry="42" fill="url(#mark-stone-glow)"/>
+
+  <!-- Zero-stone: precision-cut oblong 0 with carved Void core -->
+  <g filter="url(#mark-glow)">
+    <path fill-rule="evenodd"
+          d="M 128 107 A 17 17 0 0 1 145 124 V 141 A 17 17 0 0 1 111 141 V 124 A 17 17 0 0 1 128 107 Z
+             M 128 115.5 A 8.5 8.5 0 0 1 136.5 124 V 141 A 8.5 8.5 0 0 1 119.5 141 V 124 A 8.5 8.5 0 0 1 128 115.5 Z"
+          fill="url(#mark-stone-grad)"/>
+  </g>
+  <!-- Crisp Void core with subtle inner bevel -->
+  <rect x="119.5" y="115.5" width="17" height="34" rx="8.5"
+        fill="#09070E" stroke="#1BA8AB" stroke-width="1" stroke-opacity="0.45"/>
+  <!-- Tactile specular highlight on upper-left rim of zero-stone -->
+  <path d="M 115 124 A 13 13 0 0 1 127 111"
+        fill="none" stroke="#E8E6ED" stroke-width="2" stroke-opacity="0.58" stroke-linecap="round"/>
+
+  <!-- Three memory nodes constellation -->
+  <path d="M 102 180 L 128 189 L 154 180"
+        fill="none" stroke="#2DE2E6" stroke-width="1.6" stroke-opacity="0.28" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="128" y1="166" x2="128" y2="180"
+        stroke="#2DE2E6" stroke-width="1.2" stroke-opacity="0.2" stroke-linecap="round"/>
+
+  <!-- Left memory node -->
+  <circle cx="102" cy="180" r="7.5" fill="none" stroke="#2DE2E6" stroke-width="1.1" stroke-opacity="0.24"/>
+  <circle cx="102" cy="180" r="4" fill="#2DE2E6" fill-opacity="0.92"/>
+
+  <!-- Center anchor memory node -->
+  <circle cx="128" cy="189" r="9.5" fill="none" stroke="#2DE2E6" stroke-width="1.2" stroke-opacity="0.34"/>
+  <circle cx="128" cy="189" r="4.8" fill="#2DE2E6"/>
+  <circle cx="128" cy="189" r="1.6" fill="#E8E6ED" fill-opacity="0.72"/>
+
+  <!-- Right memory node -->
+  <circle cx="154" cy="180" r="7.5" fill="none" stroke="#2DE2E6" stroke-width="1.1" stroke-opacity="0.24"/>
+  <circle cx="154" cy="180" r="4" fill="#2DE2E6" fill-opacity="0.92"/>
+
+  <!-- Crisp 1px inset container border -->
+  <rect x="0.75" y="0.75" width="254.5" height="254.5" rx="35.25"
+        fill="none" stroke="url(#mark-border)" stroke-width="1.5"/>
 </svg>

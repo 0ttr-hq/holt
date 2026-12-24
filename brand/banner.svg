@@ -1,74 +1,334 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400">
   <defs>
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+    <!-- Container clip for ambient glows and edge-bleeding architectural motifs -->
+    <clipPath id="banner-clip">
+      <rect x="0" y="0" width="1200" height="400" rx="16"/>
+    </clipPath>
+
+    <!-- Surface gradient (Void to subtle Charcoal) -->
+    <linearGradient id="banner-bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#09070E"/>
-      <stop offset="100%" stop-color="#0F0D16"/>
+      <stop offset="52%" stop-color="#0F0D16"/>
+      <stop offset="100%" stop-color="#09070E"/>
     </linearGradient>
-    <linearGradient id="banner-arch" x1="0" y1="0" x2="0" y2="1">
+
+    <!-- Crisp inset border gradient for GitHub dark and light themes -->
+    <linearGradient id="banner-border" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.32"/>
+      <stop offset="50%" stop-color="#1BA8AB" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#8A8694" stop-opacity="0.18"/>
+    </linearGradient>
+
+    <!-- Soft cyan radial aura behind left arch -->
+    <radialGradient id="banner-aura-left" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.17"/>
+      <stop offset="48%" stop-color="#1BA8AB" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle ambient aura on right visual motif -->
+    <radialGradient id="banner-aura-right" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1BA8AB" stop-opacity="0.12"/>
+      <stop offset="55%" stop-color="#1BA8AB" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Arch interior cavern fill -->
+    <radialGradient id="banner-cavern" cx="50%" cy="52%" r="58%">
+      <stop offset="0%" stop-color="#1BA8AB" stop-opacity="0.16"/>
+      <stop offset="54%" stop-color="#0F0D16" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0.96"/>
+    </radialGradient>
+
+    <!-- Outer arch stroke gradient -->
+    <linearGradient id="banner-arch-outer" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="55%" stop-color="#2DE2E6"/>
       <stop offset="100%" stop-color="#1BA8AB"/>
     </linearGradient>
-    <linearGradient id="banner-glow" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.2"/>
+
+    <!-- Crown highlight -->
+    <linearGradient id="banner-crown-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E8E6ED" stop-opacity="0.5"/>
       <stop offset="100%" stop-color="#2DE2E6" stop-opacity="0"/>
     </linearGradient>
+
+    <!-- Inner depth arch gradients -->
+    <linearGradient id="banner-arch-mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.6"/>
+      <stop offset="65%" stop-color="#1BA8AB" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0.07"/>
+    </linearGradient>
+
+    <linearGradient id="banner-arch-inner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.36"/>
+      <stop offset="70%" stop-color="#1BA8AB" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Tapered waterline gradient -->
+    <linearGradient id="banner-waterline" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1BA8AB" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#1BA8AB" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#2DE2E6" stop-opacity="0.85"/>
+      <stop offset="82%" stop-color="#1BA8AB" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Full-width subtle horizon line -->
+    <linearGradient id="banner-horizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#2DE2E6" stop-opacity="0.14"/>
+      <stop offset="58%" stop-color="#1BA8AB" stop-opacity="0.08"/>
+      <stop offset="92%" stop-color="#2DE2E6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#2DE2E6" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Zero-stone body gradient -->
+    <linearGradient id="banner-stone-grad" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6"/>
+      <stop offset="52%" stop-color="#2DE2E6"/>
+      <stop offset="100%" stop-color="#1BA8AB"/>
+    </linearGradient>
+
+    <!-- Zero-stone backlight -->
+    <radialGradient id="banner-stone-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#1BA8AB" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Right-side architectural echo arch gradient -->
+    <linearGradient id="banner-echo-arch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#1BA8AB" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#1BA8AB" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Memory slice card surface gradient -->
+    <linearGradient id="banner-card-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F0D16" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0.84"/>
+    </linearGradient>
+
+    <!-- Memory slice border gradient -->
+    <linearGradient id="banner-card-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2DE2E6" stop-opacity="0.44"/>
+      <stop offset="55%" stop-color="#1BA8AB" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#8A8694" stop-opacity="0.12"/>
+    </linearGradient>
+
+    <!-- Coordinate dot grid pattern for right architectural motif -->
+    <pattern id="banner-dot-grid" x="0" y="0" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#8A8694" fill-opacity="0.2"/>
+    </pattern>
+
+    <!-- Fade mask for coordinate dot grid -->
+    <linearGradient id="banner-grid-fade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#09070E" stop-opacity="1"/>
+      <stop offset="30%" stop-color="#09070E" stop-opacity="0"/>
+      <stop offset="88%" stop-color="#09070E" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#09070E" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <!-- Soft glow filter with generous bounds -->
+    <filter id="banner-glow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="5.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
 
-  <!-- Background -->
-  <rect width="1200" height="400" rx="12" fill="url(#bg-grad)"/>
+  <!-- Base container -->
+  <rect x="0" y="0" width="1200" height="400" rx="16" fill="url(#banner-bg)"/>
 
-  <!-- Decorative grid lines -->
-  <line x1="0" y1="380" x2="1200" y2="380" stroke="#2DE2E6" stroke-opacity="0.08" stroke-width="1"/>
-  <line x1="0" y1="360" x2="1200" y2="360" stroke="#2DE2E6" stroke-opacity="0.04" stroke-width="1"/>
+  <!-- Clipped ambient lighting and right-side architectural field -->
+  <g clip-path="url(#banner-clip)">
+    <!-- Left mark ambient glow -->
+    <ellipse cx="186" cy="204" rx="190" ry="165" fill="url(#banner-aura-left)"/>
+    <!-- Right field ambient glow -->
+    <ellipse cx="1048" cy="210" rx="220" ry="170" fill="url(#banner-aura-right)"/>
 
-  <!-- Logo mark (left side) -->
-  <g transform="translate(120, 80)">
-    <!-- Glow -->
-    <ellipse cx="80" cy="220" rx="80" ry="25" fill="url(#banner-glow)"/>
+    <!-- Subtle full-width horizon lines -->
+    <line x1="0" y1="304" x2="1200" y2="304" stroke="url(#banner-horizon)" stroke-width="1"/>
+    <line x1="0" y1="348" x2="1200" y2="348" stroke="url(#banner-horizon)" stroke-width="1" stroke-opacity="0.5"/>
 
-    <!-- Outer arch -->
-    <path d="M 20 240 L 20 100 A 60 68 0 0 1 140 100 L 140 240 Z"
-          fill="none" stroke="url(#banner-arch)" stroke-width="5" stroke-linecap="round"/>
+    <!-- Subtle coordinate dot grid on right half -->
+    <rect x="850" y="24" width="330" height="352" fill="url(#banner-dot-grid)"/>
+    <rect x="850" y="24" width="330" height="352" fill="url(#banner-grid-fade)"/>
 
-    <!-- Inner arch -->
-    <path d="M 40 240 L 40 115 A 40 50 0 0 1 120 115 L 120 240"
-          fill="none" stroke="#2DE2E6" stroke-width="2.5" stroke-opacity="0.5" stroke-linecap="round"/>
+    <!-- Architectural concentric arch echoes on right side -->
+    <g fill="none" stroke-linecap="round">
+      <path d="M 884 400 L 884 220 A 188 182 0 0 1 1260 220"
+            stroke="url(#banner-echo-arch)" stroke-width="1.2" stroke-dasharray="4 6"/>
+      <path d="M 922 400 L 922 232 A 150 146 0 0 1 1222 232"
+            stroke="url(#banner-echo-arch)" stroke-width="1.4"/>
+      <path d="M 960 400 L 960 246 A 112 108 0 0 1 1184 246"
+            stroke="url(#banner-echo-arch)" stroke-width="1.1" stroke-opacity="0.7"/>
+    </g>
 
-    <!-- Zero stone -->
-    <ellipse cx="80" cy="165" rx="14" ry="20" fill="none" stroke="#2DE2E6" stroke-width="3"/>
-    <ellipse cx="80" cy="165" rx="6" ry="10" fill="#09070E"/>
+    <!-- Layered translucent memory-card / vector-node slices (right visual motif) -->
+    <!-- Connector arcs between retrieval layers -->
+    <path d="M 974 128 C 942 152, 932 184, 946 210"
+          fill="none" stroke="#2DE2E6" stroke-width="1.2" stroke-opacity="0.26" stroke-dasharray="3 4"/>
+    <path d="M 946 210 C 930 236, 922 262, 936 286"
+          fill="none" stroke="#2DE2E6" stroke-width="1.3" stroke-opacity="0.34"/>
 
-    <!-- Data dots -->
-    <circle cx="60" cy="210" r="3.5" fill="#2DE2E6" opacity="0.7"/>
-    <circle cx="80" cy="218" r="3.5" fill="#2DE2E6" opacity="0.5"/>
-    <circle cx="100" cy="210" r="3.5" fill="#2DE2E6" opacity="0.7"/>
+    <!-- Layer 3 (deepest / consolidated memory slice) -->
+    <g opacity="0.46">
+      <rect x="954" y="84" width="194" height="68" rx="10"
+            fill="url(#banner-card-fill)" stroke="#1BA8AB" stroke-width="1" stroke-opacity="0.38"/>
+      <circle cx="974" cy="106" r="3" fill="#1BA8AB"/>
+      <rect x="986" y="103" width="62" height="5" rx="2.5" fill="#8A8694" fill-opacity="0.5"/>
+      <rect x="1104" y="103" width="28" height="5" rx="2.5" fill="#1BA8AB" fill-opacity="0.45"/>
+      <rect x="971" y="121" width="136" height="4" rx="2" fill="#8A8694" fill-opacity="0.28"/>
+      <rect x="971" y="133" width="96" height="4" rx="2" fill="#8A8694" fill-opacity="0.2"/>
+    </g>
+
+    <!-- Layer 2 (hybrid vector recall slice) -->
+    <g opacity="0.74">
+      <rect x="926" y="166" width="210" height="72" rx="10"
+            fill="url(#banner-card-fill)" stroke="url(#banner-card-stroke)" stroke-width="1.1"/>
+      <circle cx="946" cy="190" r="6.5" fill="none" stroke="#2DE2E6" stroke-width="1" stroke-opacity="0.35"/>
+      <circle cx="946" cy="190" r="3" fill="#2DE2E6"/>
+      <rect x="960" y="187" width="76" height="5.5" rx="2.75" fill="#E8E6ED" fill-opacity="0.55"/>
+      <!-- Mini vector score bar -->
+      <rect x="1076" y="187" width="44" height="5.5" rx="2.75" fill="#1BA8AB" fill-opacity="0.28"/>
+      <rect x="1076" y="187" width="32" height="5.5" rx="2.75" fill="#2DE2E6" fill-opacity="0.72"/>
+      <rect x="943" y="206" width="158" height="4.5" rx="2.25" fill="#8A8694" fill-opacity="0.34"/>
+      <rect x="943" y="219" width="114" height="4.5" rx="2.25" fill="#8A8694" fill-opacity="0.24"/>
+    </g>
+
+    <!-- Layer 1 (front active retrieval slice with restrained Coral active-node ping) -->
+    <g>
+      <rect x="900" y="252" width="224" height="78" rx="10"
+            fill="url(#banner-card-fill)" stroke="url(#banner-card-stroke)" stroke-width="1.25"/>
+      <!-- Coral active-node ping -->
+      <circle cx="922" cy="277" r="9" fill="#FF3B8D" fill-opacity="0.14"/>
+      <circle cx="922" cy="277" r="6.5" fill="none" stroke="#FF3B8D" stroke-width="1.1" stroke-opacity="0.45"/>
+      <circle cx="922" cy="277" r="3" fill="#FF3B8D"/>
+
+      <!-- Record header & fusion score bar -->
+      <rect x="938" y="274" width="84" height="6" rx="3" fill="#E8E6ED" fill-opacity="0.78"/>
+      <rect x="1054" y="274" width="52" height="6" rx="3" fill="#1BA8AB" fill-opacity="0.25"/>
+      <rect x="1054" y="274" width="43" height="6" rx="3" fill="#2DE2E6" fill-opacity="0.9"/>
+
+      <!-- Vector + FTS5 token bars -->
+      <rect x="919" y="295" width="174" height="4.5" rx="2.25" fill="#8A8694" fill-opacity="0.4"/>
+      <rect x="919" y="308" width="92" height="4.5" rx="2.25" fill="#2DE2E6" fill-opacity="0.38"/>
+      <rect x="1019" y="308" width="54" height="4.5" rx="2.25" fill="#8A8694" fill-opacity="0.28"/>
+    </g>
   </g>
 
-  <!-- Title -->
-  <text x="380" y="175"
-        font-family="'SF Mono','Fira Code','JetBrains Mono',monospace"
-        font-size="72" font-weight="700" letter-spacing="10" fill="#E8E6ED">
-    HOLT
-  </text>
+  <!-- Left Anchor: Redesigned Holt Arch Mark (centered at x=186, vertically balanced y=86..304) -->
+  <g>
+    <!-- Arch interior cavern -->
+    <path d="M 98 304 L 98 172 A 88 86 0 0 1 274 172 L 274 304 Z"
+          fill="url(#banner-cavern)"/>
+
+    <!-- Concentric inner depth arch 2 (deepest) -->
+    <path d="M 140 293 L 140 190 A 46 46 0 0 1 232 190 L 232 293"
+          fill="none" stroke="url(#banner-arch-inner)" stroke-width="2.6" stroke-linecap="round"/>
+
+    <!-- Concentric inner depth arch 1 (middle) -->
+    <path d="M 119 299 L 119 181 A 67 65 0 0 1 253 181 L 253 299"
+          fill="none" stroke="url(#banner-arch-mid)" stroke-width="4.2" stroke-linecap="round"/>
+
+    <!-- Primary outer arch -->
+    <path d="M 98 304 L 98 172 A 88 86 0 0 1 274 172 L 274 304"
+          fill="none" stroke="url(#banner-arch-outer)" stroke-width="8.5" stroke-linecap="round"
+          filter="url(#banner-glow)"/>
+
+    <!-- Luminous top-crown rim highlight -->
+    <path d="M 132 104 A 88 86 0 0 1 240 104"
+          fill="none" stroke="url(#banner-crown-rim)" stroke-width="2.2" stroke-linecap="round"/>
+
+    <!-- Tapered waterline threshold -->
+    <line x1="66" y1="304" x2="306" y2="304"
+          stroke="url(#banner-waterline)" stroke-width="2.8" stroke-linecap="round"/>
+    <line x1="110" y1="315" x2="262" y2="315"
+          stroke="url(#banner-waterline)" stroke-width="1.3" stroke-opacity="0.32" stroke-linecap="round"/>
+
+    <!-- Zero-stone backlight -->
+    <ellipse cx="186" cy="206" rx="46" ry="54" fill="url(#banner-stone-glow)"/>
+
+    <!-- Zero-stone: precision-cut oblong 0 -->
+    <g filter="url(#banner-glow)">
+      <path fill-rule="evenodd"
+            d="M 186 171 A 23 23 0 0 1 209 194 V 218 A 23 23 0 0 1 163 218 V 194 A 23 23 0 0 1 186 171 Z
+               M 186 182 A 12 12 0 0 1 198 194 V 218 A 12 12 0 0 1 174 218 V 194 A 12 12 0 0 1 186 182 Z"
+            fill="url(#banner-stone-grad)"/>
+    </g>
+    <!-- Carved Void core with inner bevel -->
+    <rect x="174" y="182" width="24" height="48" rx="12"
+          fill="#09070E" stroke="#1BA8AB" stroke-width="1.2" stroke-opacity="0.48"/>
+    <!-- Tactile specular highlight -->
+    <path d="M 168.5 194 A 17.5 17.5 0 0 1 184.5 176.5"
+          fill="none" stroke="#E8E6ED" stroke-width="2.3" stroke-opacity="0.58" stroke-linecap="round"/>
+
+    <!-- Three memory nodes constellation -->
+    <path d="M 152 271 L 186 283 L 220 271"
+          fill="none" stroke="#2DE2E6" stroke-width="1.6" stroke-opacity="0.28" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="186" y1="251" x2="186" y2="271"
+          stroke="#2DE2E6" stroke-width="1.3" stroke-opacity="0.2" stroke-linecap="round"/>
+
+    <!-- Left memory node -->
+    <circle cx="152" cy="271" r="9.2" fill="none" stroke="#2DE2E6" stroke-width="1.2" stroke-opacity="0.24"/>
+    <circle cx="152" cy="271" r="4.8" fill="#2DE2E6" fill-opacity="0.92"/>
+
+    <!-- Center anchor memory node -->
+    <circle cx="186" cy="283" r="12" fill="none" stroke="#2DE2E6" stroke-width="1.4" stroke-opacity="0.34"/>
+    <circle cx="186" cy="283" r="5.8" fill="#2DE2E6"/>
+    <circle cx="186" cy="283" r="1.9" fill="#E8E6ED" fill-opacity="0.72"/>
+
+    <!-- Right memory node -->
+    <circle cx="220" cy="271" r="9.2" fill="none" stroke="#2DE2E6" stroke-width="1.2" stroke-opacity="0.24"/>
+    <circle cx="220" cy="271" r="4.8" fill="#2DE2E6" fill-opacity="0.92"/>
+  </g>
+
+  <!-- Center-Left Typography Stack (x=344..840) -->
+  <!-- Custom geometric vector HOLT wordmark (identical geometry to logo.svg) -->
+  <g transform="translate(344, 102) scale(1.48)" fill="#E8E6ED">
+    <!-- H -->
+    <path d="M 0 0 H 7.5 V 19 H 26.5 V 0 H 34 V 46 H 26.5 V 26.5 H 7.5 V 46 H 0 Z"/>
+    <!-- O -->
+    <path fill-rule="evenodd"
+          d="M 68 0 H 76 A 14 14 0 0 1 90 14 V 32 A 14 14 0 0 1 76 46 H 68 A 14 14 0 0 1 54 32 V 14 A 14 14 0 0 1 68 0 Z
+             M 68 7.5 H 76 A 6.5 6.5 0 0 1 82.5 14 V 32 A 6.5 6.5 0 0 1 76 38.5 H 68 A 6.5 6.5 0 0 1 61.5 32 V 14 A 6.5 6.5 0 0 1 68 7.5 Z"/>
+    <!-- L -->
+    <path d="M 110 0 H 117.5 V 38.5 H 141 V 46 H 110 Z"/>
+    <!-- T -->
+    <path d="M 153 0 H 191 V 7.5 H 175.75 V 46 H 168.25 V 7.5 H 153 Z"/>
+  </g>
 
   <!-- Tagline -->
-  <text x="384" y="220"
-        font-family="'Inter','Helvetica Neue','Segoe UI',sans-serif"
-        font-size="22" font-weight="400" fill="#2DE2E6" opacity="0.85">
+  <text x="346" y="212"
+        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Helvetica Neue', Arial, sans-serif"
+        font-size="22" font-weight="600" fill="#2DE2E6">
     Memory engine for AI agents
   </text>
 
-  <!-- Description -->
-  <text x="384" y="270"
-        font-family="'Inter','Helvetica Neue','Segoe UI',sans-serif"
-        font-size="16" font-weight="400" fill="#8A8694">
-    Self-hosted SQLite FTS5, vector hybrid search, and MCP bridge.
+  <!-- Technical subtitle -->
+  <text x="346" y="247"
+        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Helvetica Neue', Arial, sans-serif"
+        font-size="15" font-weight="400" fill="#8A8694">
+    Self-hosted SQLite FTS5, hybrid vector search, and MCP server.
   </text>
 
-  <!-- 0ttr badge -->
-  <text x="384" y="320"
-        font-family="'SF Mono','Fira Code','JetBrains Mono',monospace"
-        font-size="13" font-weight="500" fill="#FF3B8D" opacity="0.7">
-    by 0ttr
-  </text>
+  <!-- Clean "by 0ttr" pill badge -->
+  <g>
+    <rect x="346" y="276" width="114" height="32" rx="16"
+          fill="#0F0D16" stroke="#FF3B8D" stroke-width="1.2" stroke-opacity="0.58"/>
+    <circle cx="364" cy="292" r="6.5" fill="#FF3B8D" fill-opacity="0.18"/>
+    <circle cx="364" cy="292" r="3.2" fill="#FF3B8D"/>
+    <text x="378" y="296.5"
+          font-family="ui-monospace, 'SF Mono', 'Fira Code', 'JetBrains Mono', Menlo, Consolas, monospace"
+          font-size="13.5" font-weight="600" fill="#8A8694">by <tspan fill="#E8E6ED">0ttr</tspan></text>
+  </g>
+
+  <!-- Crisp 1px inset container border -->
+  <rect x="0.75" y="0.75" width="1198.5" height="398.5" rx="15.25"
+        fill="none" stroke="url(#banner-border)" stroke-width="1.5"/>
 </svg>
