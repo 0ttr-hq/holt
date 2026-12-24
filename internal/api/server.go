@@ -369,7 +369,9 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	if !created {
 		evt.BeforeTitle = res.BeforeTitle
-		evt.BeforeContent = res.BeforeContent
+		if res.Bucket != "personal" {
+			evt.BeforeContent = res.BeforeContent
+		}
 	}
 	s.webhooks.Emit(evt)
 	writeJSON(w, status, res)
@@ -490,17 +492,20 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory not found"})
 		return
 	}
-	s.webhooks.Emit(WebhookEvent{
-		Event:         "delete",
-		MemoryID:      deletedMem.ID,
-		Title:         deletedMem.Title,
-		Bucket:        deletedMem.Bucket,
-		Scope:         deletedMem.Scope,
-		Caller:        caller,
-		BeforeTitle:   deletedMem.Title,
-		BeforeContent: deletedMem.Content,
-		Timestamp:     store.UTCNowISO(),
-	})
+	deleteEvt := WebhookEvent{
+		Event:       "delete",
+		MemoryID:    deletedMem.ID,
+		Title:       deletedMem.Title,
+		Bucket:      deletedMem.Bucket,
+		Scope:       deletedMem.Scope,
+		Caller:      caller,
+		BeforeTitle: deletedMem.Title,
+		Timestamp:   store.UTCNowISO(),
+	}
+	if deletedMem.Bucket != "personal" {
+		deleteEvt.BeforeContent = deletedMem.Content
+	}
+	s.webhooks.Emit(deleteEvt)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted": true,
 		"id":      id,

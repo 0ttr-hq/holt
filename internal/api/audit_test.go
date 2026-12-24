@@ -149,9 +149,9 @@ func TestAuditEndpointQueriesAndNoTrack(t *testing.T) {
 		t.Fatalf("event_type filter failed: status=%d body=%+v", status, byTypes)
 	}
 
-	// Filter by memory_id=aud-1 -> create, update, get = 3
+	// Filter by memory_id=aud-1 -> create, update, get, batch_get, search = 5
 	status, byMem, _ := env.doJSON(http.MethodGet, "/audit?memory_id=aud-1", nil, testToken, true)
-	if status != http.StatusOK || byMem["total"] != float64(3) {
+	if status != http.StatusOK || byMem["total"] != float64(5) {
 		t.Fatalf("memory_id filter failed: status=%d body=%+v", status, byMem)
 	}
 

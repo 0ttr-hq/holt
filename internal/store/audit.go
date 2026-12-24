@@ -213,8 +213,8 @@ func (s *Store) QueryAuditLog(ctx context.Context, p AuditQueryParams) (AuditQue
 		params = append(params, caller)
 	}
 	if memID := strings.TrimSpace(p.MemoryID); memID != "" {
-		clauses = append(clauses, "memory_id = ?")
-		params = append(params, memID)
+		clauses = append(clauses, "(memory_id = ? OR (result_ids LIKE ? AND result_ids != ''))")
+		params = append(params, memID, "%\""+memID+"\"%")
 	}
 	if bucket != "" {
 		clauses = append(clauses, "bucket = ?")
@@ -318,7 +318,16 @@ func (s *Store) QueryAuditLog(ctx context.Context, p AuditQueryParams) (AuditQue
 	}, nil
 }
 
-// AccessFrequency returns the number of audit_log entries recorded for memoryID.
+// accessEventTypes are the event types that represent read operations (accesses).
+var accessEventTypes = []string{"get", "search", "batch_get"}
+
+// accessEventFilter returns a SQL WHERE clause fragment that restricts to read events.
+func accessEventFilter() string {
+	return "event_type IN ('get', 'search', 'batch_get')"
+}
+
+// AccessFrequency returns the number of read (access) audit_log entries recorded for memoryID.
+// It counts get, search, and batch_get events, matching both memory_id and result_ids.
 func (s *Store) AccessFrequency(ctx context.Context, memoryID string) (int, error) {
 	memID := strings.TrimSpace(memoryID)
 	if memID == "" {
@@ -331,15 +340,16 @@ func (s *Store) AccessFrequency(ctx context.Context, memoryID string) (int, erro
 	var count int
 	if err := s.db.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM audit_log WHERE memory_id = ?",
-		memID,
+		"SELECT COUNT(*) FROM audit_log WHERE "+accessEventFilter()+" AND (memory_id = ? OR (result_ids LIKE ? AND result_ids != ''))",
+		memID, "%\""+memID+"\"%",
 	).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count audit_log frequency for %q: %w", memID, err)
 	}
 	return count, nil
 }
 
-// TopAccessedMemories returns memory IDs sorted by their audit_log entry count.
+// TopAccessedMemories returns memory IDs sorted by their read-access audit_log entry count.
+// Only get, search, and batch_get events are counted; writes and deletes are excluded.
 func (s *Store) TopAccessedMemories(ctx context.Context, bucket string, limit int, since string) ([]AccessFrequencyEntry, error) {
 	bucketClean := strings.TrimSpace(bucket)
 	if bucketClean != "" && !IsValidBucket(bucketClean) {
@@ -357,7 +367,7 @@ func (s *Store) TopAccessedMemories(ctx context.Context, bucket string, limit in
 		limit = maxAuditLimit
 	}
 
-	clauses := []string{"memory_id != ''"}
+	clauses := []string{"memory_id != ''", accessEventFilter()}
 	var params []any
 	if bucketClean != "" {
 		clauses = append(clauses, "bucket = ?")
