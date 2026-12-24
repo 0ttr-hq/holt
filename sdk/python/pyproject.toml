@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holt-client"
+version = "0.1.0"
+description = "Zero-dependency Python client for the Holt AI agent memory engine."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://0ttr.com/holt/"
+Repository = "https://github.com/0ttr-hq/holt"
+
+[tool.setuptools.packages.find]
+include = ["holt_client*"]

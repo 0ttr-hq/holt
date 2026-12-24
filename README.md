@@ -278,6 +278,20 @@ ollama serve
 
 Holt connects to `http://127.0.0.1:11434/api/embed` by default. If Ollama is unreachable, writes store a null embedding and queries fall back to FTS5-only without failing.
 
+## Multi-Tenancy
+
+Holt supports isolated multi-tenant hosting out of the box with `--multi-tenant`. Each tenant receives a dedicated SQLite database under `--tenants-dir`, hashed `holt_sk_...` API keys, per-tenant token-bucket rate limiting (`X-RateLimit-*` and `429 Retry-After`), and configurable memory quotas (`402 Payment Required`).
+
+```bash
+export HOLT_ADMIN_TOKEN="$(openssl rand -base64 32)"
+./holt serve --multi-tenant --tenants-dir /var/lib/holt/tenants
+
+# Create a tenant and mint its initial API key
+./holt tenant create --tenants-dir /var/lib/holt/tenants --id acme --name "Acme Corp" --plan free --max-memories 1000 --rpm 60
+```
+
+See [`docs/api.md`](docs/api.md) for the full HTTP and Admin API reference, [`sdk/python/`](sdk/python/README.md) for the zero-dependency Python client library, and [`docs/self-hosting.md`](docs/self-hosting.md) for Docker, systemd, Caddy/Nginx TLS, and backup guides.
+
 ## Deployment
 
 ### ensure.sh
@@ -302,16 +316,20 @@ Run the Go test suite and the LoRA suite tests:
 gofmt -l .
 go vet ./...
 CGO_ENABLED=0 go test -v ./...
+python3 -m unittest discover -s sdk/python/tests -v
 python3 -m unittest discover -s lora -v
 ```
 
 ## Architecture
 
 ```
-cmd/holt/main.go          Subcommands (serve, mcp, distill, version), flags, graceful shutdown
+cmd/holt/main.go          Subcommands (serve, tenant, mcp, distill, version), flags, graceful shutdown
 internal/
   api/server.go           net/http router, bearer auth, JSON and snapshot handlers
+  api/admin.go            Multi-tenant admin HTTP API (/admin/tenants*)
   api/webhook.go          Asynchronous create/update/delete webhook dispatcher
+  tenant/manager.go       Tenant registry DB, SHA-256 API keys, per-tenant store pool
+  tenant/ratelimit.go     Per-tenant token-bucket rate limiter
   distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
@@ -321,6 +339,8 @@ internal/
   sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
   embed/ollama.go         Ollama /api/embed client with timeout and fallback
   vector/cosine.go        Pure-Go cosine similarity
+sdk/python/               Zero-dependency Python client library (holt-client)
+docs/                     API reference, self-hosting guide, architecture review
 lora/
   extract_memories.py     Holt API / SQLite extractor with analytics weighting
   train_lora.py           4-bit NF4 QLoRA trainer
