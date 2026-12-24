@@ -85,7 +85,10 @@ def _http_json(
     body: dict[str, Any] | None = None,
     timeout: float = HTTP_TIMEOUT,
 ) -> dict[str, Any]:
-    headers = {"X-Holt-Caller": caller}
+    headers = {
+        "X-Holt-Caller": caller,
+        "X-Holt-No-Track": "1",
+    }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = None

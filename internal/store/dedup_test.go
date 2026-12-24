@@ -213,6 +213,110 @@ func TestPassiveDedupPreservesRicherContentAndExplicitID(t *testing.T) {
 	}
 }
 
+func TestPassiveDedupShorterParaphraseDoesNotOverwriteLonger(t *testing.T) {
+	ctx := context.Background()
+
+	// All three variants share cosine > 0.92 so passive dedup triggers on each write.
+	vectors := map[string][]float64{
+		"Holt production deployment": {1.0, 0.0, 0.0},
+		"Deploy note":                {0.96, math.Sqrt(1 - 0.96*0.96), 0.0},
+		"Expanded Holt deployment":   {0.97, 0.0, math.Sqrt(1 - 0.97*0.97)},
+	}
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		for prefix, vec := range vectors {
+			if strings.HasPrefix(text, prefix) {
+				return vec, nil
+			}
+		}
+		return []float64{0, 0, 1}, nil
+	}}
+
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	richContent := "Holt runs on vanservium port 8792 behind Caddy with SQLite WAL mode, synchronous=NORMAL, and nomic-embed-text embeddings served by local Ollama on port 11434."
+	original, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Holt production deployment",
+		Content:       richContent,
+		Tags:          []string{"holt", "deploy"},
+		SourceHarness: "agent-a",
+	})
+	if err != nil || !created {
+		t.Fatalf("original upsert: created=%v err=%v", created, err)
+	}
+
+	// Shorter near-duplicate paraphrase (NOT a substring of original) must NOT overwrite richContent.
+	shorterParaphrase := "Service listens on 8792 with WAL SQLite and local Ollama."
+	if strings.Contains(richContent, shorterParaphrase) {
+		t.Fatalf("test setup error: paraphrase must not be a literal substring")
+	}
+	merged, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Deploy note",
+		Content:       shorterParaphrase,
+		Tags:          []string{"ollama"},
+		SourceHarness: "agent-b",
+	})
+	if err != nil {
+		t.Fatalf("paraphrase upsert: %v", err)
+	}
+	if created || !merged.Deduplicated || merged.ID != original.ID {
+		t.Fatalf("expected dedup merge into %q, got created=%v res=%+v", original.ID, created, merged)
+	}
+	if merged.Content != richContent {
+		t.Fatalf("shorter paraphrase overwrote longer memory:\ngot:  %q\nwant: %q", merged.Content, richContent)
+	}
+	if merged.Title != original.Title {
+		t.Fatalf("expected original title %q preserved, got %q", original.Title, merged.Title)
+	}
+	if merged.OccurrenceCount != 2 {
+		t.Fatalf("expected occurrence_count=2, got %d", merged.OccurrenceCount)
+	}
+	for _, tag := range []string{"holt", "deploy", "ollama"} {
+		if !slices.Contains(merged.Tags, tag) {
+			t.Fatalf("expected merged tags to contain %q, got %v", tag, merged.Tags)
+		}
+	}
+
+	// Verify persisted DB row also preserved the richer content.
+	persisted, err := st.GetMemory(ctx, original.ID, "verify", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+	if persisted.Content != richContent {
+		t.Fatalf("persisted content was overwritten: got %q", persisted.Content)
+	}
+
+	// A strictly longer paraphrase should still upgrade the stored memory.
+	evenRicher := richContent + " Nightly distillation runs at 03:00 UTC and prunes stale memories after 30 days."
+	upgraded, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Expanded Holt deployment",
+		Content:       evenRicher,
+		Tags:          []string{"distill"},
+		SourceHarness: "agent-c",
+	})
+	if err != nil {
+		t.Fatalf("longer paraphrase upsert: %v", err)
+	}
+	if created || !upgraded.Deduplicated || upgraded.ID != original.ID {
+		t.Fatalf("expected dedup merge into %q, got created=%v res=%+v", original.ID, created, upgraded)
+	}
+	if upgraded.Content != evenRicher {
+		t.Fatalf("expected longer incoming content to upgrade memory, got %q", upgraded.Content)
+	}
+	if upgraded.OccurrenceCount != 3 {
+		t.Fatalf("expected occurrence_count=3, got %d", upgraded.OccurrenceCount)
+	}
+}
+
 func TestPassiveDedupCacheRefreshesAfterExternalWrite(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "external.db")

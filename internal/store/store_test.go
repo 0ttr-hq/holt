@@ -904,3 +904,220 @@ func TestExpiredExcludedFromCountAndAnalytics(t *testing.T) {
 		t.Fatalf("unexpected LoRACandidates: %+v", an.LoRACandidates)
 	}
 }
+
+func TestBuildFTSQueryUnicode(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "thai with combining vowel and tone marks",
+			raw:  "สวัสดี ภาษาไทย น้ำตก!",
+			want: `"สวัสดี" OR "ภาษาไทย" OR "น้ำตก"`,
+		},
+		{
+			name: "chinese",
+			raw:  "数据库，索引配置！",
+			want: `"数据库" OR "索引配置"`,
+		},
+		{
+			name: "japanese",
+			raw:  "東京・サーバー設定",
+			want: `"東京" OR "サーバー設定"`,
+		},
+		{
+			name: "accented latin nfc and nfd",
+			raw:  "café résumé naïve cafe\u0301",
+			want: `"café" OR "résumé" OR "naïve" OR "cafe` + "\u0301" + `"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BuildFTSQuery(tc.raw)
+			if got != tc.want {
+				t.Fatalf("BuildFTSQuery(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnicodeFTS5Search(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	seeds := []UpsertInput{
+		{
+			ID:      "mem-thai",
+			Bucket:  "team",
+			Scope:   "i18n",
+			Title:   "คู่มือ ภาษาไทย",
+			Content: "สวัสดี กรุงเทพ น้ำตก บันทึกการทดสอบ",
+			Tags:    []string{"thai"},
+		},
+		{
+			ID:      "mem-zh",
+			Bucket:  "team",
+			Scope:   "i18n",
+			Title:   "数据库 配置",
+			Content: "全文检索 支持 中文 查询",
+			Tags:    []string{"chinese"},
+		},
+		{
+			ID:      "mem-ja",
+			Bucket:  "team",
+			Scope:   "i18n",
+			Title:   "東京 サーバー",
+			Content: "日本語 テスト 設定ガイド",
+			Tags:    []string{"japanese"},
+		},
+		{
+			ID:      "mem-latin",
+			Bucket:  "team",
+			Scope:   "i18n",
+			Title:   "Café menu",
+			Content: "Résumé and naïve notes at the café in São Paulo.",
+			Tags:    []string{"latin"},
+		},
+	}
+	for _, seed := range seeds {
+		if _, _, err := st.UpsertMemory(ctx, seed); err != nil {
+			t.Fatalf("UpsertMemory(%s): %v", seed.ID, err)
+		}
+	}
+
+	queries := []struct {
+		name   string
+		query  string
+		wantID string
+	}{
+		{name: "thai word with combining marks", query: "สวัสดี", wantID: "mem-thai"},
+		{name: "thai script phrase", query: "ภาษาไทย", wantID: "mem-thai"},
+		{name: "chinese query", query: "数据库 中文", wantID: "mem-zh"},
+		{name: "japanese query", query: "東京 テスト", wantID: "mem-ja"},
+		{name: "accented latin", query: "café", wantID: "mem-latin"},
+		{name: "accented latin resume", query: "résumé", wantID: "mem-latin"},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := st.Search(ctx, SearchParams{
+				Query:  tc.query,
+				Bucket: "team",
+				Limit:  5,
+			})
+			if err != nil {
+				t.Fatalf("Search(%q): %v", tc.query, err)
+			}
+			if res.Mode != "fts5_only" {
+				t.Fatalf("expected fts5_only mode, got %q", res.Mode)
+			}
+			if res.Count == 0 || res.Results[0].ID != tc.wantID {
+				t.Fatalf("Search(%q) got %+v, want top ID %q", tc.query, res.Results, tc.wantID)
+			}
+			if res.Results[0].FTSScore <= 0 {
+				t.Fatalf("expected positive FTSScore for %q, got %+v", tc.query, res.Results[0])
+			}
+		})
+	}
+}
+
+func TestAccessTrackingOptOutAndEmptyQueryList(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		ID:            "track-1",
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Staleness tracking test",
+		Content:       "Memory should remain untouched on empty-query listing and no-track reads.",
+		Tags:          []string{"stale"},
+		SourceHarness: "seed",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory: %v", err)
+	}
+
+	// Empty-query listing must NOT mutate access_count or last_accessed_at.
+	recent, err := st.Search(ctx, SearchParams{Query: "", Bucket: "team", Limit: 10, Caller: "lister"})
+	if err != nil {
+		t.Fatalf("Search recent: %v", err)
+	}
+	if recent.Mode != "recent" || recent.Count != 1 {
+		t.Fatalf("unexpected recent search result: %+v", recent)
+	}
+
+	// NoTrack batch read must NOT mutate access_count or last_accessed_at.
+	batchNoTrack, err := st.BatchGetMemories(ctx, []string{"track-1"}, "lora-extract", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("BatchGetMemories WithNoTrack: %v", err)
+	}
+	if batchNoTrack.Count != 1 || batchNoTrack.Memories[0].AccessCount != 0 || batchNoTrack.Memories[0].LastAccessedAt != nil {
+		t.Fatalf("expected untouched memory on no-track batch get, got %+v", batchNoTrack)
+	}
+
+	// NoTrack single get and search must NOT mutate access_count or last_accessed_at.
+	gotNoTrack, err := st.GetMemory(ctx, "track-1", "inspector", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("GetMemory WithNoTrack: %v", err)
+	}
+	if gotNoTrack.AccessCount != 0 || gotNoTrack.LastAccessedAt != nil {
+		t.Fatalf("expected untouched memory on no-track get, got %+v", gotNoTrack)
+	}
+
+	searchNoTrack, err := st.Search(ctx, SearchParams{Query: "staleness", Bucket: "team", Limit: 5, Caller: "inspector", NoTrack: true})
+	if err != nil {
+		t.Fatalf("Search NoTrack: %v", err)
+	}
+	if searchNoTrack.Count != 1 {
+		t.Fatalf("expected 1 search hit, got %+v", searchNoTrack)
+	}
+
+	// Confirm DB still has access_count=0, last_accessed_at=NULL, and only the initial upsert log entry.
+	check, err := st.GetMemory(ctx, "track-1", "check", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("GetMemory check: %v", err)
+	}
+	if check.AccessCount != 0 || check.LastAccessedAt != nil {
+		t.Fatalf("expected access_count=0 and nil last_accessed_at, got %+v", check)
+	}
+	an, err := st.Analytics(ctx, AnalyticsParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("Analytics: %v", err)
+	}
+	if an.TotalAccesses != 1 {
+		t.Fatalf("expected only 1 access_log row (initial upsert), got %d", an.TotalAccesses)
+	}
+
+	// Normal batch read (default tracking) still increments access_count and sets last_accessed_at.
+	batchTracked, err := st.BatchGetMemories(ctx, []string{"track-1"}, "agent")
+	if err != nil {
+		t.Fatalf("BatchGetMemories tracked: %v", err)
+	}
+	if batchTracked.Count != 1 || batchTracked.Memories[0].AccessCount != 1 || batchTracked.Memories[0].LastAccessedAt == nil {
+		t.Fatalf("expected tracked batch get to set access_count=1 and last_accessed_at, got %+v", batchTracked)
+	}
+	recordedAt := *batchTracked.Memories[0].LastAccessedAt
+
+	// Subsequent empty-query list and no-track batch get keep access_count and last_accessed_at unchanged.
+	if _, err := st.Search(ctx, SearchParams{Query: "", Limit: 10}); err != nil {
+		t.Fatalf("second empty search: %v", err)
+	}
+	batchAgain, err := st.BatchGetMemories(ctx, []string{"track-1"}, "lora-extract", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("second no-track batch get: %v", err)
+	}
+	if batchAgain.Memories[0].AccessCount != 1 || batchAgain.Memories[0].LastAccessedAt == nil || *batchAgain.Memories[0].LastAccessedAt != recordedAt {
+		t.Fatalf("expected access_count=1 and last_accessed_at=%q preserved, got %+v", recordedAt, batchAgain.Memories[0])
+	}
+}

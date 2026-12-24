@@ -361,6 +361,11 @@ func parseIntQueryParam(raw string, defaultVal int) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(raw))
 }
 
+func isNoTrack(r *http.Request) bool {
+	v := strings.TrimSpace(r.Header.Get("X-Holt-No-Track"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, err := parseIntQueryParam(q.Get("limit"), 10)
@@ -370,11 +375,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.store.Search(r.Context(), store.SearchParams{
-		Query:  q.Get("q"),
-		Bucket: q.Get("bucket"),
-		Scope:  q.Get("scope"),
-		Limit:  limit,
-		Caller: strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		Query:   q.Get("q"),
+		Bucket:  q.Get("bucket"),
+		Scope:   q.Get("scope"),
+		Limit:   limit,
+		Caller:  strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		NoTrack: isNoTrack(r),
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -412,7 +418,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request, id string) {
-	mem, err := s.store.GetMemory(r.Context(), id, strings.TrimSpace(r.Header.Get("X-Holt-Caller")))
+	mem, err := s.store.GetMemory(
+		r.Context(),
+		id,
+		strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		store.WithNoTrack(isNoTrack(r)),
+	)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -434,7 +445,12 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.store.BatchGetMemories(r.Context(), req.IDs, strings.TrimSpace(r.Header.Get("X-Holt-Caller")))
+	res, err := s.store.BatchGetMemories(
+		r.Context(),
+		req.IDs,
+		strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		store.WithNoTrack(isNoTrack(r)),
+	)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

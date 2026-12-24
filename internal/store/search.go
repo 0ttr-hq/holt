@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -16,7 +15,7 @@ import (
 
 const summaryMaxRunes = 160
 
-var tokenRE = regexp.MustCompile(`[0-9A-Za-z_]+`)
+var tokenRE = regexp.MustCompile(`[\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*`)
 
 // BuildFTSQuery converts arbitrary user text into a safe SQLite FTS5 OR query.
 func BuildFTSQuery(raw string) string {
@@ -52,11 +51,12 @@ func MakeSummary(content string) string {
 
 // SearchParams configures a GET /memories/search query.
 type SearchParams struct {
-	Query  string
-	Bucket string
-	Scope  string
-	Limit  int
-	Caller string
+	Query   string
+	Bucket  string
+	Scope   string
+	Limit   int
+	Caller  string
+	NoTrack bool
 }
 
 // SearchResult is a single scored memory returned by GET /memories/search.
@@ -156,8 +156,9 @@ func hasExactTag(tags []string, target string) bool {
 }
 
 // Search performs hybrid (BM25 + cosine) or FTS5-only search, or returns recent
-// memories when query is empty. It logs a "search" access and increments
-// access_count for each returned memory.
+// memories when query is empty. Non-empty searches log a "search" access and
+// increment access_count for each returned memory unless NoTrack is true.
+// Empty-query recent listings never record accesses.
 func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, error) {
 	bucket := strings.TrimSpace(p.Bucket)
 	if bucket != "" && !IsValidBucket(bucket) {
@@ -208,9 +209,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		}
 
 		results := make([]SearchResult, 0, len(memories))
-		ids := make([]string, 0, len(memories))
 		for _, m := range memories {
-			ids = append(ids, m.ID)
 			results = append(results, SearchResult{
 				ID:            m.ID,
 				Bucket:        m.Bucket,
@@ -227,10 +226,6 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			})
 		}
 
-		if err := s.recordSearchAccesses(ctx, ids, qClean, p.Caller); err != nil {
-			return SearchResponse{}, err
-		}
-
 		return SearchResponse{
 			Query:   qClean,
 			Mode:    "recent",
@@ -243,13 +238,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if ftsLimit < 50 {
 		ftsLimit = 50
 	}
-	mode, scored, err := s.rankMemories(ctx, qClean, bucket, scope, "", ftsLimit)
+	mode, _, scored, err := s.rankMemories(ctx, qClean, bucket, scope, "", ftsLimit, 0, limit)
 	if err != nil {
 		return SearchResponse{}, err
-	}
-
-	if len(scored) > limit {
-		scored = scored[:limit]
 	}
 
 	results := make([]SearchResult, 0, len(scored))
@@ -273,8 +264,10 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		})
 	}
 
-	if err := s.recordSearchAccesses(ctx, ids, qClean, p.Caller); err != nil {
-		return SearchResponse{}, err
+	if !p.NoTrack {
+		if err := s.recordSearchAccesses(ctx, ids, qClean, p.Caller); err != nil {
+			return SearchResponse{}, err
+		}
 	}
 
 	return SearchResponse{
@@ -374,13 +367,11 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if ftsLimit < 200 {
 		ftsLimit = 200
 	}
-	mode, scored, err := s.rankMemories(ctx, qClean, bucket, scope, tag, ftsLimit)
+	mode, total, page, err := s.rankMemories(ctx, qClean, bucket, scope, tag, ftsLimit, offset, limit)
 	if err != nil {
 		return IndexResponse{}, err
 	}
 
-	total := len(scored)
-	page := sliceWindow(scored, offset, limit)
 	items := make([]IndexItem, 0, len(page))
 	for _, entry := range page {
 		m := entry.memory
@@ -421,16 +412,31 @@ func sliceWindow[T any](items []T, offset, limit int) []T {
 	return items[offset:end]
 }
 
+type scoredCandidate struct {
+	id          string
+	updatedAt   string
+	combined    float64
+	ftsScore    float64
+	vectorScore float64
+}
+
 func (s *Store) rankMemories(
 	ctx context.Context,
 	query, bucket, scope, tag string,
-	ftsLimit int,
-) (string, []scoredMemory, error) {
+	ftsLimit, offset, limit int,
+) (string, int, []scoredMemory, error) {
 	var queryVec []float64
 	if s.embedder != nil {
 		vec, err := s.embedder.Embed(ctx, query)
 		if err == nil && len(vec) > 0 {
 			queryVec = vec
+		}
+	}
+
+	queryNorm := vector.Norm(queryVec)
+	if queryNorm > 0 {
+		if err := s.ensureVectorCache(ctx); err != nil {
+			return "", 0, nil, err
 		}
 	}
 
@@ -441,8 +447,11 @@ func (s *Store) rankMemories(
 	ftsScores := make(map[string]float64)
 	vectorScores := make(map[string]float64)
 	byID := make(map[string]Memory)
+	updatedAtByID := make(map[string]string)
 
 	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if ftsQuery != "" {
 		ftsSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 		                  m.source_harness, m.occurrence_count, m.access_count,
@@ -460,8 +469,7 @@ func (s *Store) rankMemories(
 
 		rows, err := s.db.QueryContext(ctx, ftsSQL, args...)
 		if err != nil {
-			s.mu.RUnlock()
-			return "", nil, fmt.Errorf("query fts5: %w", err)
+			return "", 0, nil, fmt.Errorf("query fts5: %w", err)
 		}
 		for rows.Next() {
 			var (
@@ -477,8 +485,7 @@ func (s *Store) rankMemories(
 				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
-				s.mu.RUnlock()
-				return "", nil, fmt.Errorf("scan fts5 row: %w", err)
+				return "", 0, nil, fmt.Errorf("scan fts5 row: %w", err)
 			}
 			m.Tags = decodeTags(tagsJSON)
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
@@ -498,86 +505,56 @@ func (s *Store) rankMemories(
 			}
 			ftsScores[m.ID] = rawBM25 / (1.0 + rawBM25)
 			byID[m.ID] = m
+			updatedAtByID[m.ID] = m.UpdatedAt
 		}
 		rowsErr := rows.Err()
 		_ = rows.Close()
 		if rowsErr != nil {
-			s.mu.RUnlock()
-			return "", nil, fmt.Errorf("iterate fts5 rows: %w", rowsErr)
+			return "", 0, nil, fmt.Errorf("iterate fts5 rows: %w", rowsErr)
 		}
 	}
 
-	if len(queryVec) > 0 {
-		vecSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                  m.source_harness, m.occurrence_count, m.access_count,
-		                  m.last_accessed_at, m.created_at, m.updated_at, m.expires_at,
-		                  m.embedding_json
-		           FROM memories m
-		           WHERE m.embedding_json IS NOT NULL` + whereSQL + expiryFilter()
-		vecArgs := append(append([]any{}, whereParams...), now)
-
-		rows, err := s.db.QueryContext(ctx, vecSQL, vecArgs...)
-		if err != nil {
-			s.mu.RUnlock()
-			return "", nil, fmt.Errorf("query vector candidates: %w", err)
-		}
-		for rows.Next() {
-			var (
-				m              Memory
-				tagsJSON       string
-				lastAccessedAt sql.NullString
-				expiresAt      sql.NullString
-				embJSON        sql.NullString
-			)
-			if err := rows.Scan(
-				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
-				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &embJSON,
-			); err != nil {
-				_ = rows.Close()
-				s.mu.RUnlock()
-				return "", nil, fmt.Errorf("scan vector row: %w", err)
-			}
-			m.Tags = decodeTags(tagsJSON)
-			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
-				val := lastAccessedAt.String
-				m.LastAccessedAt = &val
-			}
-			if expiresAt.Valid && expiresAt.String != "" {
-				val := expiresAt.String
-				m.ExpiresAt = &val
-			}
-			if !hasExactTag(m.Tags, tag) || !embJSON.Valid || embJSON.String == "" {
-				continue
-			}
-			var memVec []float64
-			if err := json.Unmarshal([]byte(embJSON.String), &memVec); err != nil {
-				continue
-			}
-			sim := vector.CosineSimilarity(queryVec, memVec)
-			if sim > 0 {
-				vectorScores[m.ID] = sim
-				if _, exists := byID[m.ID]; !exists {
-					byID[m.ID] = m
+	if queryNorm > 0 {
+		scanEntries := func(entries map[string]cachedEmbedding) {
+			for _, entry := range entries {
+				if entry.expiresAt != "" && entry.expiresAt <= now {
+					continue
+				}
+				if !hasExactTag(entry.tags, tag) {
+					continue
+				}
+				sim := vector.CosineSimilarityWithNorms(queryVec, queryNorm, entry.vec, entry.norm)
+				if sim > 0 {
+					vectorScores[entry.id] = sim
+					if _, exists := updatedAtByID[entry.id]; !exists {
+						updatedAtByID[entry.id] = entry.updatedAt
+					}
 				}
 			}
 		}
-		rowsErr := rows.Err()
-		_ = rows.Close()
-		if rowsErr != nil {
-			s.mu.RUnlock()
-			return "", nil, fmt.Errorf("iterate vector rows: %w", rowsErr)
+
+		if bucket != "" && scope != "" {
+			scanEntries(s.vecCache[bucketScope{bucket: bucket, scope: scope}])
+		} else {
+			for bs, entries := range s.vecCache {
+				if bucket != "" && bs.bucket != bucket {
+					continue
+				}
+				if scope != "" && bs.scope != scope {
+					continue
+				}
+				scanEntries(entries)
+			}
 		}
 	}
-	s.mu.RUnlock()
 
 	mode := "fts5_only"
 	if len(queryVec) > 0 {
 		mode = "hybrid"
 	}
 
-	scored := make([]scoredMemory, 0, len(byID))
-	for id, m := range byID {
+	candidates := make([]scoredCandidate, 0, len(updatedAtByID))
+	for id, updatedAt := range updatedAtByID {
 		fScore := ftsScores[id]
 		vScore := vectorScores[id]
 		var combined float64
@@ -589,25 +566,86 @@ func (s *Store) rankMemories(
 		if combined <= 0 {
 			continue
 		}
-		scored = append(scored, scoredMemory{
-			memory:      m,
+		candidates = append(candidates, scoredCandidate{
+			id:          id,
+			updatedAt:   updatedAt,
 			combined:    combined,
 			ftsScore:    fScore,
 			vectorScore: vScore,
 		})
 	}
 
-	sort.Slice(scored, func(i, j int) bool {
-		if scored[i].combined != scored[j].combined {
-			return scored[i].combined > scored[j].combined
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].combined != candidates[j].combined {
+			return candidates[i].combined > candidates[j].combined
 		}
-		if scored[i].memory.UpdatedAt != scored[j].memory.UpdatedAt {
-			return scored[i].memory.UpdatedAt > scored[j].memory.UpdatedAt
+		if candidates[i].updatedAt != candidates[j].updatedAt {
+			return candidates[i].updatedAt > candidates[j].updatedAt
 		}
-		return scored[i].memory.ID < scored[j].memory.ID
+		return candidates[i].id < candidates[j].id
 	})
 
-	return mode, scored, nil
+	total := len(candidates)
+	window := sliceWindow(candidates, offset, limit)
+	if len(window) == 0 {
+		return mode, total, nil, nil
+	}
+
+	missingIDs := make([]string, 0, len(window))
+	for _, c := range window {
+		if _, ok := byID[c.id]; !ok {
+			missingIDs = append(missingIDs, c.id)
+		}
+	}
+
+	if len(missingIDs) > 0 {
+		placeholders := strings.Repeat("?,", len(missingIDs))
+		placeholders = placeholders[:len(placeholders)-1]
+		fetchSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
+		                    m.source_harness, m.occurrence_count, m.access_count,
+		                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+		             FROM memories m
+		             WHERE m.id IN (` + placeholders + `)` + expiryFilter()
+		fetchArgs := make([]any, 0, len(missingIDs)+1)
+		for _, id := range missingIDs {
+			fetchArgs = append(fetchArgs, id)
+		}
+		fetchArgs = append(fetchArgs, now)
+
+		rows, err := s.db.QueryContext(ctx, fetchSQL, fetchArgs...)
+		if err != nil {
+			return "", 0, nil, fmt.Errorf("fetch top-k vector memories: %w", err)
+		}
+		for rows.Next() {
+			mem, scanErr := scanMemoryRow(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return "", 0, nil, fmt.Errorf("scan top-k vector memory: %w", scanErr)
+			}
+			byID[mem.ID] = mem
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return "", 0, nil, fmt.Errorf("iterate top-k vector memories: %w", rowsErr)
+		}
+	}
+
+	scored := make([]scoredMemory, 0, len(window))
+	for _, c := range window {
+		m, ok := byID[c.id]
+		if !ok {
+			continue
+		}
+		scored = append(scored, scoredMemory{
+			memory:      m,
+			combined:    c.combined,
+			ftsScore:    c.ftsScore,
+			vectorScore: c.vectorScore,
+		})
+	}
+
+	return mode, total, scored, nil
 }
 
 func (s *Store) recordSearchAccesses(ctx context.Context, ids []string, query, caller string) error {

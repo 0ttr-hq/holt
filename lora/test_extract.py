@@ -31,6 +31,7 @@ class MockHoltState:
         self.index_offsets: list[int] = []
         self.batch_sizes: list[int] = []
         self.seen_callers: set[str] = set()
+        self.no_track_headers: list[tuple[str, str | None]] = []
 
 
 def _start_mock_holt(state: MockHoltState) -> tuple[ThreadingHTTPServer, str]:
@@ -53,6 +54,9 @@ def _start_mock_holt(state: MockHoltState) -> tuple[ThreadingHTTPServer, str]:
             caller = self.headers.get("X-Holt-Caller", "")
             if caller:
                 state.seen_callers.add(caller)
+            state.no_track_headers.append(
+                (urlparse(self.path).path, self.headers.get("X-Holt-No-Track"))
+            )
             return True
 
         def do_GET(self):  # noqa: N802
@@ -330,6 +334,13 @@ class ExtractMemoriesTests(unittest.TestCase):
             self.assertEqual(state.index_offsets, [0, 200])
             self.assertEqual(state.batch_sizes, [50, 50, 50, 50, 15])
             self.assertIn("lora-extract", state.seen_callers)
+            self.assertTrue(state.no_track_headers)
+            for req_path, no_track in state.no_track_headers:
+                self.assertEqual(
+                    no_track,
+                    "1",
+                    f"expected X-Holt-No-Track: 1 on {req_path}, got {no_track!r}",
+                )
             self.assertEqual(boosted_stats["memories_count"], 215)
             self.assertEqual(boosted_stats["boosted_memories"], 1)
             self.assertEqual(boosted_stats["reinforcement_pairs"], 3)
