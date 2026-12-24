@@ -151,6 +151,19 @@ server {
 }
 ```
 
+### Cloudflare Tunnel
+
+To expose Holt without opening inbound firewall ports, bind Holt to `127.0.0.1:8790` and route your hostname through `cloudflared`:
+
+```yaml
+ingress:
+  - hostname: holt.example.com
+    service: http://127.0.0.1:8790
+  - service: http_status:404
+```
+
+Point a proxied CNAME record for `holt.example.com` at `<tunnel-id>.cfargotunnel.com`, then verify with `curl -s https://holt.example.com/healthz`.
+
 ## 6. Backups & Restore
 
 Never copy a live SQLite WAL file directly with `cp` while writes are active. Use the built-in snapshot endpoint (`VACUUM INTO`):
