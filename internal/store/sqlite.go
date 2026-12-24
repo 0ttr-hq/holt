@@ -53,6 +53,21 @@ func IsValidBucket(bucket string) bool {
 	return bucket == "personal" || bucket == "team"
 }
 
+// IsValidKind reports whether kind is one of the allowed memory kinds.
+func IsValidKind(kind string) bool {
+	return kind == "world" || kind == "experience" || kind == "observation"
+}
+
+// IsValidEvidenceRelation reports whether relation is a valid memory_evidence edge type.
+func IsValidEvidenceRelation(relation string) bool {
+	switch relation {
+	case "supports", "contradicts", "merged_from", "derived_from":
+		return true
+	default:
+		return false
+	}
+}
+
 // UTCNowISO returns the current UTC timestamp in RFC3339 format (YYYY-MM-DDTHH:MM:SSZ).
 func UTCNowISO() string {
 	return time.Now().UTC().Format(time.RFC3339)
@@ -89,12 +104,24 @@ type Memory struct {
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
+	Kind            string   `json:"kind,omitempty"`
+	OccurredStart   *string  `json:"occurred_start,omitempty"`
+	OccurredEnd     *string  `json:"occurred_end,omitempty"`
+	SupersededBy    *string  `json:"superseded_by,omitempty"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
 	LastAccessedAt  *string  `json:"last_accessed_at"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
 	ExpiresAt       *string  `json:"expires_at"`
+}
+
+// EvidenceEdge describes a directed provenance or contradiction link between memories.
+type EvidenceEdge struct {
+	TargetID  string `json:"target_id"`
+	SourceID  string `json:"source_id"`
+	Relation  string `json:"relation"`
+	CreatedAt string `json:"created_at"`
 }
 
 // MemoryWithEmbedding pairs a stored Memory with its parsed embedding vector.
@@ -113,6 +140,9 @@ type UpsertInput struct {
 	Tags          []string
 	SourceHarness string
 	ExpiresAt     *string
+	Kind          string
+	OccurredStart string
+	OccurredEnd   string
 }
 
 // UpsertResult is returned by POST /memories.
@@ -124,6 +154,10 @@ type UpsertResult struct {
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
+	Kind            string   `json:"kind,omitempty"`
+	OccurredStart   *string  `json:"occurred_start,omitempty"`
+	OccurredEnd     *string  `json:"occurred_end,omitempty"`
+	SupersededBy    *string  `json:"superseded_by,omitempty"`
 	Embedded        bool     `json:"embedded"`
 	Deduplicated    bool     `json:"deduplicated,omitempty"`
 	OccurrenceCount int      `json:"occurrence_count"`
@@ -145,9 +179,11 @@ type bucketScope struct {
 }
 
 type cachedEmbedding struct {
-	id   string
-	vec  []float64
-	norm float64
+	id         string
+	vec        []float64
+	norm       float64
+	superseded bool
+	expiresAt  string
 }
 
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
@@ -160,6 +196,7 @@ type Store struct {
 	vecCacheByID    map[string]bucketScope
 	vecCacheVersion int64
 	vecCacheLoaded  bool
+	now             func() time.Time
 	mu              sync.RWMutex
 }
 
@@ -198,6 +235,7 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 		dedupThreshold: DefaultDedupThreshold,
 		vecCache:       make(map[bucketScope]map[string]cachedEmbedding),
 		vecCacheByID:   make(map[string]bucketScope),
+		now:            func() time.Time { return time.Now().UTC() },
 	}
 
 	if err := s.initSchema(); err != nil {
@@ -242,7 +280,11 @@ func (s *Store) initSchema() error {
 			last_accessed_at TEXT,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
-			expires_at TEXT
+			expires_at TEXT,
+			kind TEXT NOT NULL DEFAULT 'world' CHECK (kind IN ('world', 'experience', 'observation')),
+			occurred_start TEXT,
+			occurred_end TEXT,
+			superseded_by TEXT REFERENCES memories(id) ON DELETE SET NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_bucket_scope ON memories(bucket, scope)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at DESC)`,
@@ -263,6 +305,29 @@ func (s *Store) initSchema() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_access_log_memory_id ON access_log(memory_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_access_log_accessed_at ON access_log(accessed_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS entities (
+			id TEXT PRIMARY KEY,
+			bucket TEXT NOT NULL CHECK (bucket IN ('personal', 'team')),
+			canonical_name TEXT NOT NULL,
+			entity_type TEXT NOT NULL DEFAULT 'unknown',
+			created_at TEXT NOT NULL,
+			UNIQUE(bucket, canonical_name)
+		)`,
+		`CREATE TABLE IF NOT EXISTS memory_entities (
+			memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+			entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+			role TEXT NOT NULL DEFAULT 'mention',
+			PRIMARY KEY (memory_id, entity_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_entities_entity ON memory_entities(entity_id, memory_id)`,
+		`CREATE TABLE IF NOT EXISTS memory_evidence (
+			target_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+			source_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+			relation TEXT NOT NULL CHECK (relation IN ('supports', 'contradicts', 'merged_from', 'derived_from')),
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (target_id, source_id, relation)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_evidence_source ON memory_evidence(source_id)`,
 	}
 
 	for _, stmt := range ddl {
@@ -274,14 +339,22 @@ func (s *Store) initSchema() error {
 	if err := s.migrateLegacyMemoriesLocked(); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories(expires_at)"); err != nil {
-		return fmt.Errorf("create expires_at index: %w", err)
+
+	postMigrationIndexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(bucket, scope, kind, superseded_by)`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_occurred ON memories(occurred_start, occurred_end)`,
+	}
+	for _, stmt := range postMigrationIndexes {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("initialize v3 index: %w", err)
+		}
 	}
 	return nil
 }
 
-// migrateLegacyMemoriesLocked upgrades tables created by the Python service
-// that predate occurrence_count, access_count, and last_accessed_at.
+// migrateLegacyMemoriesLocked upgrades tables created by earlier Holt releases
+// (v1/v2) in place without data loss.
 func (s *Store) migrateLegacyMemoriesLocked() error {
 	rows, err := s.db.Query("PRAGMA table_info(memories)")
 	if err != nil {
@@ -332,6 +405,22 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			column: "expires_at",
 			stmt:   "ALTER TABLE memories ADD COLUMN expires_at TEXT",
 		},
+		{
+			column: "kind",
+			stmt:   "ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'world' CHECK (kind IN ('world', 'experience', 'observation'))",
+		},
+		{
+			column: "occurred_start",
+			stmt:   "ALTER TABLE memories ADD COLUMN occurred_start TEXT",
+		},
+		{
+			column: "occurred_end",
+			stmt:   "ALTER TABLE memories ADD COLUMN occurred_end TEXT",
+		},
+		{
+			column: "superseded_by",
+			stmt:   "ALTER TABLE memories ADD COLUMN superseded_by TEXT REFERENCES memories(id) ON DELETE SET NULL",
+		},
 	}
 
 	for _, m := range migrations {
@@ -378,6 +467,24 @@ func (s *Store) DedupThreshold() float64 {
 // Embedder returns the configured embedder (may be nil).
 func (s *Store) Embedder() embed.Embedder { return s.embedder }
 
+// SetNowFunc overrides the store's clock for deterministic temporal query testing.
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fn != nil {
+		s.now = fn
+	} else {
+		s.now = func() time.Time { return time.Now().UTC() }
+	}
+}
+
+func (s *Store) nowUTC() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func (s *Store) queryDataVersionLocked(ctx context.Context) (int64, bool) {
 	var ver int64
 	if err := s.db.QueryRowContext(ctx, "PRAGMA data_version").Scan(&ver); err != nil {
@@ -394,7 +501,7 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 
 	rows, err := s.db.QueryContext(
 		ctx,
-		"SELECT id, bucket, scope, embedding_json FROM memories WHERE embedding_json IS NOT NULL",
+		"SELECT id, bucket, scope, embedding_json, superseded_by, expires_at FROM memories WHERE embedding_json IS NOT NULL",
 	)
 	if err != nil {
 		return fmt.Errorf("load vector cache: %w", err)
@@ -406,12 +513,14 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 
 	for rows.Next() {
 		var (
-			id      string
-			bucket  string
-			scope   string
-			embJSON sql.NullString
+			id           string
+			bucket       string
+			scope        string
+			embJSON      sql.NullString
+			supersededBy sql.NullString
+			expiresAt    sql.NullString
 		)
-		if err := rows.Scan(&id, &bucket, &scope, &embJSON); err != nil {
+		if err := rows.Scan(&id, &bucket, &scope, &embJSON, &supersededBy, &expiresAt); err != nil {
 			return fmt.Errorf("scan vector cache row: %w", err)
 		}
 		if !embJSON.Valid || embJSON.String == "" {
@@ -429,7 +538,13 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 		if cache[bs] == nil {
 			cache[bs] = make(map[string]cachedEmbedding)
 		}
-		cache[bs][id] = cachedEmbedding{id: id, vec: vec, norm: norm}
+		cache[bs][id] = cachedEmbedding{
+			id:         id,
+			vec:        vec,
+			norm:       norm,
+			superseded: supersededBy.Valid && supersededBy.String != "",
+			expiresAt:  expiresAt.String,
+		}
 		byID[id] = bs
 	}
 	if err := rows.Err(); err != nil {
@@ -443,7 +558,7 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) putVectorCacheLocked(id, bucket, scope string, vec []float64) {
+func (s *Store) putVectorCacheLocked(id, bucket, scope string, vec []float64, superseded bool, expiresAt string) {
 	if !s.vecCacheLoaded {
 		return
 	}
@@ -466,8 +581,28 @@ func (s *Store) putVectorCacheLocked(id, bucket, scope string, vec []float64) {
 	}
 	copied := make([]float64, len(vec))
 	copy(copied, vec)
-	s.vecCache[bs][id] = cachedEmbedding{id: id, vec: copied, norm: norm}
+	s.vecCache[bs][id] = cachedEmbedding{
+		id:         id,
+		vec:        copied,
+		norm:       norm,
+		superseded: superseded,
+		expiresAt:  expiresAt,
+	}
 	s.vecCacheByID[id] = bs
+}
+
+func (s *Store) markVectorCacheSupersededLocked(id string, superseded bool) {
+	if !s.vecCacheLoaded {
+		return
+	}
+	if bs, exists := s.vecCacheByID[id]; exists {
+		if m := s.vecCache[bs]; m != nil {
+			if entry, ok := m[id]; ok {
+				entry.superseded = superseded
+				m[id] = entry
+			}
+		}
+	}
 }
 
 func (s *Store) deleteVectorCacheLocked(id string) {
@@ -504,6 +639,9 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 		bestSim float64
 	)
 	for _, entry := range candidates {
+		if entry.superseded {
+			continue
+		}
 		sim := vector.CosineSimilarityWithNorms(vec, queryNorm, entry.vec, entry.norm)
 		if sim > s.dedupThreshold && (sim > bestSim || (sim == bestSim && (bestID == "" || entry.id < bestID))) {
 			bestSim = sim
@@ -602,6 +740,37 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		harnessClean = "unknown"
 	}
 
+	kindClean := strings.TrimSpace(in.Kind)
+	if kindClean != "" && !IsValidKind(kindClean) {
+		return UpsertResult{}, false, validationErr("kind must be 'world', 'experience', or 'observation'")
+	}
+
+	var (
+		occurredStartNull sql.NullString
+		occurredEndNull   sql.NullString
+		occurredStartT    time.Time
+		occurredEndT      time.Time
+	)
+	if strings.TrimSpace(in.OccurredStart) != "" {
+		t, norm, err := NormalizeTimestamp(in.OccurredStart, false)
+		if err != nil {
+			return UpsertResult{}, false, validationErr("occurred_start must be RFC3339 or YYYY-MM-DD")
+		}
+		occurredStartT = t
+		occurredStartNull = sql.NullString{String: norm, Valid: true}
+	}
+	if strings.TrimSpace(in.OccurredEnd) != "" {
+		t, norm, err := NormalizeTimestamp(in.OccurredEnd, false)
+		if err != nil {
+			return UpsertResult{}, false, validationErr("occurred_end must be RFC3339 or YYYY-MM-DD")
+		}
+		occurredEndT = t
+		occurredEndNull = sql.NullString{String: norm, Valid: true}
+	}
+	if occurredStartNull.Valid && occurredEndNull.Valid && occurredEndT.Before(occurredStartT) {
+		return UpsertResult{}, false, validationErr("occurred_end must not be earlier than occurred_start")
+	}
+
 	explicitID := strings.TrimSpace(in.ID)
 	embedText := buildEmbedText(titleClean, contentClean, tagsClean)
 
@@ -664,18 +833,23 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		existingTitle     string
-		existingContent   string
-		existingTagsJSON  string
-		existingHarness   string
-		existingEmbJSON   sql.NullString
-		existingCreatedAt string
-		existingOcc       int
-		created           bool
+		existingTitle         string
+		existingContent       string
+		existingTagsJSON      string
+		existingHarness       string
+		existingEmbJSON       sql.NullString
+		existingCreatedAt     string
+		existingOcc           int
+		existingKind          string
+		existingOccurredStart sql.NullString
+		existingOccurredEnd   sql.NullString
+		existingSupersededBy  sql.NullString
+		created               bool
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT title, content, tags_json, source_harness, embedding_json, created_at, occurrence_count
+		`SELECT title, content, tags_json, source_harness, embedding_json,
+		        created_at, occurrence_count, kind, occurred_start, occurred_end, superseded_by
 		 FROM memories WHERE id = ?`,
 		memID,
 	).Scan(
@@ -686,6 +860,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		&existingEmbJSON,
 		&existingCreatedAt,
 		&existingOcc,
+		&existingKind,
+		&existingOccurredStart,
+		&existingOccurredEnd,
+		&existingSupersededBy,
 	)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -702,7 +880,30 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	finalEmbJSON := embeddingJSON
 	finalVec := embedVec
 	finalEmbedded := embedded
+	finalKind := kindClean
+	finalOccurredStart := occurredStartNull
+	finalOccurredEnd := occurredEndNull
 	logAction := "upsert"
+
+	if created {
+		if finalKind == "" {
+			finalKind = "world"
+		}
+	} else {
+		if finalKind == "" {
+			if existingKind != "" {
+				finalKind = existingKind
+			} else {
+				finalKind = "world"
+			}
+		}
+		if !finalOccurredStart.Valid && existingOccurredStart.Valid {
+			finalOccurredStart = existingOccurredStart
+		}
+		if !finalOccurredEnd.Valid && existingOccurredEnd.Valid {
+			finalOccurredEnd = existingOccurredEnd
+		}
+	}
 
 	if !created && deduped {
 		logAction = "dedup_merge"
@@ -746,10 +947,12 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			`INSERT INTO memories (
 				id, bucket, scope, title, content, tags_json,
 				source_harness, embedding_json, occurrence_count,
-				access_count, last_accessed_at, created_at, updated_at, expires_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?)`,
+				access_count, last_accessed_at, created_at, updated_at, expires_at,
+				kind, occurred_start, occurred_end, superseded_by
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?, ?, ?, NULL)`,
 			memID, in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
 			finalHarness, finalEmbJSON, createdAt, now, expiresAtSQL,
+			finalKind, finalOccurredStart, finalOccurredEnd,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -764,12 +967,15 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				tags_json = ?,
 				source_harness = ?,
 				embedding_json = ?,
+				kind = ?,
+				occurred_start = ?,
+				occurred_end = ?,
 				occurrence_count = occurrence_count + 1,
 				updated_at = ?,
 				expires_at = ?
 			WHERE id = ?`,
 			in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
-			finalHarness, finalEmbJSON, now, expiresAtSQL, memID,
+			finalHarness, finalEmbJSON, finalKind, finalOccurredStart, finalOccurredEnd, now, expiresAtSQL, memID,
 		)
 	}
 	if err != nil {
@@ -787,6 +993,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, fmt.Errorf("insert fts row: %w", err)
 	}
 
+	if err := linkMemoryEntitiesTx(ctx, tx, memID, in.Bucket, finalTitle, finalContent, finalTags, now); err != nil {
+		return UpsertResult{}, false, err
+	}
+
 	if err := logAccessTx(ctx, tx, memID, logAction, "", finalHarness, now); err != nil {
 		return UpsertResult{}, false, err
 	}
@@ -795,9 +1005,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, fmt.Errorf("commit upsert tx: %w", err)
 	}
 
-	s.putVectorCacheLocked(memID, in.Bucket, scopeClean, finalVec)
+	isSuperseded := !created && existingSupersededBy.Valid && existingSupersededBy.String != ""
+	s.putVectorCacheLocked(memID, in.Bucket, scopeClean, finalVec, isSuperseded, expiresAtSQL.String)
 
-	return UpsertResult{
+	res := UpsertResult{
 		ID:              memID,
 		Bucket:          in.Bucket,
 		Scope:           scopeClean,
@@ -805,13 +1016,27 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		Content:         finalContent,
 		Tags:            finalTags,
 		SourceHarness:   finalHarness,
+		Kind:            finalKind,
 		Embedded:        finalEmbedded,
 		Deduplicated:    deduped,
 		OccurrenceCount: occurrenceCount,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
 		ExpiresAt:       expiresAtOut,
-	}, created, nil
+	}
+	if finalOccurredStart.Valid && finalOccurredStart.String != "" {
+		v := finalOccurredStart.String
+		res.OccurredStart = &v
+	}
+	if finalOccurredEnd.Valid && finalOccurredEnd.String != "" {
+		v := finalOccurredEnd.String
+		res.OccurredEnd = &v
+	}
+	if isSuperseded {
+		v := existingSupersededBy.String
+		res.SupersededBy = &v
+	}
+	return res, created, nil
 }
 
 // GetMemory fetches a single memory by ID and records a "get" access.
@@ -833,9 +1058,7 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 	now := UTCNowISO()
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
-		 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+		`SELECT `+memorySelectCols+` FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
 		memID, now,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -893,9 +1116,7 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 
 		mem, err := scanMemoryRow(tx.QueryRowContext(
 			ctx,
-			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-			        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
-			 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+			`SELECT `+memorySelectCols+` FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
 			memID, now,
 		))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -952,9 +1173,7 @@ func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, b
 
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
-		 FROM memories WHERE id = ?`,
+		`SELECT `+memorySelectCols+` FROM memories WHERE id = ?`,
 		memID,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -979,21 +1198,222 @@ func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, b
 	return mem, true, nil
 }
 
-// ListMemoriesWithEmbeddings returns all stored memories (optionally filtered by
-// bucket) along with their parsed embedding vectors.
+// SupersedeMemory marks oldID as superseded by winnerID and marks it inactive
+// in the vector cache so default search and dedup skip it.
+func (s *Store) SupersedeMemory(ctx context.Context, oldID, winnerID string) error {
+	oldClean := strings.TrimSpace(oldID)
+	winClean := strings.TrimSpace(winnerID)
+	if oldClean == "" || winClean == "" {
+		return validationErr("oldID and winnerID must be non-empty")
+	}
+	if oldClean == winClean {
+		return validationErr("memory cannot supersede itself")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM memories WHERE id = ?", winClean).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("verify winner memory %q: %w", winClean, err)
+	}
+
+	res, err := s.db.ExecContext(
+		ctx,
+		"UPDATE memories SET superseded_by = ? WHERE id = ?",
+		winClean, oldClean,
+	)
+	if err != nil {
+		return fmt.Errorf("supersede memory %q: %w", oldClean, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check supersede rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	s.markVectorCacheSupersededLocked(oldClean, true)
+	return nil
+}
+
+// AddEvidence records a directed provenance or contradiction edge in memory_evidence.
+func (s *Store) AddEvidence(ctx context.Context, targetID, sourceID, relation string) error {
+	targetClean := strings.TrimSpace(targetID)
+	sourceClean := strings.TrimSpace(sourceID)
+	relClean := strings.TrimSpace(relation)
+	if targetClean == "" || sourceClean == "" {
+		return validationErr("targetID and sourceID must be non-empty")
+	}
+	if !IsValidEvidenceRelation(relClean) {
+		return validationErr("relation must be 'supports', 'contradicts', 'merged_from', or 'derived_from'")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM memories WHERE id = ?", targetClean).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("verify target memory %q: %w", targetClean, err)
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM memories WHERE id = ?", sourceClean).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("verify source memory %q: %w", sourceClean, err)
+	}
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO memory_evidence (target_id, source_id, relation, created_at)
+		 VALUES (?, ?, ?, ?)`,
+		targetClean, sourceClean, relClean, UTCNowISO(),
+	); err != nil {
+		return fmt.Errorf("insert memory_evidence: %w", err)
+	}
+	return nil
+}
+
+// GetEvidence returns all memory_evidence edges where target_id or source_id matches memoryID.
+func (s *Store) GetEvidence(ctx context.Context, memoryID string) ([]EvidenceEdge, error) {
+	memID := strings.TrimSpace(memoryID)
+	if memID == "" {
+		return nil, ErrNotFound
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM memories WHERE id = ?", memID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("check memory %q: %w", memID, err)
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT target_id, source_id, relation, created_at
+		 FROM memory_evidence
+		 WHERE target_id = ? OR source_id = ?
+		 ORDER BY created_at DESC, target_id ASC, source_id ASC, relation ASC`,
+		memID, memID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query memory evidence: %w", err)
+	}
+	defer rows.Close()
+
+	edges := make([]EvidenceEdge, 0)
+	for rows.Next() {
+		var e EvidenceEdge
+		if err := rows.Scan(&e.TargetID, &e.SourceID, &e.Relation, &e.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan evidence edge: %w", err)
+		}
+		edges = append(edges, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate evidence edges: %w", err)
+	}
+	return edges, nil
+}
+
+// GetMemoryEntities returns all entities linked to memoryID.
+func (s *Store) GetMemoryEntities(ctx context.Context, memoryID string) ([]EntityRef, error) {
+	memID := strings.TrimSpace(memoryID)
+	if memID == "" {
+		return nil, ErrNotFound
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM memories WHERE id = ?", memID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("check memory %q: %w", memID, err)
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT e.id, e.canonical_name, e.entity_type, me.role
+		 FROM memory_entities me
+		 JOIN entities e ON e.id = me.entity_id
+		 WHERE me.memory_id = ?
+		 ORDER BY e.entity_type ASC, e.canonical_name ASC`,
+		memID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query memory entities: %w", err)
+	}
+	defer rows.Close()
+
+	entities := make([]EntityRef, 0)
+	for rows.Next() {
+		var ref EntityRef
+		if err := rows.Scan(&ref.ID, &ref.CanonicalName, &ref.EntityType, &ref.Role); err != nil {
+			return nil, fmt.Errorf("scan memory entity: %w", err)
+		}
+		entities = append(entities, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate memory entities: %w", err)
+	}
+	return entities, nil
+}
+
+// SetMemoryKind updates the kind column of an existing memory.
+func (s *Store) SetMemoryKind(ctx context.Context, id, kind string) error {
+	memID := strings.TrimSpace(id)
+	kindClean := strings.TrimSpace(kind)
+	if memID == "" {
+		return ErrNotFound
+	}
+	if !IsValidKind(kindClean) {
+		return validationErr("kind must be 'world', 'experience', or 'observation'")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(ctx, "UPDATE memories SET kind = ? WHERE id = ?", kindClean, memID)
+	if err != nil {
+		return fmt.Errorf("set memory kind: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check set kind rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListMemoriesWithEmbeddings returns all active (non-superseded) stored memories
+// (optionally filtered by bucket) along with their parsed embedding vectors.
 func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) ([]MemoryWithEmbedding, error) {
 	bucket = strings.TrimSpace(bucket)
 	if bucket != "" && !IsValidBucket(bucket) {
 		return nil, validationErr("bucket must be 'personal' or 'team'")
 	}
 
-	query := `SELECT id, bucket, scope, title, content, tags_json, source_harness,
-	                 occurrence_count, access_count, last_accessed_at, created_at, updated_at,
-	                 embedding_json
-	          FROM memories`
+	query := `SELECT ` + memorySelectCols + `, embedding_json
+	          FROM memories
+	          WHERE superseded_by IS NULL`
 	var args []any
 	if bucket != "" {
-		query += " WHERE bucket = ?"
+		query += " AND bucket = ?"
 		args = append(args, bucket)
 	}
 	query += " ORDER BY updated_at DESC, id ASC"
@@ -1012,21 +1432,22 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 		var (
 			m              Memory
 			tagsJSON       string
+			occurredStart  sql.NullString
+			occurredEnd    sql.NullString
+			supersededBy   sql.NullString
 			lastAccessedAt sql.NullString
+			expiresAt      sql.NullString
 			embJSON        sql.NullString
 		)
 		if err := rows.Scan(
 			&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
-			&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
+			&m.SourceHarness, &m.Kind, &occurredStart, &occurredEnd, &supersededBy,
+			&m.OccurrenceCount, &m.AccessCount, &lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &embJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan memory with embedding: %w", err)
 		}
 		m.Tags = decodeTags(tagsJSON)
-		if lastAccessedAt.Valid && lastAccessedAt.String != "" {
-			val := lastAccessedAt.String
-			m.LastAccessedAt = &val
-		}
+		applyNullStrings(&m, occurredStart, occurredEnd, supersededBy, lastAccessedAt, expiresAt)
 		var vec []float64
 		if embJSON.Valid && embJSON.String != "" {
 			_ = json.Unmarshal([]byte(embJSON.String), &vec)
@@ -1118,9 +1539,7 @@ func (s *Store) UpdateMemoryConsolidated(
 
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
-		 FROM memories WHERE id = ?`,
+		`SELECT `+memorySelectCols+` FROM memories WHERE id = ?`,
 		memID,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1177,12 +1596,21 @@ func (s *Store) UpdateMemoryConsolidated(
 		return Memory{}, fmt.Errorf("insert fts row: %w", err)
 	}
 
+	if err := linkMemoryEntitiesTx(ctx, tx, memID, mem.Bucket, titleClean, contentClean, tagsClean, now); err != nil {
+		return Memory{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return Memory{}, fmt.Errorf("commit consolidated update tx: %w", err)
 	}
 
 	if hasNewEmb {
-		s.putVectorCacheLocked(memID, mem.Bucket, mem.Scope, newVec)
+		isSuperseded := mem.SupersededBy != nil && *mem.SupersededBy != ""
+		exp := ""
+		if mem.ExpiresAt != nil {
+			exp = *mem.ExpiresAt
+		}
+		s.putVectorCacheLocked(memID, mem.Bucket, mem.Scope, newVec, isSuperseded, exp)
 	}
 
 	mem.Title = titleClean
@@ -1291,6 +1719,9 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit cleanup tx: %w", err)
 	}
+	for _, id := range ids {
+		s.deleteVectorCacheLocked(id)
+	}
 	return affected, nil
 }
 
@@ -1320,14 +1751,50 @@ func (s *Store) StartCleanup(ctx context.Context, interval time.Duration, logger
 	}()
 }
 
+const (
+	memorySelectCols = `id, bucket, scope, title, content, tags_json, source_harness,
+		kind, occurred_start, occurred_end, superseded_by,
+		occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at`
+
+	memorySelectColsAliased = `m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness,
+		m.kind, m.occurred_start, m.occurred_end, m.superseded_by,
+		m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at`
+)
+
 type rowScanner interface {
 	Scan(dest ...any) error
+}
+
+func applyNullStrings(m *Memory, occurredStart, occurredEnd, supersededBy, lastAccessedAt, expiresAt sql.NullString) {
+	if occurredStart.Valid && occurredStart.String != "" {
+		val := occurredStart.String
+		m.OccurredStart = &val
+	}
+	if occurredEnd.Valid && occurredEnd.String != "" {
+		val := occurredEnd.String
+		m.OccurredEnd = &val
+	}
+	if supersededBy.Valid && supersededBy.String != "" {
+		val := supersededBy.String
+		m.SupersededBy = &val
+	}
+	if lastAccessedAt.Valid && lastAccessedAt.String != "" {
+		val := lastAccessedAt.String
+		m.LastAccessedAt = &val
+	}
+	if expiresAt.Valid && expiresAt.String != "" {
+		val := expiresAt.String
+		m.ExpiresAt = &val
+	}
 }
 
 func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	var (
 		m              Memory
 		tagsJSON       string
+		occurredStart  sql.NullString
+		occurredEnd    sql.NullString
+		supersededBy   sql.NullString
 		lastAccessedAt sql.NullString
 		expiresAt      sql.NullString
 	)
@@ -1339,6 +1806,10 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&m.Content,
 		&tagsJSON,
 		&m.SourceHarness,
+		&m.Kind,
+		&occurredStart,
+		&occurredEnd,
+		&supersededBy,
 		&m.OccurrenceCount,
 		&m.AccessCount,
 		&lastAccessedAt,
@@ -1350,14 +1821,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		return Memory{}, err
 	}
 	m.Tags = decodeTags(tagsJSON)
-	if lastAccessedAt.Valid && lastAccessedAt.String != "" {
-		val := lastAccessedAt.String
-		m.LastAccessedAt = &val
-	}
-	if expiresAt.Valid && expiresAt.String != "" {
-		val := expiresAt.String
-		m.ExpiresAt = &val
-	}
+	applyNullStrings(&m, occurredStart, occurredEnd, supersededBy, lastAccessedAt, expiresAt)
 	return m, nil
 }
 

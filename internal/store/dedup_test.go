@@ -45,7 +45,7 @@ func TestPassiveDedupMergesAboveThreshold(t *testing.T) {
 		Bucket:        "team",
 		Scope:         "backend",
 		Title:         "Deploy port config",
-		Content:       "Holt runs on vanservium port 8792.",
+		Content:       "Holt runs on app-server-1 port 8792.",
 		Tags:          []string{"deploy", "ports"},
 		SourceHarness: "agent-a",
 	})
@@ -61,7 +61,7 @@ func TestPassiveDedupMergesAboveThreshold(t *testing.T) {
 		Bucket:        "team",
 		Scope:         "backend",
 		Title:         "Deployment port note",
-		Content:       "Holt runs on vanservium port 8792 with nomic-embed-text.",
+		Content:       "Holt runs on app-server-1 port 8792 with nomic-embed-text.",
 		Tags:          []string{"ports", "ollama"},
 		SourceHarness: "agent-b",
 	})

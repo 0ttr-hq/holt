@@ -118,11 +118,11 @@ func TestFormatEventTruncatesLongTitle(t *testing.T) {
 }
 
 func TestBuildMessagesURL(t *testing.T) {
-	got, err := buildMessagesURL("https://chat.0ttr.com/", "1585215265359003648")
+	got, err := buildMessagesURL("https://chat.example.com/", "example-channel-id")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := "https://chat.0ttr.com/api/v1/channels/1585215265359003648/messages"
+	want := "https://chat.example.com/api/v1/channels/example-channel-id/messages"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -132,10 +132,10 @@ func TestBuildMessagesURL(t *testing.T) {
 		ch  string
 	}{
 		{"", "123"},
-		{"ftp://chat.0ttr.com", "123"},
-		{"chat.0ttr.com", "123"},
-		{"https://chat.0ttr.com", ""},
-		{"https://chat.0ttr.com", "../admin"},
+		{"ftp://chat.example.com", "123"},
+		{"chat.example.com", "123"},
+		{"https://chat.example.com", ""},
+		{"https://chat.example.com", "../admin"},
 	} {
 		if _, err := buildMessagesURL(bad.url, bad.ch); err == nil {
 			t.Errorf("expected error for url=%q channel=%q", bad.url, bad.ch)

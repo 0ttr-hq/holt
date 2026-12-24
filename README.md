@@ -4,20 +4,22 @@
 
 # Holt
 
-Single static Go binary for durable shared memory across AI agents, tools, and harnesses. Holt combines pure-Go SQLite FTS5 full-text search with optional Ollama vector embeddings, two-phase recall, a built-in MCP stdio server, access analytics, SQLite WAL snapshot sync, and a generalized nightly LoRA consolidation suite.
+Single static Go binary for durable shared memory across AI agents, tools, and harnesses. Holt combines pure-Go SQLite FTS5 full-text search, an in-memory vector cache with optional Ollama embeddings, temporal window retrieval, deterministic 1-2 hop entity graph traversal, Reciprocal Rank Fusion (RRF), token-budget recall, non-destructive observation consolidation, a built-in MCP stdio server, access analytics, SQLite WAL snapshot sync, and a nightly LoRA consolidation suite.
 
 Built by [0ttr](https://github.com/0ttr-hq). MIT licensed.
 
 ## Features
 
 - **Single static binary**: compiles with `CGO_ENABLED=0` and zero CGo dependencies using `modernc.org/sqlite` (BSD-3-Clause) and the Go standard library.
+- **Multi-retrieval with Reciprocal Rank Fusion (RRF)**: fuses up to four retrieval arms (`k = 60`) in a single query: SQLite FTS5 BM25 full-text search, cosine similarity over an in-memory vector cache (falling back to `fts5_only` when Ollama is unavailable), temporal window overlap (from explicit `after`/`before` bounds or ISO and relative query phrases such as `2025-03`, `yesterday`, `last week`, `last spring`), and 1-2 hop entity graph traversal over deterministically extracted tags, repo slugs, hostnames, file paths, and backtick identifiers.
+- **Token-budget-aware recall (`max_tokens`)**: packs ranked search hits into a caller-supplied token budget using skip-and-pack ordering so concise relevant records fit when a verbose top hit would exceed remaining budget, always returning at least one match when available.
+- **Passive deduplication on write**: merges new writes whose cosine similarity exceeds `0.92` within the same bucket and scope into the existing active memory and increments `occurrence_count`.
+- **Non-destructive observation consolidation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics into `observation` records, resolve contradictions by marking older rows `superseded_by` the newer winner, synthesize cross-cutting observations, condense verbose entries, and record provenance edges (`supports`, `contradicts`, `merged_from`, `derived_from`) in `memory_evidence`. Default search and index exclude superseded rows unless `include_superseded=true`.
 - **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, and write-gated `memory_add`.
-- **Hybrid search & passive dedup**: combines BM25 full-text ranking and cosine-similarity vector search with a 50/50 weighted score, falling back to FTS5-only when Ollama is unavailable. Inline passive deduplication merges new writes whose cosine similarity exceeds `0.92` into the existing memory and increments `occurrence_count`.
-- **Nightly distillation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics, condense verbose entries, resolve contradictions (keeping newer), and synthesize cross-cutting insights, plus decays stale access scores and prunes low-relevance memories.
 - **Event webhooks (`--webhook-url`)**: POSTs JSON events (`create`, `update`, `delete`) asynchronously on memory mutations.
 - **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
 - **Two-phase recall**: lets agents scan lightweight summaries through `GET /memories/index` before fetching full records by ID through `GET /memories/<id>` or `POST /memories/batch`.
-- **LoRA analytics & consolidation (`lora/`)**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, and an `access_log` table exposed via `GET /analytics`, plus a standalone nightly QLoRA training, GGUF export, and deployment suite under [`lora/`](lora/README.md).
+- **Analytics and LoRA consolidation (`lora/`)**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, entity linkage metrics, superseded counts, and `memory_evidence` proof counts exposed via `GET /analytics`, plus a standalone nightly QLoRA training, GGUF export, and deployment suite under [`lora/`](lora/README.md).
 - **WAL and snapshot sync**: runs SQLite in WAL mode with `GET /sync/status`, `GET /sync/snapshot` (`VACUUM INTO`), and `POST /sync/checkpoint`.
 - **Constant-time bearer auth**: validates `Authorization: Bearer <token>` with `crypto/subtle.ConstantTimeCompare` on every endpoint except `GET /healthz`.
 
@@ -69,7 +71,7 @@ CLI flags override environment variables:
 | `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
 | `--webhook-url` | `MEMORY_SERVICE_WEBHOOK_URL` | *(unset, disables webhooks)* |
 
-Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
+Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite v1/v2 databases created by earlier releases are upgraded in place to schema version 3 on startup without data loss.
 
 When `--webhook-url` is set, Holt asynchronously POSTs a JSON event on every memory `create`, `update`, and `delete`:
 
@@ -89,14 +91,14 @@ Run nightly memory consolidation against a Holt SQLite database:
 | --- | --- | --- |
 | `--ollama-url` | `OLLAMA_URL` | `http://127.0.0.1:11434` |
 | `--model` | `HOLT_DISTILL_MODEL` | `qwen3.5:9b` |
-| `--dry-run` | — | `false` |
+| `--dry-run` | *(none)* | `false` |
 | `--db` | `MEMORY_SERVICE_DB` | `~/.memory-service/memory.db` |
 | `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
-| `--format` / `--json` | — | `text` |
-| `--dedup-threshold` | — | `0.85` |
-| `--stale-days` | — | `30` |
-| `--decay-factor` | — | `0.5` |
-| `--prune-threshold` | — | `0.5` |
+| `--format` / `--json` | *(none)* | `text` |
+| `--dedup-threshold` | *(none)* | `0.85` |
+| `--stale-days` | *(none)* | `30` |
+| `--decay-factor` | *(none)* | `0.5` |
+| `--prune-threshold` | *(none)* | `0.5` |
 
 ### MCP stdio server (`holt mcp`)
 
@@ -128,11 +130,11 @@ Exposed MCP tools:
 
 | Tool | Access | Endpoint | Description |
 | --- | --- | --- | --- |
-| `memory_search` | Read-only | `GET /memories/search` | Hybrid FTS5 + vector search (`query`, `bucket`, `scope`, `limit` 1..100) |
+| `memory_search` | Read-only | `GET /memories/search` | Multi-retrieval RRF search (`query`, `bucket`, `scope`, `limit` 1..100, `after`, `before`, `max_tokens`, `include_superseded`) |
 | `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `limit` 1..100) |
 | `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `tag`, `limit` 1..200, `offset`) |
 | `memory_fetch` | Read-only | `POST /memories/batch` | Two-phase recall phase 2: fetch full records by `ids` |
-| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`MEMORY_MCP_ALLOW_WRITE=1` or `-allow-write` required) |
+| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`bucket`, `scope`, `title`, `content`, `tags`, `id`, `ttl_seconds`, `kind`, `occurred_start`, `occurred_end`; requires `MEMORY_MCP_ALLOW_WRITE=1` or `-allow-write`) |
 
 ## API
 
@@ -157,16 +159,23 @@ curl -s -X POST http://127.0.0.1:8790/memories \
     "title": "Deploy checklist",
     "content": "Run migrations before restarting the app server.",
     "tags": ["deploy", "ops"],
+    "kind": "world",
+    "occurred_start": "2026-01-15",
     "source_harness": "cli"
   }'
 ```
 
-Omit `id` to generate a 32-character lowercase hex ID (`201 Created`). Supply an existing `id` to update in place, preserve `created_at` and `access_count`, and increment `occurrence_count` (`200 OK`).
+Optional fields:
+- `kind`: `"world"` (default), `"experience"`, or `"observation"`.
+- `occurred_start` / `occurred_end`: RFC3339 or `YYYY-MM-DD` event interval timestamps (normalized to RFC3339 UTC).
+- `expires_at`: optional RFC3339 expiration timestamp; expired memories are hidden from reads and purged by the background cleanup loop.
+
+Omit `id` to generate a 32-character lowercase hex ID (`201 Created`). Supply an existing `id` to update in place, preserve `created_at` and `access_count`, refresh entity links, and increment `occurrence_count` (`200 OK`).
 
 ### Search memories
 
 ```bash
-curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&limit=5" \
+curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&limit=5&max_tokens=500" \
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
@@ -176,8 +185,12 @@ curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&li
 | `bucket` | Optional `personal` or `team` filter |
 | `scope` | Optional scope filter |
 | `limit` | Optional integer clamped to 1..100, default 10 |
+| `after` | Optional lower temporal bound (RFC3339 or `YYYY-MM-DD`) |
+| `before` | Optional upper temporal bound (RFC3339 or `YYYY-MM-DD`) |
+| `max_tokens` | Optional token budget for skip-and-pack recall; response includes `estimated_tokens` |
+| `include_superseded` | Optional boolean (`true` or `1`); default `false` excludes memories with `superseded_by` set |
 
-Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback. Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
+Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback. Results include RRF `score` alongside per-arm signals (`fts_score`, `vector_score`, `temporal_score`, `graph_score`). Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
 
 ### Two-phase recall
 
@@ -188,7 +201,7 @@ curl -s "http://127.0.0.1:8790/memories/index?bucket=team&scope=backend&tag=ops&
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
-Query parameters: `q`, `bucket`, `scope`, `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (160-rune collapsed preview), `source_harness`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
+Query parameters: `q`, `bucket`, `scope`, `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (160-rune collapsed preview), `source_harness`, `kind`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
 
 Phase 2 loads full content for one memory or a batch of up to 100 IDs:
 
@@ -204,6 +217,20 @@ curl -s -X POST http://127.0.0.1:8790/memories/batch \
 
 Both endpoints increment `access_count`, update `last_accessed_at`, and append `get` events to `access_log`.
 
+### Memory provenance and entities
+
+Inspect provenance edges (`supports`, `contradicts`, `merged_from`, `derived_from`) or linked entities for a memory (returns `404` if the memory does not exist):
+
+```bash
+curl -s http://127.0.0.1:8790/memories/<id>/evidence \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+# {"evidence":[{"created_at":"...","relation":"derived_from","source_id":"...","target_id":"..."}],"memory_id":"..."}
+
+curl -s http://127.0.0.1:8790/memories/<id>/entities \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+# {"entities":[{"canonical_name":"0ttr-hq/holt","entity_type":"repo","id":"...","role":"mention"}],"memory_id":"..."}
+```
+
 ### Delete a memory
 
 ```bash
@@ -218,7 +245,7 @@ curl -s "http://127.0.0.1:8790/analytics?bucket=team&since=2026-01-01T00:00:00Z&
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
-Query parameters: `bucket`, `scope`, `since` (ISO-8601 UTC filter on `access_log.accessed_at`), and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `lora_candidates` (ranked by `access_count + occurrence_count` with full `content`).
+Query parameters: `bucket`, `scope`, `since` (ISO-8601 UTC filter on `access_log.accessed_at`), and `limit` (default 20, clamped 1..100). Returns active memory counts (`total_memories`, `by_bucket`, `by_scope`, `by_kind`), `superseded_count`, `entity_count`, `top_entities`, `total_accesses`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `lora_candidates` (active memories ranked by `access_count + occurrence_count + proof_count`, including `kind`, `proof_count`, and full `content`).
 
 ### WAL and snapshot sync
 
@@ -279,12 +306,13 @@ Build `holt`, install it to `/usr/local/bin/holt`, create `/etc/holt/holt.env` w
 
 ## Tests
 
-Run the Go test suite and the LoRA suite tests:
+Run the Go test suite, retrieval benchmarks, and LoRA suite tests:
 
 ```bash
 gofmt -l .
 go vet ./...
 CGO_ENABLED=0 go test -v ./...
+CGO_ENABLED=0 go test -bench=BenchmarkSearch -benchmem ./internal/store
 python3 -m unittest discover -s lora -v
 ```
 
@@ -293,17 +321,19 @@ python3 -m unittest discover -s lora -v
 ```
 cmd/holt/main.go          Subcommands (serve, mcp, distill, version), flags, graceful shutdown
 internal/
-  api/server.go           net/http router, bearer auth, JSON and snapshot handlers
+  api/server.go           net/http router, bearer auth, JSON, evidence/entity, and snapshot handlers
   api/webhook.go          Asynchronous create/update/delete webhook dispatcher
-  distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
+  distill/distill.go      Near-duplicate merge, non-destructive consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
-  store/sqlite.go         Pure-Go SQLite store, WAL pragmas, passive dedup, CRUD
-  store/search.go         BM25 + cosine 50/50 hybrid search, FTS5 sanitizer, index
-  store/analytics.go      access_log telemetry and LoRA candidate aggregation
+  store/sqlite.go         Pure-Go SQLite store (schema v3), WAL pragmas, passive dedup, evidence, CRUD
+  store/search.go         4-arm RRF retrieval (BM25 + vecCache + temporal + graph), token budgeting, index
+  store/temporal.go       ISO and relative temporal window parser and overlap scoring
+  store/entities.go       Deterministic entity extraction and 1-2 hop SQL graph traversal
+  store/analytics.go      access_log telemetry, entity stats, and evidence-weighted LoRA candidates
   sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
   embed/ollama.go         Ollama /api/embed client with timeout and fallback
-  vector/cosine.go        Pure-Go cosine similarity
+  vector/cosine.go        Pure-Go cosine similarity with precomputed norms
 lora/
   extract_memories.py     Holt API / SQLite extractor with analytics weighting
   train_lora.py           4-bit NF4 QLoRA trainer
@@ -313,6 +343,13 @@ lora/
   nightly_cron.py         Timeout-enforcing cron wrapper
   test_extract.py         Stdlib-only unittest suite
 ```
+
+## Roadmap
+
+Planned work that is not yet implemented:
+
+- Optional cross-encoder reranker adapter for second-stage rescoring of top RRF candidates.
+- Living markdown page synthesis and export from consolidated observations and evidence graphs.
 
 ## Brand Assets
 

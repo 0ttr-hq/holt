@@ -142,7 +142,7 @@ func Tools() []Tool {
 	return []Tool{
 		{
 			Name:        "memory_search",
-			Description: "Search shared memories (FTS5 plus embeddings). Read-only.",
+			Description: "Search shared memories (BM25, vector cache, temporal window, and entity graph with RRF). Read-only.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -157,6 +157,24 @@ func Tools() []Tool {
 						"minimum": 1,
 						"maximum": 100,
 						"default": 10,
+					},
+					"after": map[string]any{
+						"type":        "string",
+						"description": "Optional lower temporal bound (RFC3339 or YYYY-MM-DD)",
+					},
+					"before": map[string]any{
+						"type":        "string",
+						"description": "Optional upper temporal bound (RFC3339 or YYYY-MM-DD)",
+					},
+					"max_tokens": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Optional token budget for skip-and-pack recall",
+					},
+					"include_superseded": map[string]any{
+						"type":        "boolean",
+						"default":     false,
+						"description": "Include memories superseded by newer observations or contradiction winners",
 					},
 				},
 				"required": []string{"query"},
@@ -255,6 +273,20 @@ func Tools() []Tool {
 						"type":        "integer",
 						"minimum":     1,
 						"description": "Optional TTL in seconds; sets expires_at relative to now",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"world", "experience", "observation"},
+						"default":     "world",
+						"description": "Memory classification: world, experience, or observation",
+					},
+					"occurred_start": map[string]any{
+						"type":        "string",
+						"description": "Optional event start timestamp (RFC3339 or YYYY-MM-DD)",
+					},
+					"occurred_end": map[string]any{
+						"type":        "string",
+						"description": "Optional event end timestamp (RFC3339 or YYYY-MM-DD)",
 					},
 				},
 				"required": []string{"bucket", "title", "content"},
@@ -478,10 +510,14 @@ func decodeToolArgs(raw json.RawMessage, dst any) *RPCError {
 }
 
 type searchArgs struct {
-	Query  string `json:"query"`
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Limit  *int   `json:"limit"`
+	Query             string `json:"query"`
+	Bucket            string `json:"bucket"`
+	Scope             string `json:"scope"`
+	Limit             *int   `json:"limit"`
+	After             string `json:"after"`
+	Before            string `json:"before"`
+	MaxTokens         *int   `json:"max_tokens"`
+	IncludeSuperseded *bool  `json:"include_superseded"`
 }
 
 func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -507,6 +543,21 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
+	}
+	if af := strings.TrimSpace(args.After); af != "" {
+		q.Set("after", af)
+	}
+	if bf := strings.TrimSpace(args.Before); bf != "" {
+		q.Set("before", bf)
+	}
+	if args.MaxTokens != nil {
+		if *args.MaxTokens < 1 {
+			return nil, newToolError("max_tokens must be >= 1"), nil
+		}
+		q.Set("max_tokens", strconv.Itoa(*args.MaxTokens))
+	}
+	if args.IncludeSuperseded != nil && *args.IncludeSuperseded {
+		q.Set("include_superseded", "true")
 	}
 	res, err := s.httpCall(ctx, http.MethodGet, "/memories/search?"+q.Encode(), nil)
 	return res, err, nil
@@ -609,13 +660,16 @@ func (s *Server) callMemoryFetch(ctx context.Context, raw json.RawMessage) (any,
 }
 
 type addArgs struct {
-	Bucket     string   `json:"bucket"`
-	Scope      string   `json:"scope"`
-	Title      string   `json:"title"`
-	Content    string   `json:"content"`
-	Tags       []string `json:"tags"`
-	ID         string   `json:"id"`
-	TTLSeconds *int     `json:"ttl_seconds"`
+	Bucket        string   `json:"bucket"`
+	Scope         string   `json:"scope"`
+	Title         string   `json:"title"`
+	Content       string   `json:"content"`
+	Tags          []string `json:"tags"`
+	ID            string   `json:"id"`
+	TTLSeconds    *int     `json:"ttl_seconds"`
+	Kind          string   `json:"kind"`
+	OccurredStart string   `json:"occurred_start"`
+	OccurredEnd   string   `json:"occurred_end"`
 }
 
 func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -662,6 +716,15 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	if args.TTLSeconds != nil && *args.TTLSeconds > 0 {
 		ea := time.Now().UTC().Add(time.Duration(*args.TTLSeconds) * time.Second).Format(time.RFC3339)
 		body["expires_at"] = ea
+	}
+	if kind := strings.TrimSpace(args.Kind); kind != "" {
+		body["kind"] = kind
+	}
+	if start := strings.TrimSpace(args.OccurredStart); start != "" {
+		body["occurred_start"] = start
+	}
+	if end := strings.TrimSpace(args.OccurredEnd); end != "" {
+		body["occurred_end"] = end
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
 	return res, err, nil

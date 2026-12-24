@@ -553,3 +553,111 @@ func TestExpiresAtHTTPAPI(t *testing.T) {
 		t.Fatalf("expected 400 for invalid expires_at, got %d", status)
 	}
 }
+
+func TestV3EndpointsKindTemporalEvidenceEntitiesAndBudget(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// POST /memories with kind, occurred_start, occurred_end
+	status, m1, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":             "v3-1",
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "March deploy",
+		"content":        "Deployed `0ttr-hq/holt` on api.example.com using /etc/holt/holt.env.",
+		"tags":           []string{"deploy"},
+		"kind":           "experience",
+		"occurred_start": "2025-03-10",
+		"occurred_end":   "2025-03-12",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d %+v", status, m1)
+	}
+	if m1["kind"] != "experience" || m1["occurred_start"] != "2025-03-10T00:00:00Z" || m1["occurred_end"] != "2025-03-12T00:00:00Z" {
+		t.Fatalf("unexpected v3 fields on create: %+v", m1)
+	}
+
+	// Invalid kind returns 400.
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "title": "Bad kind", "content": "Body", "kind": "invalid",
+	}, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid kind, got %d", status)
+	}
+
+	// Seed a second memory and supersede v3-1 with v3-2 + add evidence.
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":             "v3-2",
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "June observation",
+		"content":        "Consolidated deploy settings for `0ttr-hq/holt`.",
+		"tags":           []string{"deploy"},
+		"kind":           "observation",
+		"occurred_start": "2025-06-15",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201 for v3-2, got %d", status)
+	}
+
+	if err := env.store.SupersedeMemory(t.Context(), "v3-1", "v3-2"); err != nil {
+		t.Fatalf("SupersedeMemory: %v", err)
+	}
+	if err := env.store.AddEvidence(t.Context(), "v3-2", "v3-1", "merged_from"); err != nil {
+		t.Fatalf("AddEvidence: %v", err)
+	}
+
+	// GET /memories/{id}/evidence
+	status, evResp, _ := env.doJSON(http.MethodGet, "/memories/v3-2/evidence", nil, testToken, true)
+	if status != http.StatusOK || evResp["memory_id"] != "v3-2" {
+		t.Fatalf("GET /memories/v3-2/evidence failed: %d %+v", status, evResp)
+	}
+	edges := evResp["evidence"].([]any)
+	if len(edges) != 1 || edges[0].(map[string]any)["relation"] != "merged_from" {
+		t.Fatalf("unexpected evidence edges: %+v", edges)
+	}
+
+	// GET /memories/{id}/evidence 404 when missing
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/does-not-exist/evidence", nil, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing evidence memory, got %d", status)
+	}
+
+	// GET /memories/{id}/entities
+	status, entResp, _ := env.doJSON(http.MethodGet, "/memories/v3-1/entities", nil, testToken, true)
+	if status != http.StatusOK || entResp["memory_id"] != "v3-1" {
+		t.Fatalf("GET /memories/v3-1/entities failed: %d %+v", status, entResp)
+	}
+	if len(entResp["entities"].([]any)) == 0 {
+		t.Fatalf("expected extracted entities for v3-1, got %+v", entResp)
+	}
+
+	// GET /memories/{id}/entities 404 when missing
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/does-not-exist/entities", nil, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing entities memory, got %d", status)
+	}
+
+	// GET /memories/search with include_superseded=false vs true and temporal + max_tokens params
+	status, activeOnly, _ := env.doJSON(http.MethodGet, "/memories/search?q=deploy&bucket=team&max_tokens=100", nil, testToken, true)
+	if status != http.StatusOK || activeOnly["count"] != float64(1) {
+		t.Fatalf("expected only active v3-2, got %d %+v", status, activeOnly)
+	}
+	status, withSup, _ := env.doJSON(http.MethodGet, "/memories/search?q=deploy&bucket=team&include_superseded=true&after=2025-03-01&before=2025-03-31", nil, testToken, true)
+	if status != http.StatusOK || withSup["count"] != float64(1) {
+		t.Fatalf("expected March memory v3-1 with include_superseded=true and March bounds, got %d %+v", status, withSup)
+	}
+	res0 := withSup["results"].([]any)[0].(map[string]any)
+	if res0["id"] != "v3-1" {
+		t.Fatalf("expected v3-1 in March window, got %+v", res0)
+	}
+
+	// Invalid query params return 400.
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=deploy&max_tokens=-5", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative max_tokens, got %d", status)
+	}
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=deploy&include_superseded=maybe", nil, testToken, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid include_superseded, got %d", status)
+	}
+}

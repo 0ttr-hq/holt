@@ -187,11 +187,37 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.requireAuth(w, r) {
 			return
 		}
-		memID := strings.TrimPrefix(path, "/memories/")
-		if memID == "" || strings.Contains(memID, "/") {
+		rest := strings.TrimPrefix(path, "/memories/")
+		if rest == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
 			return
 		}
+		if parts := strings.Split(rest, "/"); len(parts) == 2 && parts[0] != "" {
+			switch parts[1] {
+			case "evidence":
+				if r.Method != http.MethodGet {
+					writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+					return
+				}
+				s.handleGetMemoryEvidence(w, r, parts[0])
+				return
+			case "entities":
+				if r.Method != http.MethodGet {
+					writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+					return
+				}
+				s.handleGetMemoryEntities(w, r, parts[0])
+				return
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+				return
+			}
+		}
+		if strings.Contains(rest, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+			return
+		}
+		memID := rest
 		switch r.Method {
 		case http.MethodGet:
 			s.handleGetMemory(w, r, memID)
@@ -315,6 +341,9 @@ type upsertRequest struct {
 	Tags          []string `json:"tags"`
 	SourceHarness string   `json:"source_harness"`
 	ExpiresAt     *string  `json:"expires_at"`
+	Kind          string   `json:"kind"`
+	OccurredStart string   `json:"occurred_start"`
+	OccurredEnd   string   `json:"occurred_end"`
 }
 
 func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
@@ -332,6 +361,9 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		Tags:          req.Tags,
 		SourceHarness: req.SourceHarness,
 		ExpiresAt:     req.ExpiresAt,
+		Kind:          req.Kind,
+		OccurredStart: req.OccurredStart,
+		OccurredEnd:   req.OccurredEnd,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -361,6 +393,21 @@ func parseIntQueryParam(raw string, defaultVal int) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(raw))
 }
 
+func parseBoolQueryParam(raw string, defaultVal bool) (bool, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return defaultVal, nil
+	}
+	switch trimmed {
+	case "1", "true":
+		return true, nil
+	case "0", "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q", raw)
+	}
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, err := parseIntQueryParam(q.Get("limit"), 10)
@@ -368,13 +415,27 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer"})
 		return
 	}
+	maxTokens, err := parseIntQueryParam(q.Get("max_tokens"), 0)
+	if err != nil || maxTokens < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_tokens must be a non-negative integer"})
+		return
+	}
+	includeSuperseded, err := parseBoolQueryParam(q.Get("include_superseded"), false)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "include_superseded must be a boolean"})
+		return
+	}
 
 	res, err := s.store.Search(r.Context(), store.SearchParams{
-		Query:  q.Get("q"),
-		Bucket: q.Get("bucket"),
-		Scope:  q.Get("scope"),
-		Limit:  limit,
-		Caller: strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		Query:             q.Get("q"),
+		Bucket:            q.Get("bucket"),
+		Scope:             q.Get("scope"),
+		Limit:             limit,
+		Caller:            strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		After:             q.Get("after"),
+		Before:            q.Get("before"),
+		MaxTokens:         maxTokens,
+		IncludeSuperseded: includeSuperseded,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -418,6 +479,30 @@ func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 	writeJSON(w, http.StatusOK, mem)
+}
+
+func (s *Server) handleGetMemoryEvidence(w http.ResponseWriter, r *http.Request, id string) {
+	edges, err := s.store.GetEvidence(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory_id": id,
+		"evidence":  edges,
+	})
+}
+
+func (s *Server) handleGetMemoryEntities(w http.ResponseWriter, r *http.Request, id string) {
+	entities, err := s.store.GetMemoryEntities(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory_id": id,
+		"entities":  entities,
+	})
 }
 
 type batchRequest struct {

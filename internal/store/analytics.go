@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -29,6 +30,13 @@ type MemoryMetric struct {
 	UpdatedAt       string   `json:"updated_at"`
 }
 
+// EntityMetric summarizes an entity's linkage count across active memories.
+type EntityMetric struct {
+	CanonicalName string `json:"canonical_name"`
+	EntityType    string `json:"entity_type"`
+	MemoryCount   int    `json:"memory_count"`
+}
+
 // AccessLogEntry represents a recorded access event.
 type AccessLogEntry struct {
 	ID         int64  `json:"id"`
@@ -39,18 +47,20 @@ type AccessLogEntry struct {
 	AccessedAt string `json:"accessed_at"`
 }
 
-// LoRACandidate includes full memory content and frequency signals for
+// LoRACandidate includes full memory content and frequency/evidence signals for
 // nightly LoRA consolidation pipelines.
 type LoRACandidate struct {
 	ID              string   `json:"id"`
 	Bucket          string   `json:"bucket"`
 	Scope           string   `json:"scope"`
+	Kind            string   `json:"kind"`
 	Title           string   `json:"title"`
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
+	ProofCount      int      `json:"proof_count"`
 	PriorityScore   int      `json:"priority_score"`
 	LastAccessedAt  *string  `json:"last_accessed_at"`
 	CreatedAt       string   `json:"created_at"`
@@ -59,14 +69,18 @@ type LoRACandidate struct {
 
 // AnalyticsResponse is returned by GET /analytics.
 type AnalyticsResponse struct {
-	TotalMemories  int              `json:"total_memories"`
-	TotalAccesses  int              `json:"total_accesses"`
-	ByBucket       map[string]int   `json:"by_bucket"`
-	ByScope        map[string]int   `json:"by_scope"`
-	TopAccessed    []MemoryMetric   `json:"top_accessed"`
-	TopOccurrences []MemoryMetric   `json:"top_occurrences"`
-	RecentAccesses []AccessLogEntry `json:"recent_accesses"`
-	LoRACandidates []LoRACandidate  `json:"lora_candidates"`
+	TotalMemories   int              `json:"total_memories"`
+	SupersededCount int              `json:"superseded_count"`
+	TotalAccesses   int              `json:"total_accesses"`
+	EntityCount     int              `json:"entity_count"`
+	ByBucket        map[string]int   `json:"by_bucket"`
+	ByScope         map[string]int   `json:"by_scope"`
+	ByKind          map[string]int   `json:"by_kind"`
+	TopEntities     []EntityMetric   `json:"top_entities"`
+	TopAccessed     []MemoryMetric   `json:"top_accessed"`
+	TopOccurrences  []MemoryMetric   `json:"top_occurrences"`
+	RecentAccesses  []AccessLogEntry `json:"recent_accesses"`
+	LoRACandidates  []LoRACandidate  `json:"lora_candidates"`
 }
 
 func normalizeSince(raw string) (string, error) {
@@ -83,7 +97,8 @@ func normalizeSince(raw string) (string, error) {
 	return "", validationErr("since must be an ISO-8601 UTC timestamp")
 }
 
-// Analytics aggregates memory counts, access telemetry, and LoRA training candidates.
+// Analytics aggregates memory counts, entity linkage stats, access telemetry,
+// and LoRA training candidates over active memories.
 func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResponse, error) {
 	bucket := strings.TrimSpace(p.Bucket)
 	if bucket != "" && !IsValidBucket(bucket) {
@@ -101,13 +116,19 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 		limit = 100
 	}
 
-	whereSQL, whereParams := buildWhereClause(bucket, scope)
-	whereSQL += expiryFilter()
-	whereParams = append(whereParams, UTCNowISO())
+	nowISO := UTCNowISO()
+	activeWhereSQL, activeWhereParams := buildFilterWhereClause(bucket, scope, false)
+	activeWhereSQL += expiryFilter()
+	activeWhereParams = append(activeWhereParams, nowISO)
+	allWhereSQL, allWhereParams := buildWhereClause(bucket, scope)
+	allWhereSQL += expiryFilter()
+	allWhereParams = append(allWhereParams, nowISO)
 
 	resp := AnalyticsResponse{
 		ByBucket:       make(map[string]int),
 		ByScope:        make(map[string]int),
+		ByKind:         make(map[string]int),
+		TopEntities:    make([]EntityMetric, 0),
 		TopAccessed:    make([]MemoryMetric, 0),
 		TopOccurrences: make([]MemoryMetric, 0),
 		RecentAccesses: make([]AccessLogEntry, 0),
@@ -119,10 +140,18 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 
 	if err := s.db.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM memories m WHERE 1=1"+whereSQL,
-		whereParams...,
+		"SELECT COUNT(*) FROM memories m WHERE 1=1"+activeWhereSQL,
+		activeWhereParams...,
 	).Scan(&resp.TotalMemories); err != nil {
 		return AnalyticsResponse{}, fmt.Errorf("count analytics memories: %w", err)
+	}
+
+	if err := s.db.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM memories m WHERE m.superseded_by IS NOT NULL"+allWhereSQL,
+		allWhereParams...,
+	).Scan(&resp.SupersededCount); err != nil {
+		return AnalyticsResponse{}, fmt.Errorf("count superseded memories: %w", err)
 	}
 
 	accessJoin, accessWhere, accessParams := buildAccessFilter(bucket, scope, since)
@@ -136,8 +165,8 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 
 	if err := s.queryGroupCountsLocked(
 		ctx,
-		"SELECT m.bucket, COUNT(*) FROM memories m WHERE 1=1"+whereSQL+" GROUP BY m.bucket",
-		whereParams,
+		"SELECT m.bucket, COUNT(*) FROM memories m WHERE 1=1"+activeWhereSQL+" GROUP BY m.bucket",
+		activeWhereParams,
 		resp.ByBucket,
 	); err != nil {
 		return AnalyticsResponse{}, err
@@ -145,17 +174,38 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 
 	if err := s.queryGroupCountsLocked(
 		ctx,
-		"SELECT m.scope, COUNT(*) FROM memories m WHERE 1=1"+whereSQL+" GROUP BY m.scope",
-		whereParams,
+		"SELECT m.scope, COUNT(*) FROM memories m WHERE 1=1"+activeWhereSQL+" GROUP BY m.scope",
+		activeWhereParams,
 		resp.ByScope,
 	); err != nil {
 		return AnalyticsResponse{}, err
 	}
 
+	if err := s.queryGroupCountsLocked(
+		ctx,
+		"SELECT m.kind, COUNT(*) FROM memories m WHERE 1=1"+activeWhereSQL+" GROUP BY m.kind",
+		activeWhereParams,
+		resp.ByKind,
+	); err != nil {
+		return AnalyticsResponse{}, err
+	}
+
+	entityCount, err := s.queryEntityCountLocked(ctx, bucket)
+	if err != nil {
+		return AnalyticsResponse{}, err
+	}
+	resp.EntityCount = entityCount
+
+	topEntities, err := s.queryTopEntitiesLocked(ctx, activeWhereSQL, activeWhereParams, limit)
+	if err != nil {
+		return AnalyticsResponse{}, err
+	}
+	resp.TopEntities = topEntities
+
 	topAccessed, err := s.queryMemoryMetricsLocked(
 		ctx,
-		whereSQL,
-		whereParams,
+		activeWhereSQL,
+		activeWhereParams,
 		"ORDER BY m.access_count DESC, m.updated_at DESC",
 		limit,
 	)
@@ -166,8 +216,8 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 
 	topOcc, err := s.queryMemoryMetricsLocked(
 		ctx,
-		whereSQL,
-		whereParams,
+		activeWhereSQL,
+		activeWhereParams,
 		"ORDER BY m.occurrence_count DESC, m.updated_at DESC",
 		limit,
 	)
@@ -182,13 +232,67 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 	}
 	resp.RecentAccesses = recent
 
-	candidates, err := s.queryLoRACandidatesLocked(ctx, whereSQL, whereParams, limit)
+	candidates, err := s.queryLoRACandidatesLocked(ctx, activeWhereSQL, activeWhereParams, limit)
 	if err != nil {
 		return AnalyticsResponse{}, err
 	}
 	resp.LoRACandidates = candidates
 
 	return resp, nil
+}
+
+func (s *Store) queryEntityCountLocked(ctx context.Context, bucket string) (int, error) {
+	var (
+		sqlQuery string
+		args     []any
+	)
+	if bucket != "" {
+		sqlQuery = "SELECT COUNT(*) FROM entities WHERE bucket = ?"
+		args = append(args, bucket)
+	} else {
+		sqlQuery = "SELECT COUNT(*) FROM entities"
+	}
+	var cnt int
+	if err := s.db.QueryRowContext(ctx, sqlQuery, args...).Scan(&cnt); err != nil {
+		return 0, fmt.Errorf("count analytics entities: %w", err)
+	}
+	return cnt, nil
+}
+
+func (s *Store) queryTopEntitiesLocked(
+	ctx context.Context,
+	activeWhereSQL string,
+	activeWhereParams []any,
+	limit int,
+) ([]EntityMetric, error) {
+	sqlQuery := `SELECT e.canonical_name, e.entity_type, COUNT(DISTINCT me.memory_id) AS mem_cnt
+	             FROM entities e
+	             JOIN memory_entities me ON me.entity_id = e.id
+	             JOIN memories m ON m.id = me.memory_id
+	             WHERE 1=1` + activeWhereSQL + `
+	             GROUP BY e.id, e.canonical_name, e.entity_type
+	             ORDER BY mem_cnt DESC, e.canonical_name ASC
+	             LIMIT ?`
+	args := append(append([]any{}, activeWhereParams...), limit)
+
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query top entities: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]EntityMetric, 0)
+	for rows.Next() {
+		var em EntityMetric
+		if err := rows.Scan(&em.CanonicalName, &em.EntityType, &em.MemoryCount); err != nil {
+			return nil, fmt.Errorf("scan top entity: %w", err)
+		}
+		items = append(items, em)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate top entities: %w", err)
+	}
+	return items, nil
 }
 
 func buildAccessFilter(bucket, scope, since string) (string, string, []any) {
@@ -245,9 +349,7 @@ func (s *Store) queryMemoryMetricsLocked(
 	orderSQL string,
 	limit int,
 ) ([]MemoryMetric, error) {
-	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+	sqlQuery := `SELECT ` + memorySelectColsAliased + `
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + " " + orderSQL + " LIMIT ?"
 	args := append(append([]any{}, whereParams...), limit)
@@ -322,12 +424,15 @@ func (s *Store) queryLoRACandidatesLocked(
 	whereParams []any,
 	limit int,
 ) ([]LoRACandidate, error) {
-	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+	sqlQuery := `SELECT ` + memorySelectColsAliased + `,
+	                    (SELECT COUNT(*)
+	                     FROM memory_evidence ev
+	                     WHERE ev.target_id = m.id
+	                       AND ev.relation IN ('supports', 'derived_from', 'merged_from')
+	                    ) AS proof_count
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + `
-	             ORDER BY (m.access_count + m.occurrence_count) DESC, m.updated_at DESC
+	             ORDER BY (m.access_count + m.occurrence_count + proof_count) DESC, m.updated_at DESC
 	             LIMIT ?`
 	args := append(append([]any{}, whereParams...), limit)
 
@@ -339,21 +444,39 @@ func (s *Store) queryLoRACandidatesLocked(
 
 	candidates := make([]LoRACandidate, 0)
 	for rows.Next() {
-		m, err := scanMemoryRow(rows)
-		if err != nil {
+		var (
+			m              Memory
+			tagsJSON       string
+			occurredStart  sql.NullString
+			occurredEnd    sql.NullString
+			supersededBy   sql.NullString
+			lastAccessedAt sql.NullString
+			expiresAt      sql.NullString
+			proofCount     int
+		)
+		if err := rows.Scan(
+			&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
+			&m.SourceHarness, &m.Kind, &occurredStart, &occurredEnd, &supersededBy,
+			&m.OccurrenceCount, &m.AccessCount, &lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt,
+			&proofCount,
+		); err != nil {
 			return nil, fmt.Errorf("scan lora candidate: %w", err)
 		}
+		m.Tags = decodeTags(tagsJSON)
+		applyNullStrings(&m, occurredStart, occurredEnd, supersededBy, lastAccessedAt, expiresAt)
 		candidates = append(candidates, LoRACandidate{
 			ID:              m.ID,
 			Bucket:          m.Bucket,
 			Scope:           m.Scope,
+			Kind:            m.Kind,
 			Title:           m.Title,
 			Content:         m.Content,
 			Tags:            m.Tags,
 			SourceHarness:   m.SourceHarness,
 			OccurrenceCount: m.OccurrenceCount,
 			AccessCount:     m.AccessCount,
-			PriorityScore:   m.AccessCount + m.OccurrenceCount,
+			ProofCount:      proofCount,
+			PriorityScore:   m.AccessCount + m.OccurrenceCount + proofCount,
 			LastAccessedAt:  m.LastAccessedAt,
 			CreatedAt:       m.CreatedAt,
 			UpdatedAt:       m.UpdatedAt,

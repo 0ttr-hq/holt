@@ -496,12 +496,15 @@ func TestMemoryAddWriteGatingAndUpsert(t *testing.T) {
 
 	// Upsert same id increments occurrence_count.
 	updatedRes := env.callTool(rwSrv, "memory_add", map[string]any{
-		"id":      "custom-1",
-		"bucket":  "team",
-		"scope":   "ops",
-		"title":   "Runbook v2",
-		"content": "Restart gracefully.",
-		"tags":    []string{"ops", "v2"},
+		"id":             "custom-1",
+		"bucket":         "team",
+		"scope":          "ops",
+		"title":          "Runbook v2",
+		"content":        "Restart gracefully.",
+		"tags":           []string{"ops", "v2"},
+		"kind":           "observation",
+		"occurred_start": "2025-04-01",
+		"occurred_end":   "2025-04-02",
 	})
 	if isToolError(updatedRes) {
 		t.Fatalf("memory_add update failed: %s", resultText(t, updatedRes))
@@ -510,8 +513,31 @@ func TestMemoryAddWriteGatingAndUpsert(t *testing.T) {
 	if err := json.Unmarshal([]byte(resultText(t, updatedRes)), &updated); err != nil {
 		t.Fatalf("decode updated: %v", err)
 	}
-	if updated["occurrence_count"] != float64(2) || updated["scope"] != "ops" {
+	if updated["occurrence_count"] != float64(2) || updated["scope"] != "ops" || updated["kind"] != "observation" {
 		t.Fatalf("unexpected updated record: %+v", updated)
+	}
+	if updated["occurred_start"] != "2025-04-01T00:00:00Z" || updated["occurred_end"] != "2025-04-02T00:00:00Z" {
+		t.Fatalf("unexpected occurred timestamps: %+v", updated)
+	}
+
+	// Verify memory_search forwards after, before, max_tokens, and include_superseded.
+	searchRes := env.callTool(rwSrv, "memory_search", map[string]any{
+		"query":              "Restart gracefully",
+		"bucket":             "team",
+		"after":              "2025-04-01",
+		"before":             "2025-04-30",
+		"max_tokens":         100,
+		"include_superseded": true,
+	})
+	if isToolError(searchRes) {
+		t.Fatalf("memory_search v3 params failed: %s", resultText(t, searchRes))
+	}
+	var searchPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, searchRes)), &searchPayload); err != nil {
+		t.Fatalf("decode v3 search payload: %v", err)
+	}
+	if searchPayload["count"] != float64(1) {
+		t.Fatalf("expected 1 search hit with v3 params, got %+v", searchPayload)
 	}
 }
 

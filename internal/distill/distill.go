@@ -703,16 +703,24 @@ If none apply, return empty arrays.`
 					if err != nil {
 						return nil, fmt.Errorf("update topic-merged memory %s: %w", survivor.ID, err)
 					}
+					if err := d.store.SetMemoryKind(ctx, survivor.ID, "observation"); err != nil {
+						return nil, fmt.Errorf("set observation kind on %s: %w", survivor.ID, err)
+					}
+					updatedMem.Kind = "observation"
 					survivor.Memory = updatedMem
 					for _, delID := range removedIDs {
-						if _, err := d.store.DeleteMemory(ctx, delID); err != nil {
-							return nil, fmt.Errorf("delete topic-merged memory %s: %w", delID, err)
+						if err := d.store.SupersedeMemory(ctx, delID, survivor.ID); err != nil {
+							return nil, fmt.Errorf("supersede topic-merged memory %s: %w", delID, err)
+						}
+						if err := d.store.AddEvidence(ctx, survivor.ID, delID, "merged_from"); err != nil {
+							return nil, fmt.Errorf("record merged_from evidence (%s <- %s): %w", survivor.ID, delID, err)
 						}
 					}
 				} else {
 					survivor.Title = title
 					survivor.Content = content
 					survivor.Tags = mergedTags
+					survivor.Kind = "observation"
 					survivor.OccurrenceCount = totalOcc
 					survivor.AccessCount = totalAcc
 					survivor.LastAccessedAt = latestAcc
@@ -785,8 +793,11 @@ If none apply, return empty arrays.`
 						winner.Memory = updatedMem
 					}
 					for _, delID := range droppedIDs {
-						if _, err := d.store.DeleteMemory(ctx, delID); err != nil {
-							return nil, fmt.Errorf("delete contradicted memory %s: %w", delID, err)
+						if err := d.store.SupersedeMemory(ctx, delID, winner.ID); err != nil {
+							return nil, fmt.Errorf("supersede contradicted memory %s: %w", delID, err)
+						}
+						if err := d.store.AddEvidence(ctx, winner.ID, delID, "contradicts"); err != nil {
+							return nil, fmt.Errorf("record contradicts evidence (%s <- %s): %w", winner.ID, delID, err)
 						}
 					}
 				} else {
@@ -1036,6 +1047,7 @@ If no strong cross-cutting insight exists, return {"insights": []}.`, d.cfg.MaxI
 					Content:       content,
 					Tags:          tags,
 					SourceHarness: "holt-distill",
+					Kind:          "observation",
 				})
 				if err != nil {
 					return nil, fmt.Errorf("insert insight memory: %w", err)
@@ -1045,6 +1057,11 @@ If no strong cross-cutting insight exists, return {"insights": []}.`, d.cfg.MaxI
 					continue
 				}
 				insightID = upRes.ID
+				for _, sid := range validSources {
+					if err := d.store.AddEvidence(ctx, insightID, sid, "derived_from"); err != nil {
+						return nil, fmt.Errorf("record derived_from evidence (%s <- %s): %w", insightID, sid, err)
+					}
+				}
 				newEntry = store.MemoryWithEmbedding{
 					Memory: store.Memory{
 						ID:              upRes.ID,
@@ -1054,6 +1071,7 @@ If no strong cross-cutting insight exists, return {"insights": []}.`, d.cfg.MaxI
 						Content:         upRes.Content,
 						Tags:            upRes.Tags,
 						SourceHarness:   upRes.SourceHarness,
+						Kind:            "observation",
 						OccurrenceCount: upRes.OccurrenceCount,
 						AccessCount:     0,
 						CreatedAt:       upRes.CreatedAt,
@@ -1070,6 +1088,7 @@ If no strong cross-cutting insight exists, return {"insights": []}.`, d.cfg.MaxI
 						Content:         content,
 						Tags:            tags,
 						SourceHarness:   "holt-distill",
+						Kind:            "observation",
 						OccurrenceCount: 1,
 						AccessCount:     0,
 						CreatedAt:       nowISO,

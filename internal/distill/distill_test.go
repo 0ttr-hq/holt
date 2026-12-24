@@ -48,7 +48,7 @@ func TestNormalizeOllamaURLAndExtractJSON(t *testing.T) {
 			t.Fatalf("NormalizeOllamaBaseURL(%q) = %q, want %q", tc.in, got, tc.base)
 		}
 	}
-	if got := EmbedEndpointFromURL("http://vanservium:11434"); got != "http://vanservium:11434/api/embed" {
+	if got := EmbedEndpointFromURL("http://ollama.local:11434"); got != "http://ollama.local:11434/api/embed" {
 		t.Fatalf("unexpected embed endpoint: %q", got)
 	}
 
@@ -322,12 +322,57 @@ func TestDistillLLMConsolidationTopicsContradictionsRewriteInsights(t *testing.T
 		t.Fatalf("unexpected insights: %+v", sum.InsightsCreated)
 	}
 
-	// Verify contra-old and frag-1 were deleted.
-	if _, err := st.GetMemory(ctx, "contra-old", "test"); err != store.ErrNotFound {
-		t.Fatalf("expected contra-old deleted, err=%v", err)
+	// Verify contra-old and frag-1 were non-destructively superseded (not deleted).
+	oldContra, err := st.GetMemory(ctx, "contra-old", "test")
+	if err != nil {
+		t.Fatalf("expected contra-old preserved as superseded, err=%v", err)
 	}
-	if _, err := st.GetMemory(ctx, "frag-1", "test"); err != store.ErrNotFound {
-		t.Fatalf("expected frag-1 deleted, err=%v", err)
+	if oldContra.SupersededBy == nil || *oldContra.SupersededBy != "contra-new" {
+		t.Fatalf("expected contra-old superseded_by=contra-new, got %+v", oldContra.SupersededBy)
+	}
+	oldFrag, err := st.GetMemory(ctx, "frag-1", "test")
+	if err != nil {
+		t.Fatalf("expected frag-1 preserved as superseded, err=%v", err)
+	}
+	if oldFrag.SupersededBy == nil || *oldFrag.SupersededBy != "frag-2" {
+		t.Fatalf("expected frag-1 superseded_by=frag-2, got %+v", oldFrag.SupersededBy)
+	}
+
+	// Verify topic-merge survivor has kind=observation and merged_from evidence.
+	mergedSurvivor, err := st.GetMemory(ctx, "frag-2", "test")
+	if err != nil {
+		t.Fatalf("get frag-2: %v", err)
+	}
+	if mergedSurvivor.Kind != "observation" {
+		t.Fatalf("expected topic-merged survivor kind=observation, got %q", mergedSurvivor.Kind)
+	}
+	mergeEvidence, err := st.GetEvidence(ctx, "frag-2")
+	if err != nil {
+		t.Fatalf("GetEvidence frag-2: %v", err)
+	}
+	hasMergedFrom := false
+	for _, ev := range mergeEvidence {
+		if ev.TargetID == "frag-2" && ev.SourceID == "frag-1" && ev.Relation == "merged_from" {
+			hasMergedFrom = true
+		}
+	}
+	if !hasMergedFrom {
+		t.Fatalf("expected merged_from evidence edge for frag-2 <- frag-1, got %+v", mergeEvidence)
+	}
+
+	// Verify contradiction winner recorded contradicts evidence.
+	contraEvidence, err := st.GetEvidence(ctx, "contra-new")
+	if err != nil {
+		t.Fatalf("GetEvidence contra-new: %v", err)
+	}
+	hasContradicts := false
+	for _, ev := range contraEvidence {
+		if ev.TargetID == "contra-new" && ev.SourceID == "contra-old" && ev.Relation == "contradicts" {
+			hasContradicts = true
+		}
+	}
+	if !hasContradicts {
+		t.Fatalf("expected contradicts evidence edge for contra-new <- contra-old, got %+v", contraEvidence)
 	}
 
 	// Verify FTS5 index reflects rewritten concise memory.
@@ -336,13 +381,39 @@ func TestDistillLLMConsolidationTopicsContradictionsRewriteInsights(t *testing.T
 		t.Fatalf("expected FTS5 search to find rewritten memory, got res=%+v err=%v", searchRes, err)
 	}
 
-	// Verify insight memory exists with "insight" tag and source_harness "holt-distill".
+	// Verify insight memory exists with kind=observation, "insight" tag, source_harness "holt-distill", and derived_from edges.
 	insMem, err := st.GetMemory(ctx, sum.InsightsCreated[0].ID, "test")
 	if err != nil {
 		t.Fatalf("get insight memory: %v", err)
 	}
-	if insMem.SourceHarness != "holt-distill" || !slices.Contains(insMem.Tags, "insight") {
+	if insMem.Kind != "observation" || insMem.SourceHarness != "holt-distill" || !slices.Contains(insMem.Tags, "insight") {
 		t.Fatalf("unexpected insight memory metadata: %+v", insMem)
+	}
+	insEvidence, err := st.GetEvidence(ctx, insMem.ID)
+	if err != nil {
+		t.Fatalf("GetEvidence insight: %v", err)
+	}
+	derivedSources := make(map[string]bool)
+	for _, ev := range insEvidence {
+		if ev.TargetID == insMem.ID && ev.Relation == "derived_from" {
+			derivedSources[ev.SourceID] = true
+		}
+	}
+	for _, src := range []string{"frag-2", "contra-new", "verbose-1"} {
+		if !derivedSources[src] {
+			t.Fatalf("expected derived_from evidence for insight <- %s, got %+v", src, insEvidence)
+		}
+	}
+
+	// Verify ListMemoriesWithEmbeddings skips superseded memories so they are not re-distilled.
+	activeList, err := st.ListMemoriesWithEmbeddings(ctx, "team")
+	if err != nil {
+		t.Fatalf("ListMemoriesWithEmbeddings: %v", err)
+	}
+	for _, m := range activeList {
+		if m.ID == "contra-old" || m.ID == "frag-1" {
+			t.Fatalf("superseded memory %q should be excluded from ListMemoriesWithEmbeddings", m.ID)
+		}
 	}
 }
 
