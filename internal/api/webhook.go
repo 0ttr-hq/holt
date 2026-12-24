@@ -20,6 +20,7 @@ const (
 // WebhookEvent is the JSON payload POSTed on memory create, update, and delete.
 type WebhookEvent struct {
 	Event     string `json:"event"`
+	TenantID  string `json:"tenant_id,omitempty"`
 	MemoryID  string `json:"memory_id"`
 	Title     string `json:"title"`
 	Bucket    string `json:"bucket"`

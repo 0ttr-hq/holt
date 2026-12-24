@@ -12,6 +12,7 @@ import (
 
 	"github.com/0ttr-hq/holt/internal/distill"
 	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/internal/tenant"
 )
 
 func TestVersionSubcommand(t *testing.T) {
@@ -152,5 +153,169 @@ func TestDistillSubcommandCLI(t *testing.T) {
 	code = run([]string{"distill", "--db", ":memory:", "--format", "yaml"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 2 {
 		t.Fatalf("expected exit 2 for invalid format, got %d", code)
+	}
+}
+
+func TestTenantSubcommandsCLI(t *testing.T) {
+	tenantsDir := t.TempDir()
+
+	// Create tenant via CLI (--json).
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"tenant", "create",
+		"--tenants-dir", tenantsDir,
+		"--id", "cli-acme",
+		"--name", "CLI Acme",
+		"--plan", "pro",
+		"--max-memories", "250",
+		"--rpm", "120",
+		"--burst", "30",
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("tenant create exit=%d want 0; stderr=%s", code, stderr.String())
+	}
+
+	var createResp struct {
+		Tenant tenant.Tenant           `json:"tenant"`
+		APIKey tenant.APIKeyWithSecret `json:"api_key"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode tenant create JSON: %v; out=%s", err, stdout.String())
+	}
+	if createResp.Tenant.ID != "cli-acme" || createResp.Tenant.Plan != "pro" || !strings.HasPrefix(createResp.APIKey.Key, tenant.APIKeyPrefix) {
+		t.Fatalf("unexpected create output: %+v", createResp)
+	}
+
+	// List tenants (text).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"tenant", "list", "--tenants-dir", tenantsDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "cli-acme") {
+		t.Fatalf("tenant list failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+
+	// Create second API key.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"tenant", "key-create",
+		"--tenants-dir", tenantsDir,
+		"--tenant", "cli-acme",
+		"--name", "automation",
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("tenant key-create exit=%d; stderr=%s", code, stderr.String())
+	}
+	var keyResp tenant.APIKeyWithSecret
+	if err := json.Unmarshal(stdout.Bytes(), &keyResp); err != nil {
+		t.Fatalf("decode key-create JSON: %v", err)
+	}
+	if keyResp.Name != "automation" || !strings.HasPrefix(keyResp.Key, tenant.APIKeyPrefix) {
+		t.Fatalf("unexpected key-create resp: %+v", keyResp)
+	}
+
+	// Revoke API key.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"tenant", "key-revoke",
+		"--tenants-dir", tenantsDir,
+		"--tenant", "cli-acme",
+		"--key-id", keyResp.ID,
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), `"revoked": true`) {
+		t.Fatalf("tenant key-revoke failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestDistillMultiTenantCLI(t *testing.T) {
+	tenantsDir := t.TempDir()
+	mgr, err := tenant.Open(tenant.Config{TenantsDir: tenantsDir})
+	if err != nil {
+		t.Fatalf("tenant.Open: %v", err)
+	}
+	ctx := context.Background()
+	for _, id := range []string{"t-one", "t-two"} {
+		if _, err := mgr.CreateTenant(tenant.CreateTenantInput{ID: id, Name: id}); err != nil {
+			t.Fatalf("CreateTenant %s: %v", id, err)
+		}
+		st, err := mgr.GetStore(id)
+		if err != nil {
+			t.Fatalf("GetStore %s: %v", id, err)
+		}
+		if _, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+			ID:      "m-" + id,
+			Bucket:  "team",
+			Scope:   "ops",
+			Title:   "Note " + id,
+			Content: "Operational detail for " + id,
+		}); err != nil {
+			t.Fatalf("UpsertMemory %s: %v", id, err)
+		}
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+
+	// Single tenant distill.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"distill",
+		"--tenants-dir", tenantsDir,
+		"--tenant", "t-one",
+		"--ollama-url", "",
+		"--dry-run",
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("distill --tenant exit=%d; stderr=%s", code, stderr.String())
+	}
+	var oneSum distill.Summary
+	if err := json.Unmarshal(stdout.Bytes(), &oneSum); err != nil {
+		t.Fatalf("decode single tenant distill JSON: %v; out=%s", err, stdout.String())
+	}
+	if oneSum.Scanned != 1 || !oneSum.DryRun {
+		t.Fatalf("unexpected single tenant distill summary: %+v", oneSum)
+	}
+
+	// All tenants distill.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"distill",
+		"--tenants-dir", tenantsDir,
+		"--all-tenants",
+		"--ollama-url", "",
+		"--dry-run",
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("distill --all-tenants exit=%d; stderr=%s", code, stderr.String())
+	}
+	var allResp struct {
+		Tenants []tenantDistillResult `json:"tenants"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &allResp); err != nil {
+		t.Fatalf("decode all-tenants distill JSON: %v; out=%s", err, stdout.String())
+	}
+	if len(allResp.Tenants) != 2 {
+		t.Fatalf("expected 2 tenant distill summaries, got %d: %+v", len(allResp.Tenants), allResp.Tenants)
+	}
+
+	// Mutual exclusion check (--tenant + --all-tenants -> exit 2).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"distill",
+		"--tenants-dir", tenantsDir,
+		"--tenant", "t-one",
+		"--all-tenants",
+		"--ollama-url", "",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for mutually exclusive flags, got %d", code)
 	}
 }
