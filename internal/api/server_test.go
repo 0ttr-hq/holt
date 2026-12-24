@@ -460,7 +460,7 @@ func TestEdgeCasesDefaultsRecentAndFTSFallback(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", created)
 	}
 
-	// Empty q returns mode=recent with 0 scores and increments access_count.
+	// Empty q returns mode=recent with 0 scores without incrementing access_count.
 	status, recent, _ := env.doJSON(http.MethodGet, "/memories/search", nil, testToken, true)
 	if status != http.StatusOK || recent["mode"] != "recent" || recent["count"] != float64(1) {
 		t.Fatalf("unexpected recent search: %d %+v", status, recent)
@@ -551,5 +551,120 @@ func TestExpiresAtHTTPAPI(t *testing.T) {
 	}, testToken, true)
 	if status != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid expires_at, got %d", status)
+	}
+}
+
+func (e *testEnv) doJSONWithHeaders(method, path string, body any, headers map[string]string) (int, map[string]any, http.Header) {
+	e.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			e.t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, e.apiSrv.URL+path, reader)
+	if err != nil {
+		e.t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("http do %s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(resp.Body)
+	if err != nil {
+		e.t.Fatalf("read response: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawResp, &decoded); err != nil {
+		e.t.Fatalf("decode response JSON (%d %s): %v; body=%s", resp.StatusCode, path, err, string(rawResp))
+	}
+	return resp.StatusCode, decoded, resp.Header
+}
+
+func TestAccessTrackingEmptyQueryAndNoTrackHeader(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	status, _, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":      "no-track-1",
+		"bucket":  "team",
+		"scope":   "ops",
+		"title":   "Staleness note",
+		"content": "Empty query list and no-track batch reads must not bump access counts.",
+		"tags":    []string{"ops"},
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("seed create status=%d want 201", status)
+	}
+
+	// Empty-query listing via ?q= and without q must not mutate access_count or last_accessed_at.
+	for _, path := range []string{"/memories/search?q=", "/memories/search"} {
+		st, body, _ := env.doJSON(http.MethodGet, path, nil, testToken, true)
+		if st != http.StatusOK || body["mode"] != "recent" || body["count"] != float64(1) {
+			t.Fatalf("GET %s unexpected response: %d %+v", path, st, body)
+		}
+	}
+
+	noTrackHeaders := map[string]string{"X-Holt-No-Track": "1"}
+
+	// Batch read with X-Holt-No-Track: 1 must not mutate access_count or last_accessed_at.
+	status, batchResp, _ := env.doJSONWithHeaders(http.MethodPost, "/memories/batch", map[string]any{
+		"ids": []string{"no-track-1"},
+	}, noTrackHeaders)
+	if status != http.StatusOK || batchResp["count"] != float64(1) {
+		t.Fatalf("no-track batch failed: %d %+v", status, batchResp)
+	}
+	mem := batchResp["memories"].([]any)[0].(map[string]any)
+	if mem["access_count"] != float64(0) || mem["last_accessed_at"] != nil {
+		t.Fatalf("expected untouched memory after empty search + no-track batch, got %+v", mem)
+	}
+
+	// Non-empty search and single GET with X-Holt-No-Track: 1 must also skip tracking.
+	status, _, _ = env.doJSONWithHeaders(http.MethodGet, "/memories/search?q=staleness", nil, noTrackHeaders)
+	if status != http.StatusOK {
+		t.Fatalf("no-track search status=%d want 200", status)
+	}
+	status, got, _ := env.doJSONWithHeaders(http.MethodGet, "/memories/no-track-1", nil, noTrackHeaders)
+	if status != http.StatusOK {
+		t.Fatalf("no-track get status=%d want 200", status)
+	}
+	if got["access_count"] != float64(0) || got["last_accessed_at"] != nil {
+		t.Fatalf("expected access_count=0 and nil last_accessed_at, got %+v", got)
+	}
+
+	// Tracked batch read without opt-out header increments access_count and sets last_accessed_at.
+	status, trackedBatch, _ := env.doJSON(http.MethodPost, "/memories/batch", map[string]any{
+		"ids": []string{"no-track-1"},
+	}, testToken, true)
+	if status != http.StatusOK || trackedBatch["count"] != float64(1) {
+		t.Fatalf("tracked batch failed: %d %+v", status, trackedBatch)
+	}
+	trackedMem := trackedBatch["memories"].([]any)[0].(map[string]any)
+	if trackedMem["access_count"] != float64(1) || trackedMem["last_accessed_at"] == nil {
+		t.Fatalf("expected tracked batch to set access_count=1 and last_accessed_at, got %+v", trackedMem)
+	}
+	recordedAt := trackedMem["last_accessed_at"].(string)
+
+	// Re-checking with X-Holt-No-Track: 1 preserves access_count and last_accessed_at.
+	status, batchAfter, _ := env.doJSONWithHeaders(http.MethodPost, "/memories/batch", map[string]any{
+		"ids": []string{"no-track-1"},
+	}, noTrackHeaders)
+	if status != http.StatusOK {
+		t.Fatalf("second no-track batch status=%d want 200", status)
+	}
+	afterMem := batchAfter["memories"].([]any)[0].(map[string]any)
+	if afterMem["access_count"] != float64(1) || afterMem["last_accessed_at"] != recordedAt {
+		t.Fatalf("expected access_count=1 and last_accessed_at=%q preserved, got %+v", recordedAt, afterMem)
 	}
 }

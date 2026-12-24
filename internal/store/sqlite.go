@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0ttr-hq/holt/internal/embed"
 	"github.com/0ttr-hq/holt/internal/vector"
@@ -139,15 +140,44 @@ type BatchResult struct {
 	Missing  []string `json:"missing"`
 }
 
+// ReadOption configures optional behavior on read operations such as GetMemory
+// and BatchGetMemories.
+type ReadOption func(*readOptions)
+
+type readOptions struct {
+	noTrack bool
+}
+
+// WithNoTrack disables access_count increments, last_accessed_at updates, and
+// access_log recording for a read operation.
+func WithNoTrack(noTrack bool) ReadOption {
+	return func(o *readOptions) {
+		o.noTrack = noTrack
+	}
+}
+
+func resolveReadOptions(opts []ReadOption) readOptions {
+	var cfg readOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
 type bucketScope struct {
 	bucket string
 	scope  string
 }
 
 type cachedEmbedding struct {
-	id   string
-	vec  []float64
-	norm float64
+	id        string
+	vec       []float64
+	norm      float64
+	tags      []string
+	updatedAt string
+	expiresAt string
 }
 
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
@@ -386,6 +416,20 @@ func (s *Store) queryDataVersionLocked(ctx context.Context) (int64, bool) {
 	return ver, true
 }
 
+func (s *Store) ensureVectorCache(ctx context.Context) error {
+	s.mu.RLock()
+	ver, hasVer := s.queryDataVersionLocked(ctx)
+	fresh := s.vecCacheLoaded && hasVer && ver == s.vecCacheVersion
+	s.mu.RUnlock()
+	if fresh {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ensureVectorCacheLocked(ctx)
+}
+
 func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 	ver, hasVer := s.queryDataVersionLocked(ctx)
 	if s.vecCacheLoaded && hasVer && ver == s.vecCacheVersion {
@@ -394,7 +438,8 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 
 	rows, err := s.db.QueryContext(
 		ctx,
-		"SELECT id, bucket, scope, embedding_json FROM memories WHERE embedding_json IS NOT NULL",
+		`SELECT id, bucket, scope, tags_json, updated_at, expires_at, embedding_json
+		 FROM memories WHERE embedding_json IS NOT NULL`,
 	)
 	if err != nil {
 		return fmt.Errorf("load vector cache: %w", err)
@@ -406,12 +451,15 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 
 	for rows.Next() {
 		var (
-			id      string
-			bucket  string
-			scope   string
-			embJSON sql.NullString
+			id        string
+			bucket    string
+			scope     string
+			tagsJSON  string
+			updatedAt string
+			expiresAt sql.NullString
+			embJSON   sql.NullString
 		)
-		if err := rows.Scan(&id, &bucket, &scope, &embJSON); err != nil {
+		if err := rows.Scan(&id, &bucket, &scope, &tagsJSON, &updatedAt, &expiresAt, &embJSON); err != nil {
 			return fmt.Errorf("scan vector cache row: %w", err)
 		}
 		if !embJSON.Valid || embJSON.String == "" {
@@ -425,11 +473,22 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 		if norm <= 0 {
 			continue
 		}
+		var expStr string
+		if expiresAt.Valid {
+			expStr = expiresAt.String
+		}
 		bs := bucketScope{bucket: bucket, scope: scope}
 		if cache[bs] == nil {
 			cache[bs] = make(map[string]cachedEmbedding)
 		}
-		cache[bs][id] = cachedEmbedding{id: id, vec: vec, norm: norm}
+		cache[bs][id] = cachedEmbedding{
+			id:        id,
+			vec:       vec,
+			norm:      norm,
+			tags:      decodeTags(tagsJSON),
+			updatedAt: updatedAt,
+			expiresAt: expStr,
+		}
 		byID[id] = bs
 	}
 	if err := rows.Err(); err != nil {
@@ -443,7 +502,13 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) putVectorCacheLocked(id, bucket, scope string, vec []float64) {
+func (s *Store) putVectorCacheLocked(
+	id, bucket, scope string,
+	vec []float64,
+	tags []string,
+	updatedAt string,
+	expiresAt *string,
+) {
 	if !s.vecCacheLoaded {
 		return
 	}
@@ -466,8 +531,49 @@ func (s *Store) putVectorCacheLocked(id, bucket, scope string, vec []float64) {
 	}
 	copied := make([]float64, len(vec))
 	copy(copied, vec)
-	s.vecCache[bs][id] = cachedEmbedding{id: id, vec: copied, norm: norm}
+	tagsCopy := make([]string, len(tags))
+	copy(tagsCopy, tags)
+	var expStr string
+	if expiresAt != nil {
+		expStr = *expiresAt
+	}
+	s.vecCache[bs][id] = cachedEmbedding{
+		id:        id,
+		vec:       copied,
+		norm:      norm,
+		tags:      tagsCopy,
+		updatedAt: updatedAt,
+		expiresAt: expStr,
+	}
 	s.vecCacheByID[id] = bs
+}
+
+func (s *Store) updateVectorCacheMetaLocked(id string, tags []string, updatedAt string, expiresAt *string) {
+	if !s.vecCacheLoaded {
+		return
+	}
+	bs, exists := s.vecCacheByID[id]
+	if !exists {
+		return
+	}
+	entries := s.vecCache[bs]
+	if entries == nil {
+		return
+	}
+	entry, ok := entries[id]
+	if !ok {
+		return
+	}
+	tagsCopy := make([]string, len(tags))
+	copy(tagsCopy, tags)
+	entry.tags = tagsCopy
+	entry.updatedAt = updatedAt
+	if expiresAt != nil {
+		entry.expiresAt = *expiresAt
+	} else {
+		entry.expiresAt = ""
+	}
+	entries[id] = entry
 }
 
 func (s *Store) deleteVectorCacheLocked(id string) {
@@ -711,7 +817,9 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		if harnessClean == "unknown" && existingHarness != "" {
 			finalHarness = existingHarness
 		}
-		if strings.EqualFold(existingContent, contentClean) || strings.Contains(existingContent, contentClean) {
+		if strings.EqualFold(existingContent, contentClean) ||
+			strings.Contains(existingContent, contentClean) ||
+			utf8.RuneCountInString(strings.TrimSpace(existingContent)) > utf8.RuneCountInString(contentClean) {
 			finalContent = existingContent
 			if existingTitle != "" {
 				finalTitle = existingTitle
@@ -795,7 +903,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, fmt.Errorf("commit upsert tx: %w", err)
 	}
 
-	s.putVectorCacheLocked(memID, in.Bucket, scopeClean, finalVec)
+	s.putVectorCacheLocked(memID, in.Bucket, scopeClean, finalVec, finalTags, now, expiresAtOut)
 
 	return UpsertResult{
 		ID:              memID,
@@ -814,11 +922,34 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	}, created, nil
 }
 
-// GetMemory fetches a single memory by ID and records a "get" access.
-func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error) {
+// GetMemory fetches a single memory by ID and records a "get" access unless
+// WithNoTrack(true) is passed.
+func (s *Store) GetMemory(ctx context.Context, id, caller string, opts ...ReadOption) (Memory, error) {
 	memID := strings.TrimSpace(id)
 	if memID == "" {
 		return Memory{}, ErrNotFound
+	}
+	cfg := resolveReadOptions(opts)
+	now := UTCNowISO()
+
+	if cfg.noTrack {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+
+		mem, err := scanMemoryRow(s.db.QueryRowContext(
+			ctx,
+			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
+			        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+			 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+			memID, now,
+		))
+		if errors.Is(err, sql.ErrNoRows) {
+			return Memory{}, ErrNotFound
+		}
+		if err != nil {
+			return Memory{}, fmt.Errorf("query memory %q: %w", memID, err)
+		}
+		return mem, nil
 	}
 
 	s.mu.Lock()
@@ -830,7 +961,6 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := UTCNowISO()
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
 		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
@@ -861,10 +991,52 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string) (Memory, error
 	return mem, nil
 }
 
-// BatchGetMemories fetches up to MaxBatchIDs memories by ID and records "get" accesses.
-func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller string) (BatchResult, error) {
+// BatchGetMemories fetches up to MaxBatchIDs memories by ID and records "get"
+// accesses unless WithNoTrack(true) is passed.
+func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller string, opts ...ReadOption) (BatchResult, error) {
 	if len(ids) > MaxBatchIDs {
 		return BatchResult{}, validationErr(fmt.Sprintf("ids cannot exceed %d items", MaxBatchIDs))
+	}
+	cfg := resolveReadOptions(opts)
+	now := UTCNowISO()
+
+	if cfg.noTrack {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+
+		memories := make([]Memory, 0, len(ids))
+		missing := make([]string, 0)
+		seen := make(map[string]bool, len(ids))
+
+		for _, rawID := range ids {
+			memID := strings.TrimSpace(rawID)
+			if memID == "" || seen[memID] {
+				continue
+			}
+			seen[memID] = true
+
+			mem, err := scanMemoryRow(s.db.QueryRowContext(
+				ctx,
+				`SELECT id, bucket, scope, title, content, tags_json, source_harness,
+				        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+				 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+				memID, now,
+			))
+			if errors.Is(err, sql.ErrNoRows) {
+				missing = append(missing, memID)
+				continue
+			}
+			if err != nil {
+				return BatchResult{}, fmt.Errorf("query memory %q: %w", memID, err)
+			}
+			memories = append(memories, mem)
+		}
+
+		return BatchResult{
+			Count:    len(memories),
+			Memories: memories,
+			Missing:  missing,
+		}, nil
 	}
 
 	s.mu.Lock()
@@ -879,7 +1051,6 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 	memories := make([]Memory, 0, len(ids))
 	missing := make([]string, 0)
 	seen := make(map[string]bool, len(ids))
-	now := UTCNowISO()
 
 	for _, rawID := range ids {
 		memID := strings.TrimSpace(rawID)
@@ -1182,7 +1353,9 @@ func (s *Store) UpdateMemoryConsolidated(
 	}
 
 	if hasNewEmb {
-		s.putVectorCacheLocked(memID, mem.Bucket, mem.Scope, newVec)
+		s.putVectorCacheLocked(memID, mem.Bucket, mem.Scope, newVec, tagsClean, now, mem.ExpiresAt)
+	} else {
+		s.updateVectorCacheMetaLocked(memID, tagsClean, now, mem.ExpiresAt)
 	}
 
 	mem.Title = titleClean
@@ -1290,6 +1463,9 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit cleanup tx: %w", err)
+	}
+	for _, id := range ids {
+		s.deleteVectorCacheLocked(id)
 	}
 	return affected, nil
 }
