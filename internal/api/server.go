@@ -149,6 +149,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAnalytics(w, r)
 		return
 
+	case "/audit":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleAuditLog(w, r)
+		return
+
 	case "/sync/status":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -323,6 +334,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	caller := strings.TrimSpace(r.Header.Get("X-Holt-Caller"))
 	res, created, err := s.store.UpsertMemory(r.Context(), store.UpsertInput{
 		ID:            req.ID,
 		Bucket:        req.Bucket,
@@ -332,6 +344,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		Tags:          req.Tags,
 		SourceHarness: req.SourceHarness,
 		ExpiresAt:     req.ExpiresAt,
+		Caller:        caller,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -344,13 +357,21 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusCreated
 		eventType = "create"
 	}
-	s.webhooks.Emit(WebhookEvent{
-		Event:     eventType,
-		MemoryID:  res.ID,
-		Title:     res.Title,
-		Bucket:    res.Bucket,
-		Timestamp: res.UpdatedAt,
-	})
+	evt := WebhookEvent{
+		Event:        eventType,
+		MemoryID:     res.ID,
+		Title:        res.Title,
+		Bucket:       res.Bucket,
+		Scope:        res.Scope,
+		Caller:       caller,
+		Deduplicated: res.Deduplicated,
+		Timestamp:    res.UpdatedAt,
+	}
+	if !created {
+		evt.BeforeTitle = res.BeforeTitle
+		evt.BeforeContent = res.BeforeContent
+	}
+	s.webhooks.Emit(evt)
 	writeJSON(w, status, res)
 }
 
@@ -459,7 +480,8 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id string) {
-	deletedMem, deleted, err := s.store.DeleteMemoryReturning(r.Context(), id)
+	caller := strings.TrimSpace(r.Header.Get("X-Holt-Caller"))
+	deletedMem, deleted, err := s.store.DeleteMemoryReturning(r.Context(), id, caller)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -469,16 +491,59 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 	s.webhooks.Emit(WebhookEvent{
-		Event:     "delete",
-		MemoryID:  deletedMem.ID,
-		Title:     deletedMem.Title,
-		Bucket:    deletedMem.Bucket,
-		Timestamp: store.UTCNowISO(),
+		Event:         "delete",
+		MemoryID:      deletedMem.ID,
+		Title:         deletedMem.Title,
+		Bucket:        deletedMem.Bucket,
+		Scope:         deletedMem.Scope,
+		Caller:        caller,
+		BeforeTitle:   deletedMem.Title,
+		BeforeContent: deletedMem.Content,
+		Timestamp:     store.UTCNowISO(),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted": true,
 		"id":      id,
 	})
+}
+
+func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, err := parseIntQueryParam(q.Get("limit"), 50)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer"})
+		return
+	}
+	offset, err := parseIntQueryParam(q.Get("offset"), 0)
+	if err != nil || offset < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset must be a non-negative integer"})
+		return
+	}
+
+	var eventTypes []string
+	for _, raw := range q["event_type"] {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				eventTypes = append(eventTypes, trimmed)
+			}
+		}
+	}
+
+	res, err := s.store.QueryAuditLog(r.Context(), store.AuditQueryParams{
+		Caller:     q.Get("caller"),
+		EventTypes: eventTypes,
+		MemoryID:   q.Get("memory_id"),
+		Bucket:     q.Get("bucket"),
+		Since:      q.Get("since"),
+		Until:      q.Get("until"),
+		Limit:      limit,
+		Offset:     offset,
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {

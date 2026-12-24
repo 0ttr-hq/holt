@@ -195,7 +195,7 @@ func TestProtocolMethodsAndErrors(t *testing.T) {
 		t.Fatalf("ping failed: %+v", pingResp)
 	}
 
-	// tools/list exposes all 5 tools.
+	// tools/list exposes all 6 tools.
 	listResp := env.rpc(srv, "tools/list", nil, 3)
 	if listResp == nil || listResp.Error != nil {
 		t.Fatalf("tools/list failed: %+v", listResp)
@@ -207,6 +207,7 @@ func TestProtocolMethodsAndErrors(t *testing.T) {
 		"memory_index":  false,
 		"memory_fetch":  false,
 		"memory_add":    false,
+		"memory_audit":  false,
 	}
 	for _, tool := range tools {
 		if _, ok := wantNames[tool.Name]; !ok {
@@ -638,8 +639,8 @@ func TestServeLoopAndLargePayload(t *testing.T) {
 		t.Fatalf("unexpected reply 2: %+v", r2)
 	}
 	tools := r3["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(tools))
 	}
 	r4Res := r4["result"].(map[string]any)
 	if isToolError(r4Res) {
@@ -711,5 +712,64 @@ func TestMemoryAddWithTTL(t *testing.T) {
 	maxExpected := after.Add(ttlSeconds * time.Second)
 	if parsed.Before(minExpected) || parsed.After(maxExpected) {
 		t.Fatalf("expires_at %s outside expected range [%s, %s]", parsed, minExpected, maxExpected)
+	}
+}
+
+func TestMemoryAuditTool(t *testing.T) {
+	env := newMCPTestEnv(t)
+
+	// Read-only server (AllowWrite: false) must still allow memory_audit.
+	roSrv := env.newServer(func(c *Config) {
+		c.AllowWrite = false
+		c.Harness = "audit-reader"
+	})
+
+	env.seed(store.UpsertInput{
+		ID:      "mcp-aud-1",
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Audit target",
+		Content: "Important operational fact.",
+		Caller:  "hermes",
+	})
+	env.seed(store.UpsertInput{
+		ID:      "mcp-aud-2",
+		Bucket:  "personal",
+		Scope:   "notes",
+		Title:   "Personal note",
+		Content: "Private details.",
+		Caller:  "athena",
+	})
+
+	// Query filtered by bucket and caller.
+	res := env.callTool(roSrv, "memory_audit", map[string]any{
+		"bucket":     "team",
+		"caller":     "hermes",
+		"event_type": "create",
+		"memory_id":  "mcp-aud-1",
+		"limit":      10,
+		"offset":     0,
+	})
+	if isToolError(res) {
+		t.Fatalf("memory_audit failed: %s", resultText(t, res))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, res)), &payload); err != nil {
+		t.Fatalf("decode memory_audit payload: %v", err)
+	}
+	if payload["total"] != float64(1) || payload["count"] != float64(1) {
+		t.Fatalf("unexpected memory_audit payload: %+v", payload)
+	}
+	entry := payload["entries"].([]any)[0].(map[string]any)
+	if entry["memory_id"] != "mcp-aud-1" || entry["caller"] != "hermes" || entry["event_type"] != "create" {
+		t.Fatalf("unexpected audit entry: %+v", entry)
+	}
+
+	// Invalid limit and offset -> isError.
+	if !isToolError(env.callTool(roSrv, "memory_audit", map[string]any{"limit": 501})) {
+		t.Fatalf("expected isError for limit=501")
+	}
+	if !isToolError(env.callTool(roSrv, "memory_audit", map[string]any{"offset": -1})) {
+		t.Fatalf("expected isError for offset=-1")
 	}
 }

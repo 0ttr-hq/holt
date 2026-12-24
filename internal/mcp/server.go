@@ -260,6 +260,47 @@ func Tools() []Tool {
 				"required": []string{"bucket", "title", "content"},
 			},
 		},
+		{
+			Name:        "memory_audit",
+			Description: "Query the memory audit trail (reads, writes, deletes, merges). Read-only.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"caller": map[string]any{
+						"type":        "string",
+						"description": "Filter by caller/agent identifier",
+					},
+					"event_type": map[string]any{
+						"type":        "string",
+						"description": "Filter by event type (comma-separated for multiple)",
+					},
+					"memory_id": map[string]any{
+						"type":        "string",
+						"description": "Filter by specific memory ID",
+					},
+					"bucket": bucketProp,
+					"since": map[string]any{
+						"type":        "string",
+						"description": "RFC3339 timestamp lower bound",
+					},
+					"until": map[string]any{
+						"type":        "string",
+						"description": "RFC3339 timestamp upper bound",
+					},
+					"limit": map[string]any{
+						"type":    "integer",
+						"minimum": 1,
+						"maximum": 500,
+						"default": 50,
+					},
+					"offset": map[string]any{
+						"type":    "integer",
+						"minimum": 0,
+						"default": 0,
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -449,6 +490,8 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		payload, err, rpcErr = s.callMemoryFetch(ctx, rawArgs)
 	case "memory_add":
 		payload, err, rpcErr = s.callMemoryAdd(ctx, rawArgs)
+	case "memory_audit":
+		payload, err, rpcErr = s.callMemoryAudit(ctx, rawArgs)
 	default:
 		return errorResponse(id, codeInvalidParams, "unknown tool: "+params.Name)
 	}
@@ -664,6 +707,61 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		body["expires_at"] = ea
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
+	return res, err, nil
+}
+
+type auditArgs struct {
+	Caller    string `json:"caller"`
+	EventType string `json:"event_type"`
+	MemoryID  string `json:"memory_id"`
+	Bucket    string `json:"bucket"`
+	Since     string `json:"since"`
+	Until     string `json:"until"`
+	Limit     *int   `json:"limit"`
+	Offset    *int   `json:"offset"`
+}
+
+func (s *Server) callMemoryAudit(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
+	var args auditArgs
+	if rpcErr := decodeToolArgs(raw, &args); rpcErr != nil {
+		return nil, nil, rpcErr
+	}
+	limit := 50
+	if args.Limit != nil {
+		if *args.Limit < 1 || *args.Limit > 500 {
+			return nil, newToolError("limit must be between 1 and 500"), nil
+		}
+		limit = *args.Limit
+	}
+	offset := 0
+	if args.Offset != nil {
+		if *args.Offset < 0 {
+			return nil, newToolError("offset must be >= 0"), nil
+		}
+		offset = *args.Offset
+	}
+	q := url.Values{}
+	q.Set("limit", strconv.Itoa(limit))
+	q.Set("offset", strconv.Itoa(offset))
+	if c := strings.TrimSpace(args.Caller); c != "" {
+		q.Set("caller", c)
+	}
+	if et := strings.TrimSpace(args.EventType); et != "" {
+		q.Set("event_type", et)
+	}
+	if id := strings.TrimSpace(args.MemoryID); id != "" {
+		q.Set("memory_id", id)
+	}
+	if b := strings.TrimSpace(args.Bucket); b != "" {
+		q.Set("bucket", b)
+	}
+	if sc := strings.TrimSpace(args.Since); sc != "" {
+		q.Set("since", sc)
+	}
+	if un := strings.TrimSpace(args.Until); un != "" {
+		q.Set("until", un)
+	}
+	res, err := s.httpCall(ctx, http.MethodGet, "/audit?"+q.Encode(), nil)
 	return res, err, nil
 }
 

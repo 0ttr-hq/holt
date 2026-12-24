@@ -129,6 +129,7 @@ func TestWebhooksCreateUpdateDeleteAndPassiveDedup(t *testing.T) {
 	}
 
 	counts := map[string]int{}
+	dedupEvents := 0
 	for _, evt := range events {
 		counts[evt.Event]++
 		if evt.MemoryID != memID {
@@ -137,8 +138,19 @@ func TestWebhooksCreateUpdateDeleteAndPassiveDedup(t *testing.T) {
 		if evt.Bucket != "team" {
 			t.Fatalf("unexpected bucket %q want team", evt.Bucket)
 		}
+		if evt.Scope != "ops" {
+			t.Fatalf("unexpected scope %q want ops", evt.Scope)
+		}
 		if evt.Title == "" {
 			t.Fatalf("expected non-empty title on event %+v", evt)
+		}
+		if evt.Event == "update" || evt.Event == "delete" {
+			if evt.BeforeTitle == "" || evt.BeforeContent == "" {
+				t.Fatalf("expected before_title and before_content on %s event: %+v", evt.Event, evt)
+			}
+		}
+		if evt.Deduplicated {
+			dedupEvents++
 		}
 		if _, err := time.Parse(time.RFC3339, evt.Timestamp); err != nil {
 			t.Fatalf("expected RFC3339 timestamp, got %q: %v", evt.Timestamp, err)
@@ -146,6 +158,9 @@ func TestWebhooksCreateUpdateDeleteAndPassiveDedup(t *testing.T) {
 	}
 	if counts["create"] != 1 || counts["update"] != 2 || counts["delete"] != 1 {
 		t.Fatalf("unexpected event counts: %+v (events=%+v)", counts, events)
+	}
+	if dedupEvents != 1 {
+		t.Fatalf("expected 1 deduplicated webhook event, got %d (events=%+v)", dedupEvents, events)
 	}
 }
 

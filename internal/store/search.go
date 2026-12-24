@@ -265,7 +265,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	}
 
 	if !p.NoTrack {
-		if err := s.recordSearchAccesses(ctx, ids, qClean, p.Caller); err != nil {
+		if err := s.recordSearchAccesses(ctx, ids, qClean, p.Caller, bucket, scope, mode); err != nil {
 			return SearchResponse{}, err
 		}
 	}
@@ -648,12 +648,26 @@ func (s *Store) rankMemories(
 	return mode, total, scored, nil
 }
 
-func (s *Store) recordSearchAccesses(ctx context.Context, ids []string, query, caller string) error {
+func (s *Store) recordSearchAccesses(ctx context.Context, ids []string, query, caller, bucket, scope, mode string) error {
+	now := UTCNowISO()
+	auditEntry := AuditEntry{
+		EventType:   "search",
+		Caller:      caller,
+		Query:       query,
+		ResultIDs:   ids,
+		ResultCount: len(ids),
+		Bucket:      bucket,
+		Scope:       scope,
+		Metadata: map[string]any{
+			"mode": mode,
+		},
+		CreatedAt: now,
+	}
 	if len(ids) == 0 {
+		s.logAudit(ctx, auditEntry)
 		return nil
 	}
 
-	now := UTCNowISO()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -671,6 +685,7 @@ func (s *Store) recordSearchAccesses(ctx context.Context, ids []string, query, c
 			return err
 		}
 	}
+	logAuditTx(ctx, tx, auditEntry)
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit search access tx: %w", err)

@@ -114,6 +114,7 @@ type UpsertInput struct {
 	Tags          []string
 	SourceHarness string
 	ExpiresAt     *string
+	Caller        string
 }
 
 // UpsertResult is returned by POST /memories.
@@ -131,6 +132,8 @@ type UpsertResult struct {
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
 	ExpiresAt       *string  `json:"expires_at"`
+	BeforeTitle     string   `json:"-"`
+	BeforeContent   string   `json:"-"`
 }
 
 // BatchResult is returned by POST /memories/batch.
@@ -293,6 +296,28 @@ func (s *Store) initSchema() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_access_log_memory_id ON access_log(memory_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_access_log_accessed_at ON access_log(accessed_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS audit_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			event_type TEXT NOT NULL,
+			memory_id TEXT NOT NULL DEFAULT '',
+			caller TEXT NOT NULL DEFAULT '',
+			query TEXT NOT NULL DEFAULT '',
+			result_ids TEXT NOT NULL DEFAULT '',
+			result_count INTEGER NOT NULL DEFAULT 0,
+			bucket TEXT NOT NULL DEFAULT '',
+			scope TEXT NOT NULL DEFAULT '',
+			before_title TEXT NOT NULL DEFAULT '',
+			before_content TEXT NOT NULL DEFAULT '',
+			after_title TEXT NOT NULL DEFAULT '',
+			after_content TEXT NOT NULL DEFAULT '',
+			metadata TEXT NOT NULL DEFAULT '{}',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_event_type ON audit_log(event_type)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_caller ON audit_log(caller)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_memory_id ON audit_log(memory_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_bucket ON audit_log(bucket)`,
 	}
 
 	for _, stmt := range ddl {
@@ -899,6 +924,42 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, err
 	}
 
+	auditCaller := strings.TrimSpace(in.Caller)
+	if auditCaller == "" {
+		auditCaller = strings.TrimSpace(in.SourceHarness)
+	}
+	auditEventType := "update"
+	beforeTitle := existingTitle
+	beforeContent := existingContent
+	if created {
+		auditEventType = "create"
+		beforeTitle = ""
+		beforeContent = ""
+	} else if deduped {
+		auditEventType = "dedup_merge"
+	}
+	auditMeta := map[string]any{
+		"tags":             finalTags,
+		"source_harness":   finalHarness,
+		"occurrence_count": occurrenceCount,
+	}
+	if deduped {
+		auditMeta["deduplicated"] = true
+	}
+	logAuditTx(ctx, tx, AuditEntry{
+		EventType:     auditEventType,
+		MemoryID:      memID,
+		Caller:        auditCaller,
+		Bucket:        in.Bucket,
+		Scope:         scopeClean,
+		BeforeTitle:   beforeTitle,
+		BeforeContent: beforeContent,
+		AfterTitle:    finalTitle,
+		AfterContent:  finalContent,
+		Metadata:      auditMeta,
+		CreatedAt:     now,
+	})
+
 	if err := tx.Commit(); err != nil {
 		return UpsertResult{}, false, fmt.Errorf("commit upsert tx: %w", err)
 	}
@@ -919,6 +980,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
 		ExpiresAt:       expiresAtOut,
+		BeforeTitle:     beforeTitle,
+		BeforeContent:   beforeContent,
 	}, created, nil
 }
 
@@ -981,6 +1044,14 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string, opts ...ReadOp
 	if err := logAccessTx(ctx, tx, memID, "get", "", caller, now); err != nil {
 		return Memory{}, err
 	}
+	logAuditTx(ctx, tx, AuditEntry{
+		EventType: "get",
+		MemoryID:  memID,
+		Caller:    caller,
+		Bucket:    mem.Bucket,
+		Scope:     mem.Scope,
+		CreatedAt: now,
+	})
 
 	if err := tx.Commit(); err != nil {
 		return Memory{}, fmt.Errorf("commit get tx: %w", err)
@@ -1088,6 +1159,34 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 		memories = append(memories, mem)
 	}
 
+	returnedIDs := make([]string, 0, len(memories))
+	batchBucket := ""
+	mixedBuckets := false
+	for _, m := range memories {
+		returnedIDs = append(returnedIDs, m.ID)
+		if !mixedBuckets {
+			if batchBucket == "" {
+				batchBucket = m.Bucket
+			} else if batchBucket != m.Bucket {
+				batchBucket = ""
+				mixedBuckets = true
+			}
+		}
+	}
+	var batchMeta map[string]any
+	if len(missing) > 0 {
+		batchMeta = map[string]any{"missing": missing}
+	}
+	logAuditTx(ctx, tx, AuditEntry{
+		EventType:   "batch_get",
+		Caller:      caller,
+		ResultIDs:   returnedIDs,
+		ResultCount: len(returnedIDs),
+		Bucket:      batchBucket,
+		Metadata:    batchMeta,
+		CreatedAt:   now,
+	})
+
 	if err := tx.Commit(); err != nil {
 		return BatchResult{}, fmt.Errorf("commit batch get tx: %w", err)
 	}
@@ -1106,10 +1205,14 @@ func (s *Store) DeleteMemory(ctx context.Context, id string) (bool, error) {
 }
 
 // DeleteMemoryReturning deletes a memory and returns its metadata before deletion.
-func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, bool, error) {
+func (s *Store) DeleteMemoryReturning(ctx context.Context, id string, caller ...string) (Memory, bool, error) {
 	memID := strings.TrimSpace(id)
 	if memID == "" {
 		return Memory{}, false, nil
+	}
+	var deleteCaller string
+	if len(caller) > 0 {
+		deleteCaller = strings.TrimSpace(caller[0])
 	}
 
 	s.mu.Lock()
@@ -1141,6 +1244,21 @@ func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, b
 	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
 		return Memory{}, false, fmt.Errorf("delete fts row: %w", err)
 	}
+
+	logAuditTx(ctx, tx, AuditEntry{
+		EventType:     "delete",
+		MemoryID:      memID,
+		Caller:        deleteCaller,
+		Bucket:        mem.Bucket,
+		Scope:         mem.Scope,
+		BeforeTitle:   mem.Title,
+		BeforeContent: mem.Content,
+		Metadata: map[string]any{
+			"tags":           mem.Tags,
+			"source_harness": mem.SourceHarness,
+		},
+		CreatedAt: UTCNowISO(),
+	})
 
 	if err := tx.Commit(); err != nil {
 		return Memory{}, false, fmt.Errorf("commit delete tx: %w", err)
@@ -1347,6 +1465,24 @@ func (s *Store) UpdateMemoryConsolidated(
 	); err != nil {
 		return Memory{}, fmt.Errorf("insert fts row: %w", err)
 	}
+
+	logAuditTx(ctx, tx, AuditEntry{
+		EventType:     "distill_update",
+		MemoryID:      memID,
+		Caller:        "distill",
+		Bucket:        mem.Bucket,
+		Scope:         mem.Scope,
+		BeforeTitle:   mem.Title,
+		BeforeContent: mem.Content,
+		AfterTitle:    titleClean,
+		AfterContent:  contentClean,
+		Metadata: map[string]any{
+			"tags":             tagsClean,
+			"occurrence_count": occurrenceCount,
+			"access_count":     accessCount,
+		},
+		CreatedAt: now,
+	})
 
 	if err := tx.Commit(); err != nil {
 		return Memory{}, fmt.Errorf("commit consolidated update tx: %w", err)

@@ -19,11 +19,16 @@ const (
 
 // WebhookEvent is the JSON payload POSTed on memory create, update, and delete.
 type WebhookEvent struct {
-	Event     string `json:"event"`
-	MemoryID  string `json:"memory_id"`
-	Title     string `json:"title"`
-	Bucket    string `json:"bucket"`
-	Timestamp string `json:"timestamp"`
+	Event         string `json:"event"`
+	MemoryID      string `json:"memory_id"`
+	Title         string `json:"title"`
+	Bucket        string `json:"bucket"`
+	Scope         string `json:"scope,omitempty"`
+	Caller        string `json:"caller,omitempty"`
+	BeforeTitle   string `json:"before_title,omitempty"`
+	BeforeContent string `json:"before_content,omitempty"`
+	Deduplicated  bool   `json:"deduplicated,omitempty"`
+	Timestamp     string `json:"timestamp"`
 }
 
 // webhookDispatcher delivers webhook events asynchronously without blocking API responses.
