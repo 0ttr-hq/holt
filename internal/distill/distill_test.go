@@ -48,7 +48,7 @@ func TestNormalizeOllamaURLAndExtractJSON(t *testing.T) {
 			t.Fatalf("NormalizeOllamaBaseURL(%q) = %q, want %q", tc.in, got, tc.base)
 		}
 	}
-	if got := EmbedEndpointFromURL("http://vanservium:11434"); got != "http://vanservium:11434/api/embed" {
+	if got := EmbedEndpointFromURL("http://ollama.local:11434"); got != "http://ollama.local:11434/api/embed" {
 		t.Fatalf("unexpected embed endpoint: %q", got)
 	}
 

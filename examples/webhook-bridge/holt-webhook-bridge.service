@@ -1,5 +1,5 @@
 [Unit]
-Description=Holt webhook to Fluxer #memory-log bridge
+Description=Holt webhook to Fluxer bridge
 After=network-online.target
 Wants=network-online.target
 
@@ -11,8 +11,8 @@ Type=simple
 EnvironmentFile=%h/.config/holt-webhook-bridge/env
 Environment=BRIDGE_HOST=127.0.0.1
 Environment=BRIDGE_PORT=8793
-Environment=FLUXER_URL=https://chat.0ttr.com
-Environment=FLUXER_CHANNEL_ID=1585215265359003648
+Environment=FLUXER_URL=https://chat.example.com
+Environment=FLUXER_CHANNEL_ID=replace-with-your-channel-id
 ExecStart=%h/.local/bin/holt-webhook-bridge
 Restart=on-failure
 RestartSec=5

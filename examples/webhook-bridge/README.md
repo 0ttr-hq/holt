@@ -1,8 +1,8 @@
-# Holt Webhook → Fluxer `#memory-log` Bridge
+# Holt Webhook to Fluxer Bridge
 
 Lightweight, single-file Go HTTP server (standard library only) that receives
-Holt `--webhook-url` events and posts formatted messages to Fluxer channel
-`#memory-log` (`1585215265359003648`) on `https://chat.0ttr.com`.
+Holt `--webhook-url` events and posts formatted messages to a Fluxer
+(Discord-compatible) chat channel.
 
 ## Files
 
@@ -10,7 +10,7 @@ Holt `--webhook-url` events and posts formatted messages to Fluxer channel
 | --- | --- |
 | [`webhook_bridge.go`](webhook_bridge.go) | Standalone HTTP bridge server (Go stdlib only) |
 | [`webhook_bridge_test.go`](webhook_bridge_test.go) | Unit and integration tests using `httptest` |
-| [`holt-webhook-bridge.service`](holt-webhook-bridge.service) | `systemd --user` service unit for `vanservium` |
+| [`holt-webhook-bridge.service`](holt-webhook-bridge.service) | `systemd --user` service unit |
 
 ## Message Format
 
@@ -43,7 +43,7 @@ ID: `abc123def456` · 2026-12-23T09:16:18Z
 Messages are posted to:
 
 ```text
-POST https://chat.0ttr.com/api/v1/channels/1585215265359003648/messages
+POST https://chat.example.com/api/v1/channels/<FLUXER_CHANNEL_ID>/messages
 Authorization: Bearer <FLUXER_BOT_TOKEN>
 Content-Type: application/json
 ```
@@ -58,11 +58,11 @@ CLI flags override environment variables:
 | --- | --- | --- |
 | `--host` | `BRIDGE_HOST` | `127.0.0.1` |
 | `--port` | `BRIDGE_PORT` | `8793` |
-| `--fluxer-url` | `FLUXER_URL` | `https://chat.0ttr.com` |
-| `--channel-id` | `FLUXER_CHANNEL_ID` | `1585215265359003648` |
+| `--fluxer-url` | `FLUXER_URL` | *(required)* |
+| `--channel-id` | `FLUXER_CHANNEL_ID` | *(required)* |
 | `--timeout` | `FLUXER_TIMEOUT` | `10` (seconds) |
-| — | `FLUXER_BOT_TOKEN` | *(required, or use file below)* |
-| — | `FLUXER_BOT_TOKEN_FILE` | *(optional path to token file)* |
+| *(none)* | `FLUXER_BOT_TOKEN` | *(required, or use file below)* |
+| *(none)* | `FLUXER_BOT_TOKEN_FILE` | *(optional path to token file)* |
 
 ## Endpoints
 
@@ -75,7 +75,7 @@ Returns `400` for malformed JSON or unsupported events, `405` for wrong HTTP
 methods, `413` for payloads larger than 1 MiB, and `502` if Fluxer rejects or
 fails the upstream request (the bot token is never included in responses or logs).
 
-## Setup on `vanservium` (systemd user service)
+## Setup (systemd user service)
 
 ### 1. Build and install the binary
 
@@ -96,9 +96,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
 
 ### 2. Store the Fluxer bot token
 
-Ensure the bot has permission to post messages to `#memory-log`
-(`1585215265359003648`), then create the environment file with strict
-permissions:
+Ensure the bot has permission to post messages to your target channel, then
+create the environment file with strict permissions:
 
 ```bash
 mkdir -p ~/.config/holt-webhook-bridge
@@ -111,6 +110,9 @@ chmod 600 ~/.config/holt-webhook-bridge/env
 
 ### 3. Install and start the systemd user unit
 
+Update `FLUXER_URL` and `FLUXER_CHANNEL_ID` in `holt-webhook-bridge.service` to
+match your server and target channel, then install and start the unit:
+
 ```bash
 mkdir -p ~/.config/systemd/user
 cp examples/webhook-bridge/holt-webhook-bridge.service ~/.config/systemd/user/
@@ -118,7 +120,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now holt-webhook-bridge
 ```
 
-To keep the user service running across logouts/reboots on `vanservium`:
+To keep the user service running across logouts and reboots:
 
 ```bash
 loginctl enable-linger "$USER"

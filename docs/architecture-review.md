@@ -19,7 +19,7 @@ Holt is a single static Go binary (~8K LOC) with:
 - **Learning**: LoRA QLoRA training from access patterns, GGUF export,
   deploy to local inference or Together/Fireworks
 - **MCP**: Built-in JSON-RPC 2.0 stdio server (5 tools)
-- **TTL**: Per-memory expiry with automatic cleanup (just merged)
+- **TTL**: Per-memory expiry with automatic cleanup
 - **Deployment**: Single binary, single SQLite file, $0 on local hardware
 
 ## Hindsight Architecture (from the paper)
@@ -152,7 +152,7 @@ per-ingest LLM calls -- they'd break the $0-local-GPU cost model.
 - FTS5 with BM25 ranking (already done)
 - JSON storage for embeddings (already done)
 - WAL mode for concurrent reads (already done)
-- TTL/expiry with periodic cleanup (just merged)
+- TTL/expiry with periodic cleanup
 - Access logging and analytics (already done)
 - Triggers for cascading updates
 
@@ -175,13 +175,12 @@ Based on the evidence above, not on hype.
 
 ### v1.1 (next release, low-effort wins)
 
-1. **PATCH /memories/{id}**: Partial updates (code exists in closed PR #7,
-   needs rebase). Straightforward, well-tested.
-2. **Bulk operations**: POST/DELETE /memories/bulk (code exists in closed
-   PR #8, needs rebase). Needed for migrations and batch tooling.
-3. **Namespace filtering**: Add a namespace column for multi-tenant isolation
-   within the same SQLite database. Clean separation from the namespace+
-   importance PR (#10) that bundled unrelated features.
+1. **PATCH /memories/{id}**: Partial updates for modifying individual fields
+   without resending full memory payloads.
+2. **Bulk operations**: `POST /memories/bulk` and `DELETE /memories/bulk`
+   for migrations and batch tooling.
+3. **Namespace filtering**: Add a `namespace` column for multi-tenant
+   isolation within the same SQLite database.
 
 ### v1.2 (retrieval quality, medium effort)
 

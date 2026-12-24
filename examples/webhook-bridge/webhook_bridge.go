@@ -30,8 +30,8 @@ import (
 const (
 	defaultHost      = "127.0.0.1"
 	defaultPort      = 8793
-	defaultFluxerURL = "https://chat.0ttr.com"
-	defaultChannelID = "1585215265359003648"
+	defaultFluxerURL = ""
+	defaultChannelID = ""
 	defaultTimeout   = 10 * time.Second
 
 	maxRequestBodyBytes  int64 = 1 << 20 // 1 MiB

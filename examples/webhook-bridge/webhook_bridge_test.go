@@ -117,12 +117,14 @@ func TestFormatEventTruncatesLongTitle(t *testing.T) {
 	}
 }
 
+const testChannelID = "123456789012345678"
+
 func TestBuildMessagesURL(t *testing.T) {
-	got, err := buildMessagesURL("https://chat.0ttr.com/", "1585215265359003648")
+	got, err := buildMessagesURL("https://chat.example.com/", testChannelID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := "https://chat.0ttr.com/api/v1/channels/1585215265359003648/messages"
+	want := "https://chat.example.com/api/v1/channels/" + testChannelID + "/messages"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -132,10 +134,10 @@ func TestBuildMessagesURL(t *testing.T) {
 		ch  string
 	}{
 		{"", "123"},
-		{"ftp://chat.0ttr.com", "123"},
-		{"chat.0ttr.com", "123"},
-		{"https://chat.0ttr.com", ""},
-		{"https://chat.0ttr.com", "../admin"},
+		{"ftp://chat.example.com", "123"},
+		{"chat.example.com", "123"},
+		{"https://chat.example.com", ""},
+		{"https://chat.example.com", "../admin"},
 	} {
 		if _, err := buildMessagesURL(bad.url, bad.ch); err == nil {
 			t.Errorf("expected error for url=%q channel=%q", bad.url, bad.ch)
@@ -167,11 +169,11 @@ func TestServerForwardsWebhookToFluxer(t *testing.T) {
 	}))
 	defer fluxerStub.Close()
 
-	client, err := NewFluxerClient(fluxerStub.URL, defaultChannelID, "secret-token", 5*time.Second)
+	client, err := NewFluxerClient(fluxerStub.URL, testChannelID, "secret-token", 5*time.Second)
 	if err != nil {
 		t.Fatalf("NewFluxerClient: %v", err)
 	}
-	srv := NewServer(client, defaultChannelID, nil)
+	srv := NewServer(client, testChannelID, nil)
 
 	body := `{"event":"create","memory_id":"m1","title":"Hello world","bucket":"team","timestamp":"2026-12-23T09:16:18Z"}`
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
@@ -186,7 +188,7 @@ func TestServerForwardsWebhookToFluxer(t *testing.T) {
 	if gotMethod != http.MethodPost {
 		t.Fatalf("expected POST to fluxer, got %s", gotMethod)
 	}
-	wantPath := "/api/v1/channels/" + defaultChannelID + "/messages"
+	wantPath := "/api/v1/channels/" + testChannelID + "/messages"
 	if gotPath != wantPath {
 		t.Fatalf("expected path %q, got %q", wantPath, gotPath)
 	}
@@ -209,11 +211,11 @@ func TestServerRootEndpointAcceptsPost(t *testing.T) {
 	}))
 	defer fluxerStub.Close()
 
-	client, err := NewFluxerClient(fluxerStub.URL, defaultChannelID, "tok", 5*time.Second)
+	client, err := NewFluxerClient(fluxerStub.URL, testChannelID, "tok", 5*time.Second)
 	if err != nil {
 		t.Fatalf("NewFluxerClient: %v", err)
 	}
-	srv := NewServer(client, defaultChannelID, nil)
+	srv := NewServer(client, testChannelID, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"event":"delete","memory_id":"m9"}`))
 	rec := httptest.NewRecorder()
@@ -235,13 +237,13 @@ func TestServerFluxerFailureReturns502WithoutLeakingToken(t *testing.T) {
 	}))
 	defer fluxerStub.Close()
 
-	client, err := NewFluxerClient(fluxerStub.URL, defaultChannelID, secret, 5*time.Second)
+	client, err := NewFluxerClient(fluxerStub.URL, testChannelID, secret, 5*time.Second)
 	if err != nil {
 		t.Fatalf("NewFluxerClient: %v", err)
 	}
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-	srv := NewServer(client, defaultChannelID, logger)
+	srv := NewServer(client, testChannelID, logger)
 
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(`{"event":"update","memory_id":"m2","title":"t"}`))
 	rec := httptest.NewRecorder()
@@ -259,11 +261,11 @@ func TestServerFluxerFailureReturns502WithoutLeakingToken(t *testing.T) {
 }
 
 func TestServerRoutesAndValidation(t *testing.T) {
-	client, err := NewFluxerClient("http://127.0.0.1:1", defaultChannelID, "tok", 5*time.Second)
+	client, err := NewFluxerClient("http://127.0.0.1:1", testChannelID, "tok", 5*time.Second)
 	if err != nil {
 		t.Fatalf("NewFluxerClient: %v", err)
 	}
-	srv := NewServer(client, defaultChannelID, nil)
+	srv := NewServer(client, testChannelID, nil)
 
 	tests := []struct {
 		name   string
