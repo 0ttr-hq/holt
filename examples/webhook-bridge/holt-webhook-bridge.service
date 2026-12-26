@@ -1,0 +1,23 @@
+[Unit]
+Description=Holt webhook to chat bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Build the standalone static binary with:
+#   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/holt-webhook-bridge ./examples/webhook-bridge
+# EnvironmentFile holds CHAT_BOT_TOKEN; mode 600, never commit to git.
+EnvironmentFile=%h/.config/holt-webhook-bridge/env
+Environment=BRIDGE_HOST=127.0.0.1
+Environment=BRIDGE_PORT=8793
+Environment=CHAT_URL=https://chat.example.com
+Environment=CHAT_CHANNEL_ID=123456789012345678
+ExecStart=%h/.local/bin/holt-webhook-bridge
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

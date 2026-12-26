@@ -1,0 +1,716 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0ttr-hq/holt/internal/api"
+	"github.com/0ttr-hq/holt/internal/store"
+)
+
+const testToken = "test-mcp-token-98765"
+
+type mcpTestEnv struct {
+	t      *testing.T
+	store  *store.Store
+	apiSrv *httptest.Server
+}
+
+func newMCPTestEnv(t *testing.T) *mcpTestEnv {
+	t.Helper()
+
+	st, err := store.Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	apiSrv := httptest.NewServer(api.NewServer(st, testToken, nil))
+	t.Cleanup(func() {
+		apiSrv.Close()
+		_ = st.Close()
+	})
+	return &mcpTestEnv{
+		t:      t,
+		store:  st,
+		apiSrv: apiSrv,
+	}
+}
+
+func (e *mcpTestEnv) newServer(opts ...func(*Config)) *Server {
+	cfg := Config{
+		BaseURL: e.apiSrv.URL,
+		Token:   testToken,
+		Harness: "test-harness",
+	}
+	for _, fn := range opts {
+		fn(&cfg)
+	}
+	return NewServer(cfg)
+}
+
+func (e *mcpTestEnv) seed(in store.UpsertInput) store.UpsertResult {
+	e.t.Helper()
+	res, _, err := e.store.UpsertMemory(context.Background(), in)
+	if err != nil {
+		e.t.Fatalf("seed UpsertMemory: %v", err)
+	}
+	return res
+}
+
+func (e *mcpTestEnv) rpc(srv *Server, method string, params any, id any) *Response {
+	e.t.Helper()
+	msg := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+	}
+	if id != nil {
+		msg["id"] = id
+	}
+	if params != nil {
+		msg["params"] = params
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		e.t.Fatalf("marshal rpc: %v", err)
+	}
+	return srv.HandleLine(context.Background(), raw)
+}
+
+func (e *mcpTestEnv) callTool(srv *Server, name string, args map[string]any) map[string]any {
+	e.t.Helper()
+	resp := e.rpc(srv, "tools/call", map[string]any{
+		"name":      name,
+		"arguments": args,
+	}, 1)
+	if resp == nil {
+		e.t.Fatalf("expected response for tool %s, got nil", name)
+	}
+	if resp.Error != nil {
+		e.t.Fatalf("unexpected protocol error for tool %s: %+v", name, resp.Error)
+	}
+	return resp.Result.(map[string]any)
+}
+
+func resultText(t *testing.T, result map[string]any) string {
+	t.Helper()
+	switch content := result["content"].(type) {
+	case []map[string]any:
+		if len(content) != 1 || content[0]["type"] != "text" {
+			t.Fatalf("unexpected content shape: %+v", result)
+		}
+		return content[0]["text"].(string)
+	case []any:
+		if len(content) != 1 {
+			t.Fatalf("unexpected content shape: %+v", result)
+		}
+		item, ok := content[0].(map[string]any)
+		if !ok || item["type"] != "text" {
+			t.Fatalf("unexpected content shape: %+v", result)
+		}
+		return item["text"].(string)
+	default:
+		t.Fatalf("unexpected content type %T: %+v", result["content"], result)
+		return ""
+	}
+}
+
+func isToolError(result map[string]any) bool {
+	v, ok := result["isError"].(bool)
+	return ok && v
+}
+
+func TestConfigFromEnvPrecedence(t *testing.T) {
+	keys := []string{
+		"MEMORY_SERVICE_URL", "HOLT_URL",
+		"MEMORY_SERVICE_TOKEN", "HOLT_TOKEN",
+		"MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE",
+		"MEMORY_MCP_ALLOW_WRITE",
+		"MEMORY_MCP_HARNESS", "HOLT_CALLER",
+	}
+	for _, k := range keys {
+		t.Setenv(k, "")
+	}
+
+	// Defaults when empty.
+	cfg := ConfigFromEnv()
+	if cfg.BaseURL != DefaultURL || cfg.Token != "" || cfg.TokenFile != "" || cfg.AllowWrite || cfg.Harness != DefaultHarness {
+		t.Fatalf("unexpected default config: %+v", cfg)
+	}
+
+	// Fallback HOLT_* env vars.
+	t.Setenv("HOLT_URL", "http://127.0.0.1:9001")
+	t.Setenv("HOLT_TOKEN", "fallback-tok")
+	t.Setenv("HOLT_TOKEN_FILE", "/tmp/fallback.tok")
+	t.Setenv("HOLT_CALLER", "fallback-caller")
+	cfg = ConfigFromEnv()
+	if cfg.BaseURL != "http://127.0.0.1:9001" || cfg.Token != "fallback-tok" || cfg.TokenFile != "/tmp/fallback.tok" || cfg.Harness != "fallback-caller" {
+		t.Fatalf("unexpected fallback config: %+v", cfg)
+	}
+
+	// Primary MEMORY_SERVICE_* / MEMORY_MCP_* override fallbacks.
+	t.Setenv("MEMORY_SERVICE_URL", "http://127.0.0.1:9002")
+	t.Setenv("MEMORY_SERVICE_TOKEN", "primary-tok")
+	t.Setenv("MEMORY_SERVICE_TOKEN_FILE", "/tmp/primary.tok")
+	t.Setenv("MEMORY_MCP_ALLOW_WRITE", "1")
+	t.Setenv("MEMORY_MCP_HARNESS", "primary-caller")
+	cfg = ConfigFromEnv()
+	if cfg.BaseURL != "http://127.0.0.1:9002" || cfg.Token != "primary-tok" || cfg.TokenFile != "/tmp/primary.tok" || !cfg.AllowWrite || cfg.Harness != "primary-caller" {
+		t.Fatalf("unexpected primary config: %+v", cfg)
+	}
+}
+
+func TestProtocolMethodsAndErrors(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer()
+
+	// initialize
+	initResp := env.rpc(srv, "initialize", map[string]any{}, 1)
+	if initResp == nil || initResp.Error != nil {
+		t.Fatalf("initialize failed: %+v", initResp)
+	}
+	initResult := initResp.Result.(map[string]any)
+	if initResult["protocolVersion"] != ProtocolVersion {
+		t.Fatalf("protocolVersion=%v want %s", initResult["protocolVersion"], ProtocolVersion)
+	}
+	serverInfo := initResult["serverInfo"].(map[string]any)
+	if serverInfo["name"] != "holt" || serverInfo["version"] != "1.0.0" {
+		t.Fatalf("unexpected serverInfo: %+v", serverInfo)
+	}
+	caps := initResult["capabilities"].(map[string]any)
+	if _, ok := caps["tools"]; !ok {
+		t.Fatalf("missing tools capability: %+v", caps)
+	}
+
+	// ping
+	pingResp := env.rpc(srv, "ping", nil, 2)
+	if pingResp == nil || pingResp.Error != nil {
+		t.Fatalf("ping failed: %+v", pingResp)
+	}
+
+	// tools/list exposes all 5 tools.
+	listResp := env.rpc(srv, "tools/list", nil, 3)
+	if listResp == nil || listResp.Error != nil {
+		t.Fatalf("tools/list failed: %+v", listResp)
+	}
+	tools := listResp.Result.(map[string]any)["tools"].([]Tool)
+	wantNames := map[string]bool{
+		"memory_search":  false,
+		"memory_list":    false,
+		"memory_index":   false,
+		"memory_fetch":   false,
+		"memory_add":     false,
+		"memory_history": false,
+	}
+	for _, tool := range tools {
+		if _, ok := wantNames[tool.Name]; !ok {
+			t.Fatalf("unexpected tool exposed: %s", tool.Name)
+		}
+		wantNames[tool.Name] = true
+		if tool.InputSchema["type"] != "object" {
+			t.Fatalf("tool %s schema must be object: %+v", tool.Name, tool.InputSchema)
+		}
+	}
+	for name, seen := range wantNames {
+		if !seen {
+			t.Fatalf("missing expected tool: %s", name)
+		}
+	}
+
+	// Notification without id is silently ignored.
+	if notifResp := env.rpc(srv, "notifications/initialized", map[string]any{}, nil); notifResp != nil {
+		t.Fatalf("expected nil response for notification, got %+v", notifResp)
+	}
+
+	// Invalid JSON -> -32700 with id: null.
+	parseResp := srv.HandleLine(context.Background(), []byte("{not-json\n"))
+	if parseResp == nil || parseResp.Error == nil || parseResp.Error.Code != -32700 {
+		t.Fatalf("expected -32700 parse error, got %+v", parseResp)
+	}
+	if string(parseResp.ID) != "null" {
+		t.Fatalf("expected id=null on parse error, got %s", string(parseResp.ID))
+	}
+
+	// Non-object JSON -> -32600.
+	arrResp := srv.HandleLine(context.Background(), []byte("[1,2,3]\n"))
+	if arrResp == nil || arrResp.Error == nil || arrResp.Error.Code != -32600 {
+		t.Fatalf("expected -32600 invalid request, got %+v", arrResp)
+	}
+
+	// Unknown method -> -32601.
+	unknownMethod := env.rpc(srv, "does/not/exist", nil, 4)
+	if unknownMethod == nil || unknownMethod.Error == nil || unknownMethod.Error.Code != -32601 {
+		t.Fatalf("expected -32601 method not found, got %+v", unknownMethod)
+	}
+
+	// Unknown tool -> -32602.
+	unknownTool := env.rpc(srv, "tools/call", map[string]any{"name": "no_such_tool"}, 5)
+	if unknownTool == nil || unknownTool.Error == nil || unknownTool.Error.Code != -32602 {
+		t.Fatalf("expected -32602 unknown tool, got %+v", unknownTool)
+	}
+
+	// Non-object arguments -> -32602.
+	badArgs := env.rpc(srv, "tools/call", map[string]any{"name": "memory_list", "arguments": "nope"}, 6)
+	if badArgs == nil || badArgs.Error == nil || badArgs.Error.Code != -32602 {
+		t.Fatalf("expected -32602 non-object arguments, got %+v", badArgs)
+	}
+
+	// Wrong-typed arguments -> -32602.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"memory_search", map[string]any{"query": "hi", "limit": "ten"}},
+		{"memory_fetch", map[string]any{"ids": "not-an-array"}},
+		{"memory_add", map[string]any{"bucket": "team", "title": "T", "content": "C", "tags": "bad"}},
+		{"memory_index", map[string]any{"offset": "zero"}},
+	} {
+		resp := env.rpc(srv, "tools/call", map[string]any{"name": tc.name, "arguments": tc.args}, 7)
+		if resp == nil || resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("expected -32602 for %s bad arg types, got %+v", tc.name, resp)
+		}
+	}
+
+	// Missing params -> -32602.
+	noParams := env.rpc(srv, "tools/call", nil, 8)
+	if noParams == nil || noParams.Error == nil || noParams.Error.Code != -32602 {
+		t.Fatalf("expected -32602 missing params, got %+v", noParams)
+	}
+}
+
+func TestSearchListIndexFetchTools(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer(func(c *Config) {
+		c.Harness = "claude-mcp"
+	})
+
+	longContent := strings.Repeat("Zebrafish gateway listens on port 9911. ", 8)
+	env.seed(store.UpsertInput{
+		ID: "mem-1", Bucket: "team", Scope: "infra",
+		Title: "Zebrafish gateway", Content: longContent,
+		Tags: []string{"gateway", "ports"}, SourceHarness: "seed",
+	})
+	env.seed(store.UpsertInput{
+		ID: "mem-2", Bucket: "team", Scope: "infra",
+		Title: "Backup schedule", Content: "Nightly snapshot backups run at 02:00 UTC.",
+		Tags: []string{"backup", "ops"}, SourceHarness: "seed",
+	})
+	env.seed(store.UpsertInput{
+		ID: "mem-3", Bucket: "personal", Scope: "notes",
+		Title: "Personal shortcut", Content: "Use ctrl-p for quick open.",
+		Tags: []string{"editor"}, SourceHarness: "seed",
+	})
+
+	// memory_search: finds stored fact and sends X-Holt-Caller.
+	searchRes := env.callTool(srv, "memory_search", map[string]any{
+		"query":  "zebrafish gateway",
+		"bucket": "team",
+		"scope":  "infra",
+		"limit":  5,
+	})
+	if isToolError(searchRes) {
+		t.Fatalf("memory_search failed: %s", resultText(t, searchRes))
+	}
+	var searchPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, searchRes)), &searchPayload); err != nil {
+		t.Fatalf("decode search payload: %v", err)
+	}
+	if searchPayload["count"] != float64(1) {
+		t.Fatalf("expected 1 search hit, got %+v", searchPayload)
+	}
+
+	// Verify X-Holt-Caller was recorded in analytics access_log.
+	analytics, err := env.store.Analytics(context.Background(), store.AnalyticsParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("Analytics: %v", err)
+	}
+	foundCaller := false
+	for _, entry := range analytics.RecentAccesses {
+		if entry.MemoryID == "mem-1" && entry.Action == "search" && entry.Caller == "claude-mcp" {
+			foundCaller = true
+			break
+		}
+	}
+	if !foundCaller {
+		t.Fatalf("expected X-Holt-Caller=claude-mcp in access_log, got %+v", analytics.RecentAccesses)
+	}
+
+	// memory_search: blank query -> isError.
+	blankSearch := env.callTool(srv, "memory_search", map[string]any{"query": "   "})
+	if !isToolError(blankSearch) {
+		t.Fatalf("expected isError for blank query, got %+v", blankSearch)
+	}
+
+	// memory_search: out-of-range limit -> isError.
+	badLimit := env.callTool(srv, "memory_search", map[string]any{"query": "zebrafish", "limit": 101})
+	if !isToolError(badLimit) {
+		t.Fatalf("expected isError for limit=101, got %+v", badLimit)
+	}
+
+	// memory_list: bucket and scope filter.
+	listRes := env.callTool(srv, "memory_list", map[string]any{
+		"bucket": "personal",
+		"scope":  "notes",
+		"limit":  10,
+	})
+	if isToolError(listRes) {
+		t.Fatalf("memory_list failed: %s", resultText(t, listRes))
+	}
+	var listPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, listRes)), &listPayload); err != nil {
+		t.Fatalf("decode list payload: %v", err)
+	}
+	if listPayload["count"] != float64(1) {
+		t.Fatalf("expected 1 personal item, got %+v", listPayload)
+	}
+	firstList := listPayload["results"].([]any)[0].(map[string]any)
+	if firstList["id"] != "mem-3" {
+		t.Fatalf("expected mem-3, got %+v", firstList)
+	}
+
+	// memory_index (phase 1): lightweight summaries without content, filtered by tag + pagination.
+	idxRes := env.callTool(srv, "memory_index", map[string]any{
+		"bucket": "team",
+		"tag":    "gateway",
+		"limit":  10,
+		"offset": 0,
+	})
+	if isToolError(idxRes) {
+		t.Fatalf("memory_index failed: %s", resultText(t, idxRes))
+	}
+	var idxPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, idxRes)), &idxPayload); err != nil {
+		t.Fatalf("decode index payload: %v", err)
+	}
+	if idxPayload["total"] != float64(1) || idxPayload["count"] != float64(1) {
+		t.Fatalf("unexpected memory_index payload: %+v", idxPayload)
+	}
+	idxItem := idxPayload["items"].([]any)[0].(map[string]any)
+	if _, hasContent := idxItem["content"]; hasContent {
+		t.Fatalf("memory_index item must not include full content: %+v", idxItem)
+	}
+	if !strings.HasSuffix(idxItem["summary"].(string), "...") {
+		t.Fatalf("expected truncated summary, got %+v", idxItem)
+	}
+
+	// memory_index with query and pagination offset.
+	idxQuery := env.callTool(srv, "memory_index", map[string]any{
+		"query":  "snapshot",
+		"limit":  1,
+		"offset": 0,
+	})
+	if isToolError(idxQuery) {
+		t.Fatalf("memory_index with query failed: %s", resultText(t, idxQuery))
+	}
+	var idxQueryPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, idxQuery)), &idxQueryPayload); err != nil {
+		t.Fatalf("decode index query payload: %v", err)
+	}
+	if idxQueryPayload["count"] != float64(1) || idxQueryPayload["items"].([]any)[0].(map[string]any)["id"] != "mem-2" {
+		t.Fatalf("unexpected index query payload: %+v", idxQueryPayload)
+	}
+
+	// memory_index invalid offset / limit -> isError.
+	if !isToolError(env.callTool(srv, "memory_index", map[string]any{"offset": -1})) {
+		t.Fatalf("expected isError for negative offset")
+	}
+	if !isToolError(env.callTool(srv, "memory_index", map[string]any{"limit": 201})) {
+		t.Fatalf("expected isError for limit=201")
+	}
+
+	// memory_fetch (phase 2): returns full records and missing IDs.
+	fetchRes := env.callTool(srv, "memory_fetch", map[string]any{
+		"ids": []string{"mem-1", "missing-99"},
+	})
+	if isToolError(fetchRes) {
+		t.Fatalf("memory_fetch failed: %s", resultText(t, fetchRes))
+	}
+	var fetchPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, fetchRes)), &fetchPayload); err != nil {
+		t.Fatalf("decode fetch payload: %v", err)
+	}
+	if fetchPayload["count"] != float64(1) {
+		t.Fatalf("unexpected fetch payload: %+v", fetchPayload)
+	}
+	mem1 := fetchPayload["memories"].([]any)[0].(map[string]any)
+	if mem1["content"] != strings.TrimSpace(longContent) {
+		t.Fatalf("expected full content from memory_fetch")
+	}
+	missing := fetchPayload["missing"].([]any)
+	if len(missing) != 1 || missing[0] != "missing-99" {
+		t.Fatalf("unexpected missing list: %+v", missing)
+	}
+
+	// memory_fetch empty ids -> isError.
+	if !isToolError(env.callTool(srv, "memory_fetch", map[string]any{"ids": []string{}})) {
+		t.Fatalf("expected isError for empty ids")
+	}
+}
+
+func TestMemoryAddWriteGatingAndUpsert(t *testing.T) {
+	env := newMCPTestEnv(t)
+
+	// Read-only by default.
+	roSrv := env.newServer(func(c *Config) {
+		c.AllowWrite = false
+	})
+	denied := env.callTool(roSrv, "memory_add", map[string]any{
+		"bucket": "team", "title": "Denied", "content": "Should not persist",
+	})
+	if !isToolError(denied) || !strings.Contains(resultText(t, denied), "read-only") {
+		t.Fatalf("expected read-only denial, got %+v", denied)
+	}
+	count, err := env.store.Count(context.Background())
+	if err != nil || count != 0 {
+		t.Fatalf("expected 0 memories after denied write, got count=%d err=%v", count, err)
+	}
+
+	// Enabled write creates memory with default scope=global and source_harness=Harness.
+	rwSrv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+		c.Harness = "cursor-mcp"
+	})
+	added := env.callTool(rwSrv, "memory_add", map[string]any{
+		"id":      "custom-1",
+		"bucket":  "team",
+		"title":   "Runbook",
+		"content": "Restart carefully.",
+		"tags":    []string{"ops"},
+	})
+	if isToolError(added) {
+		t.Fatalf("memory_add failed: %s", resultText(t, added))
+	}
+	var created map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, added)), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+	if created["id"] != "custom-1" || created["scope"] != "global" || created["source_harness"] != "cursor-mcp" || created["occurrence_count"] != float64(1) {
+		t.Fatalf("unexpected created record: %+v", created)
+	}
+
+	// Upsert same id increments occurrence_count.
+	updatedRes := env.callTool(rwSrv, "memory_add", map[string]any{
+		"id":      "custom-1",
+		"bucket":  "team",
+		"scope":   "ops",
+		"title":   "Runbook v2",
+		"content": "Restart gracefully.",
+		"tags":    []string{"ops", "v2"},
+	})
+	if isToolError(updatedRes) {
+		t.Fatalf("memory_add update failed: %s", resultText(t, updatedRes))
+	}
+	var updated map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, updatedRes)), &updated); err != nil {
+		t.Fatalf("decode updated: %v", err)
+	}
+	if updated["occurrence_count"] != float64(2) || updated["scope"] != "ops" {
+		t.Fatalf("unexpected updated record: %+v", updated)
+	}
+}
+
+func TestAuthTokenFileAndUnreachableErrors(t *testing.T) {
+	env := newMCPTestEnv(t)
+
+	// Wrong token -> 401 isError.
+	wrongSrv := env.newServer(func(c *Config) {
+		c.Token = "wrong-token"
+	})
+	res := env.callTool(wrongSrv, "memory_search", map[string]any{"query": "test"})
+	if !isToolError(res) || !strings.Contains(resultText(t, res), "401") {
+		t.Fatalf("expected 401 isError, got %+v", res)
+	}
+
+	// Missing token -> isError.
+	noTokSrv := env.newServer(func(c *Config) {
+		c.Token = ""
+		c.TokenFile = ""
+	})
+	res = env.callTool(noTokSrv, "memory_list", map[string]any{})
+	if !isToolError(res) {
+		t.Fatalf("expected missing token isError, got %+v", res)
+	}
+
+	// Token file: valid token succeeds.
+	tokPath := filepath.Join(t.TempDir(), "holt.tok")
+	if err := os.WriteFile(tokPath, []byte(testToken+"\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	fileSrv := env.newServer(func(c *Config) {
+		c.Token = ""
+		c.TokenFile = tokPath
+	})
+	res = env.callTool(fileSrv, "memory_list", map[string]any{})
+	if isToolError(res) {
+		t.Fatalf("expected token file call to succeed, got %s", resultText(t, res))
+	}
+
+	// Token file: missing file -> isError.
+	badFileSrv := env.newServer(func(c *Config) {
+		c.Token = ""
+		c.TokenFile = filepath.Join(t.TempDir(), "does-not-exist.tok")
+	})
+	res = env.callTool(badFileSrv, "memory_list", map[string]any{})
+	if !isToolError(res) || !strings.Contains(resultText(t, res), "token file") {
+		t.Fatalf("expected unreadable token file isError, got %+v", res)
+	}
+
+	// Unreachable server -> isError.
+	closedSrv := httptest.NewServer(http.NotFoundHandler())
+	deadURL := closedSrv.URL
+	closedSrv.Close()
+
+	deadMCP := NewServer(Config{
+		BaseURL: deadURL,
+		Token:   testToken,
+		Harness: "test",
+	})
+	res = env.callTool(deadMCP, "memory_list", map[string]any{})
+	if !isToolError(res) || !strings.Contains(resultText(t, res), "unreachable") {
+		t.Fatalf("expected unreachable isError, got %+v", res)
+	}
+}
+
+func TestServeLoopAndLargePayload(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	largeContent := strings.Repeat("a", 130*1024)
+	addMsg, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "memory_add",
+			"arguments": map[string]any{
+				"bucket":  "team",
+				"title":   "Large record",
+				"content": largeContent,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal large add: %v", err)
+	}
+
+	// Omit trailing newline on final request to verify EOF handling.
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		"",
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`not valid json`,
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
+		string(addMsg),
+	}, "\n")
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d: %s", len(lines), out.String())
+	}
+
+	var r0, r1, r2, r3, r4 map[string]any
+	for i, dst := range []*map[string]any{&r0, &r1, &r2, &r3, &r4} {
+		if err := json.Unmarshal([]byte(lines[i]), dst); err != nil {
+			t.Fatalf("decode reply %d: %v", i, err)
+		}
+	}
+	if r0["id"] != float64(1) {
+		t.Fatalf("unexpected reply 0: %+v", r0)
+	}
+	if r1["error"].(map[string]any)["code"] != float64(-32700) {
+		t.Fatalf("expected -32700 on reply 1, got %+v", r1)
+	}
+	if r2["id"] != float64(2) {
+		t.Fatalf("unexpected reply 2: %+v", r2)
+	}
+	tools := r3["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(tools))
+	}
+	r4Res := r4["result"].(map[string]any)
+	if isToolError(r4Res) {
+		t.Fatalf("large memory_add failed: %+v", r4Res)
+	}
+	var addedPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, r4Res)), &addedPayload); err != nil {
+		t.Fatalf("decode large payload: %v", err)
+	}
+	if len(addedPayload["content"].(string)) != len(largeContent) {
+		t.Fatalf("content length mismatch: got %d want %d", len(addedPayload["content"].(string)), len(largeContent))
+	}
+
+	// Ensure Serve handles empty reader cleanly.
+	if err := srv.Serve(context.Background(), strings.NewReader(""), io.Discard); err != nil {
+		t.Fatalf("Serve empty reader: %v", err)
+	}
+}
+
+func TestMemoryAddWithTTL(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	// Verify ttl_seconds is exposed in memory_add schema.
+	var foundTTLSchema bool
+	for _, tool := range Tools() {
+		if tool.Name == "memory_add" {
+			props := tool.InputSchema["properties"].(map[string]any)
+			if _, ok := props["ttl_seconds"]; ok {
+				foundTTLSchema = true
+			}
+		}
+	}
+	if !foundTTLSchema {
+		t.Fatalf("expected ttl_seconds property in memory_add schema")
+	}
+
+	const ttlSeconds = 3600
+	before := time.Now().UTC().Truncate(time.Second)
+	res := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":      "team",
+		"scope":       "ops",
+		"title":       "Short-lived alert",
+		"content":     "Maintenance window active.",
+		"ttl_seconds": ttlSeconds,
+	})
+	after := time.Now().UTC().Add(time.Second)
+
+	if isToolError(res) {
+		t.Fatalf("memory_add with ttl_seconds failed: %s", resultText(t, res))
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, res)), &payload); err != nil {
+		t.Fatalf("decode memory_add response: %v", err)
+	}
+	rawExpiresAt, ok := payload["expires_at"].(string)
+	if !ok || rawExpiresAt == "" {
+		t.Fatalf("expected non-empty expires_at string, got %+v", payload["expires_at"])
+	}
+	parsed, err := time.Parse(time.RFC3339, rawExpiresAt)
+	if err != nil {
+		t.Fatalf("parse expires_at %q: %v", rawExpiresAt, err)
+	}
+
+	minExpected := before.Add(ttlSeconds * time.Second)
+	maxExpected := after.Add(ttlSeconds * time.Second)
+	if parsed.Before(minExpected) || parsed.After(maxExpected) {
+		t.Fatalf("expires_at %s outside expected range [%s, %s]", parsed, minExpected, maxExpected)
+	}
+}

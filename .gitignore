@@ -1,0 +1,9 @@
+/holt
+/dist/
+.env
+*.db
+*.db-wal
+*.db-shm
+/docs/public/
+/docs/resources/
+.hugo_build.lock
