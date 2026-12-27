@@ -69,13 +69,13 @@ func TestMakeSummary(t *testing.T) {
 		t.Fatalf("unexpected short summary: %q", short)
 	}
 
-	long := strings.Repeat("a", 200)
+	long := strings.Repeat("a", 500)
 	trunc := MakeSummary(long)
 	if !strings.HasSuffix(trunc, "...") {
 		t.Fatalf("expected ellipsis suffix, got %q", trunc)
 	}
-	if utf8.RuneCountInString(trunc) != 163 {
-		t.Fatalf("expected 163 runes (160 + ...), got %d", utf8.RuneCountInString(trunc))
+	if utf8.RuneCountInString(trunc) != 403 {
+		t.Fatalf("expected 403 runes (400 + ...), got %d", utf8.RuneCountInString(trunc))
 	}
 }
 
@@ -273,7 +273,7 @@ func TestTwoPhaseIndexBatchAndAnalytics(t *testing.T) {
 	}
 	defer st.Close()
 
-	longBody := strings.Repeat("architecture detail ", 20)
+	longBody := strings.Repeat("architecture detail ", 30)
 	_, _, err = st.UpsertMemory(ctx, UpsertInput{
 		ID:            "m1",
 		Bucket:        "team",

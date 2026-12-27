@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	summaryMaxRunes    = 160
+	summaryMaxRunes    = 400
 	recencyBlendWeight = 0.5
 )
 
