@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -137,11 +138,22 @@ func runServe(args []string, stderr io.Writer) int {
 	embedTimeout := fs.Float64("embed-timeout", envFloatOrDefault("OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama request timeout in seconds")
 	tokenFlag := fs.String("token", os.Getenv("MEMORY_SERVICE_TOKEN"), "Bearer auth token")
 	webhookURL := fs.String("webhook-url", envOrDefault("MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
+	rrfK := fs.Int("rrf-k", envIntOrDefault("HOLT_RRF_K", store.DefaultRRFK), "Reciprocal Rank Fusion smoothing constant k (must be > 0)")
+	recencyHalfLifeDays := fs.Float64("recency-half-life-days", envFloatOrDefault("HOLT_RECENCY_HALF_LIFE_DAYS", store.DefaultRecencyHalfLifeDays), "Temporal recency decay half-life in days (0 disables)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	if *rrfK <= 0 {
+		fmt.Fprintln(stderr, "holt serve error: --rrf-k / HOLT_RRF_K must be a positive integer")
+		return 2
+	}
+	if *recencyHalfLifeDays < 0 || math.IsNaN(*recencyHalfLifeDays) || math.IsInf(*recencyHalfLifeDays, 0) {
+		fmt.Fprintln(stderr, "holt serve error: --recency-half-life-days / HOLT_RECENCY_HALF_LIFE_DAYS must be a non-negative number")
 		return 2
 	}
 
@@ -163,6 +175,8 @@ func runServe(args []string, stderr io.Writer) int {
 		logger.Error("failed to open sqlite store", "db", resolvedDB, "err", err)
 		return 1
 	}
+	st.SetRRFK(*rrfK)
+	st.SetRecencyHalfLifeDays(*recencyHalfLifeDays)
 
 	handler := api.NewServer(st, token, logger, api.WithWebhookURL(*webhookURL))
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -185,6 +199,8 @@ func runServe(args []string, stderr io.Writer) int {
 			"db", resolvedDB,
 			"embeddings", strings.TrimSpace(*ollamaURL) != "",
 			"webhook", strings.TrimSpace(*webhookURL) != "",
+			"rrf_k", *rrfK,
+			"recency_half_life_days", *recencyHalfLifeDays,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

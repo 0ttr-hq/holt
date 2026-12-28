@@ -18,7 +18,7 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 | --- | --- | --- | --- | --- | --- |
 | **Deployment** | Single static Go binary (`CGO_ENABLED=0`) | Cloud SaaS by default; self-hosted needs multiple services | Server with external services (or Zep Cloud) | Full Python agent runtime and server | Embedded Go library (no server) |
 | **Storage** | Pure-Go SQLite file (`modernc.org/sqlite`, WAL mode) | Hosted API or self-hosted external vector store | External Postgres and vector services | Database backend managed by Python runtime | In-process Go structs with optional file persistence |
-| **Hybrid search** | Built-in 50/50 SQLite FTS5 BM25 + optional Ollama vectors; FTS5-only fallback | Vector-first; depends on external vector store and embeddings | Hybrid search via external service stack | Agent memory blocks and external stores | Vector similarity only (no FTS5) |
+| **Hybrid search** | Built-in SQLite FTS5 BM25 + optional Ollama vectors fused with Reciprocal Rank Fusion (RRF), optional recency weighting, and FTS5-only fallback | Vector-first; depends on external vector store and embeddings | Hybrid search via external service stack | Agent memory blocks and external stores | Vector similarity only (no FTS5) |
 | **Built-in MCP server** | Built-in `holt mcp` JSON-RPC 2.0 stdio server (5 tools) | External integration or hosted tooling | External integration | Agent runtime tooling | None |
 | **Two-phase recall** | Built-in compact index (`GET /memories/index`) + selective batch fetch | Single-stage retrieval | Session and memory retrieval | Agent-managed paging | None |
 | **Consolidation** | Built-in `holt distill` nightly dedup, merge, and prune from access patterns | Memory extraction API; no consolidation pipeline | Session summarization; no consolidation pipeline | Agent-driven memory edits; no consolidation pipeline | None |
@@ -29,7 +29,7 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 
 - **Single static binary**: compiles with `CGO_ENABLED=0` and zero CGo dependencies using `modernc.org/sqlite` (BSD-3-Clause) and the Go standard library.
 - **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, and write-gated `memory_add`.
-- **Hybrid search & passive dedup**: combines BM25 full-text ranking and cosine-similarity vector search with a 50/50 weighted score, falling back to FTS5-only when Ollama is unavailable. Inline passive deduplication merges new writes whose cosine similarity exceeds `0.92` into the existing memory and increments `occurrence_count`.
+- **Hybrid search, RRF, recency & mentions**: combines BM25 full-text ranking and cosine-similarity vector search with Reciprocal Rank Fusion (`1 / (k + rank)`, default `k = 60`), falling back to BM25-only when Ollama is unavailable. Optional exponential recency weighting (`HOLT_RECENCY_HALF_LIFE_DAYS`, disabled by default) boosts fresher memories when relevance is comparable, and deterministic `mentions` extraction (proper nouns, `@handles`, `org/repo` identifiers, capitalized multi-word names) is indexed in FTS5 and returned as `mentions` (`omitempty`). Inline passive deduplication merges new writes whose cosine similarity exceeds `0.92` into the existing memory and increments `occurrence_count`.
 - **Nightly distillation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics, condense verbose entries, resolve contradictions (keeping newer), and synthesize cross-cutting insights, plus decays stale access scores and prunes low-relevance memories.
 - **Event webhooks (`--webhook-url`)**: POSTs JSON events (`create`, `update`, `delete`) asynchronously on memory mutations.
 - **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
@@ -85,6 +85,8 @@ CLI flags override environment variables:
 | `--embed-timeout` | `OLLAMA_EMBED_TIMEOUT` | `5.0` |
 | `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
 | `--webhook-url` | `MEMORY_SERVICE_WEBHOOK_URL` | *(unset, disables webhooks)* |
+| `--rrf-k` | `HOLT_RRF_K` | `60` |
+| `--recency-half-life-days` | `HOLT_RECENCY_HALF_LIFE_DAYS` | `0` *(disabled)* |
 
 Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
 
@@ -193,8 +195,10 @@ curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&li
 | `bucket` | Optional `personal` or `team` filter |
 | `scope` | Optional scope filter |
 | `limit` | Optional integer clamped to 1..100, default 10 |
+| `rrf_k` | Optional positive integer overriding `HOLT_RRF_K` (default 60) |
+| `recency_half_life_days` | Optional non-negative float overriding `HOLT_RECENCY_HALF_LIFE_DAYS` (0 disables) |
 
-Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback. Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
+Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback, scored with Reciprocal Rank Fusion (`sum(1 / (k + rank))`) and optional exponential recency decay (`exp(-ln(2) * age_days / half_life_days)` blended at 50% when `half_life_days > 0`). Records with extracted entities include a deduplicated `mentions` JSON array (`omitempty`), indexed in FTS5 for entity-aware search. Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
 
 ### Two-phase recall
 
@@ -302,8 +306,9 @@ internal/
   distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
-  store/sqlite.go         Pure-Go SQLite store, WAL pragmas, passive dedup, CRUD
-  store/search.go         BM25 + cosine 50/50 hybrid search, FTS5 sanitizer, index
+  store/sqlite.go         Pure-Go SQLite store, WAL pragmas, migrations, passive dedup, CRUD
+  store/mentions.go       Deterministic entity mention extraction (proper nouns, @handles, org/repo)
+  store/search.go         RRF hybrid BM25 + cosine search, recency weighting, FTS5 sanitizer, index
   store/analytics.go      access_log telemetry and top candidate aggregation
   sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
   embed/ollama.go         Ollama /api/embed client with timeout and fallback

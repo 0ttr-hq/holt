@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -361,6 +362,30 @@ func parseIntQueryParam(raw string, defaultVal int) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(raw))
 }
 
+func parsePositiveIntQueryParam(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n <= 0 {
+		return 0, errors.New("must be a positive integer")
+	}
+	return n, nil
+}
+
+func parseNonNegativeFloatQueryParam(raw string) (*float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	f, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, errors.New("must be a non-negative number")
+	}
+	return &f, nil
+}
+
 func isNoTrack(r *http.Request) bool {
 	v := strings.TrimSpace(r.Header.Get("X-Holt-No-Track"))
 	return v == "1" || strings.EqualFold(v, "true")
@@ -373,14 +398,26 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be an integer"})
 		return
 	}
+	rrfK, err := parsePositiveIntQueryParam(q.Get("rrf_k"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rrf_k must be a positive integer"})
+		return
+	}
+	halfLifeDays, err := parseNonNegativeFloatQueryParam(q.Get("recency_half_life_days"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recency_half_life_days must be a non-negative number"})
+		return
+	}
 
 	res, err := s.store.Search(r.Context(), store.SearchParams{
-		Query:   q.Get("q"),
-		Bucket:  q.Get("bucket"),
-		Scope:   q.Get("scope"),
-		Limit:   limit,
-		Caller:  strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
-		NoTrack: isNoTrack(r),
+		Query:               q.Get("q"),
+		Bucket:              q.Get("bucket"),
+		Scope:               q.Get("scope"),
+		Limit:               limit,
+		Caller:              strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+		NoTrack:             isNoTrack(r),
+		RRFK:                rrfK,
+		RecencyHalfLifeDays: halfLifeDays,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -401,14 +438,26 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset must be a non-negative integer"})
 		return
 	}
+	rrfK, err := parsePositiveIntQueryParam(q.Get("rrf_k"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rrf_k must be a positive integer"})
+		return
+	}
+	halfLifeDays, err := parseNonNegativeFloatQueryParam(q.Get("recency_half_life_days"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recency_half_life_days must be a non-negative number"})
+		return
+	}
 
 	res, err := s.store.Index(r.Context(), store.IndexParams{
-		Query:  q.Get("q"),
-		Bucket: q.Get("bucket"),
-		Scope:  q.Get("scope"),
-		Tag:    q.Get("tag"),
-		Limit:  limit,
-		Offset: offset,
+		Query:               q.Get("q"),
+		Bucket:              q.Get("bucket"),
+		Scope:               q.Get("scope"),
+		Tag:                 q.Get("tag"),
+		Limit:               limit,
+		Offset:              offset,
+		RRFK:                rrfK,
+		RecencyHalfLifeDays: halfLifeDays,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)

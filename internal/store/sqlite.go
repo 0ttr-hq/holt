@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +25,7 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 3
+	SchemaVersion = 4
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
@@ -31,7 +33,40 @@ const (
 	// DefaultDedupThreshold is the cosine similarity threshold above which
 	// passive deduplication merges a new write into an existing memory.
 	DefaultDedupThreshold = 0.92
+
+	// DefaultRRFK is the default smoothing constant k for Reciprocal Rank Fusion.
+	DefaultRRFK = 60
+
+	// DefaultRecencyHalfLifeDays disables temporal recency weighting by default.
+	DefaultRecencyHalfLifeDays = 0.0
+
+	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions"
+	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions"
 )
+
+func envPositiveInt(key string, fallback int) int {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func envNonNegativeFloat(key string, fallback float64) float64 {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fallback
+	}
+	return f
+}
 
 // ErrNotFound indicates a requested memory does not exist.
 var ErrNotFound = errors.New("memory not found")
@@ -96,6 +131,7 @@ type Memory struct {
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
 	ExpiresAt       *string  `json:"expires_at"`
+	Mentions        []string `json:"mentions,omitempty"`
 }
 
 // MemoryWithEmbedding pairs a stored Memory with its parsed embedding vector.
@@ -131,6 +167,7 @@ type UpsertResult struct {
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
 	ExpiresAt       *string  `json:"expires_at"`
+	Mentions        []string `json:"mentions,omitempty"`
 }
 
 // BatchResult is returned by POST /memories/batch.
@@ -182,15 +219,18 @@ type cachedEmbedding struct {
 
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
 type Store struct {
-	db              *sql.DB
-	dbPath          string
-	embedder        embed.Embedder
-	dedupThreshold  float64
-	vecCache        map[bucketScope]map[string]cachedEmbedding
-	vecCacheByID    map[string]bucketScope
-	vecCacheVersion int64
-	vecCacheLoaded  bool
-	mu              sync.RWMutex
+	db                  *sql.DB
+	dbPath              string
+	embedder            embed.Embedder
+	dedupThreshold      float64
+	rrfK                int
+	recencyHalfLifeDays float64
+	now                 func() time.Time
+	vecCache            map[bucketScope]map[string]cachedEmbedding
+	vecCacheByID        map[string]bucketScope
+	vecCacheVersion     int64
+	vecCacheLoaded      bool
+	mu                  sync.RWMutex
 }
 
 // Open initializes a SQLite-backed memory store, creating parent directories
@@ -222,12 +262,15 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 	db.SetConnMaxLifetime(0)
 
 	s := &Store{
-		db:             db,
-		dbPath:         dbPath,
-		embedder:       embedder,
-		dedupThreshold: DefaultDedupThreshold,
-		vecCache:       make(map[bucketScope]map[string]cachedEmbedding),
-		vecCacheByID:   make(map[string]bucketScope),
+		db:                  db,
+		dbPath:              dbPath,
+		embedder:            embedder,
+		dedupThreshold:      DefaultDedupThreshold,
+		rrfK:                envPositiveInt("HOLT_RRF_K", DefaultRRFK),
+		recencyHalfLifeDays: envNonNegativeFloat("HOLT_RECENCY_HALF_LIFE_DAYS", DefaultRecencyHalfLifeDays),
+		now:                 func() time.Time { return time.Now().UTC() },
+		vecCache:            make(map[bucketScope]map[string]cachedEmbedding),
+		vecCacheByID:        make(map[string]bucketScope),
 	}
 
 	if err := s.initSchema(); err != nil {
@@ -272,7 +315,8 @@ func (s *Store) initSchema() error {
 			last_accessed_at TEXT,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
-			expires_at TEXT
+			expires_at TEXT,
+			mentions TEXT NOT NULL DEFAULT '[]'
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_bucket_scope ON memories(bucket, scope)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at DESC)`,
@@ -281,7 +325,8 @@ func (s *Store) initSchema() error {
 			title,
 			content,
 			tags,
-			scope
+			scope,
+			mentions
 		)`,
 		`CREATE TABLE IF NOT EXISTS access_log (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -362,7 +407,13 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 			column: "expires_at",
 			stmt:   "ALTER TABLE memories ADD COLUMN expires_at TEXT",
 		},
+		{
+			column: "mentions",
+			stmt:   "ALTER TABLE memories ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'",
+		},
 	}
+
+	addedMentionsCol := !existing["mentions"]
 
 	for _, m := range migrations {
 		if !existing[m.column] {
@@ -370,6 +421,172 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 				return fmt.Errorf("migrate memories add column %s: %w", m.column, err)
 			}
 		}
+	}
+
+	if addedMentionsCol {
+		if err := s.backfillMentionsLocked(); err != nil {
+			return err
+		}
+	}
+
+	return s.migrateMemoriesFTSLocked()
+}
+
+func (s *Store) backfillMentionsLocked() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin mentions backfill tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query("SELECT id, title, content FROM memories")
+	if err != nil {
+		return fmt.Errorf("query memories for mentions backfill: %w", err)
+	}
+	type rowItem struct {
+		id      string
+		title   string
+		content string
+	}
+	var items []rowItem
+	for rows.Next() {
+		var it rowItem
+		if err := rows.Scan(&it.id, &it.title, &it.content); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan memory for mentions backfill: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate memories for mentions backfill: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close mentions backfill rows: %w", err)
+	}
+
+	for _, it := range items {
+		mentionsJSON, err := encodeMentions(ExtractMentions(it.title, it.content))
+		if err != nil {
+			return fmt.Errorf("encode backfilled mentions for %q: %w", it.id, err)
+		}
+		if _, err := tx.Exec("UPDATE memories SET mentions = ? WHERE id = ?", mentionsJSON, it.id); err != nil {
+			return fmt.Errorf("update backfilled mentions for %q: %w", it.id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit mentions backfill tx: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) migrateMemoriesFTSLocked() error {
+	rows, err := s.db.Query("PRAGMA table_info(memories_fts)")
+	if err != nil {
+		return fmt.Errorf("inspect memories_fts table_info: %w", err)
+	}
+
+	hasMentions := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan memories_fts table_info: %w", err)
+		}
+		if name == "mentions" {
+			hasMentions = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate memories_fts table_info: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close memories_fts table_info: %w", err)
+	}
+
+	if hasMentions {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin memories_fts migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec("DROP TABLE memories_fts"); err != nil {
+		return fmt.Errorf("drop legacy memories_fts: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE VIRTUAL TABLE memories_fts USING fts5(
+		memory_id UNINDEXED,
+		title,
+		content,
+		tags,
+		scope,
+		mentions
+	)`); err != nil {
+		return fmt.Errorf("create migrated memories_fts: %w", err)
+	}
+
+	memRows, err := tx.Query("SELECT id, title, content, tags_json, scope, mentions FROM memories")
+	if err != nil {
+		return fmt.Errorf("query memories for fts rebuild: %w", err)
+	}
+	type ftsRow struct {
+		id       string
+		title    string
+		content  string
+		tags     string
+		scope    string
+		mentions string
+	}
+	var entries []ftsRow
+	for memRows.Next() {
+		var (
+			id, title, content, tagsJSON, scope string
+			mentionsJSON                        sql.NullString
+		)
+		if err := memRows.Scan(&id, &title, &content, &tagsJSON, &scope, &mentionsJSON); err != nil {
+			_ = memRows.Close()
+			return fmt.Errorf("scan memory for fts rebuild: %w", err)
+		}
+		entries = append(entries, ftsRow{
+			id:       id,
+			title:    title,
+			content:  content,
+			tags:     strings.Join(decodeTags(tagsJSON), " "),
+			scope:    scope,
+			mentions: strings.Join(decodeMentions(mentionsJSON.String), " "),
+		})
+	}
+	if err := memRows.Err(); err != nil {
+		_ = memRows.Close()
+		return fmt.Errorf("iterate memories for fts rebuild: %w", err)
+	}
+	if err := memRows.Close(); err != nil {
+		return fmt.Errorf("close fts rebuild rows: %w", err)
+	}
+
+	for _, e := range entries {
+		if _, err := tx.Exec(
+			"INSERT INTO memories_fts (memory_id, title, content, tags, scope, mentions) VALUES (?, ?, ?, ?, ?, ?)",
+			e.id, e.title, e.content, e.tags, e.scope, e.mentions,
+		); err != nil {
+			return fmt.Errorf("insert rebuilt fts row %q: %w", e.id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit memories_fts migration tx: %w", err)
 	}
 	return nil
 }
@@ -403,6 +620,54 @@ func (s *Store) DedupThreshold() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.dedupThreshold
+}
+
+// SetRRFK configures the Reciprocal Rank Fusion smoothing constant k.
+// Values <= 0 reset to DefaultRRFK.
+func (s *Store) SetRRFK(k int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k <= 0 {
+		s.rrfK = DefaultRRFK
+		return
+	}
+	s.rrfK = k
+}
+
+// RRFK returns the configured Reciprocal Rank Fusion smoothing constant k.
+func (s *Store) RRFK() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rrfK
+}
+
+// SetRecencyHalfLifeDays configures temporal recency decay half-life in days.
+// Values <= 0, NaN, or Inf disable recency weighting.
+func (s *Store) SetRecencyHalfLifeDays(days float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if days <= 0 || math.IsNaN(days) || math.IsInf(days, 0) {
+		s.recencyHalfLifeDays = 0
+		return
+	}
+	s.recencyHalfLifeDays = days
+}
+
+// RecencyHalfLifeDays returns the configured recency decay half-life in days (0 if disabled).
+func (s *Store) RecencyHalfLifeDays() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.recencyHalfLifeDays
+}
+
+// SetNowFunc overrides the store clock for deterministic testing.
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = fn
 }
 
 // Embedder returns the configured embedder (may be nil).
@@ -742,10 +1007,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	}
 
-	now := UTCNowISO()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	now := s.now().UTC().Format(time.RFC3339)
 
 	memID := explicitID
 	deduped := false
@@ -842,6 +1107,13 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	tagsJSON := string(tagsJSONBytes)
 	tagsText := strings.Join(finalTags, " ")
 
+	finalMentions := ExtractMentions(finalTitle, finalContent)
+	mentionsJSON, err := encodeMentions(finalMentions)
+	if err != nil {
+		return UpsertResult{}, false, fmt.Errorf("marshal mentions: %w", err)
+	}
+	mentionsText := strings.Join(finalMentions, " ")
+
 	var (
 		createdAt       string
 		occurrenceCount int
@@ -854,10 +1126,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			`INSERT INTO memories (
 				id, bucket, scope, title, content, tags_json,
 				source_harness, embedding_json, occurrence_count,
-				access_count, last_accessed_at, created_at, updated_at, expires_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?)`,
+				access_count, last_accessed_at, created_at, updated_at, expires_at, mentions
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?)`,
 			memID, in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
-			finalHarness, finalEmbJSON, createdAt, now, expiresAtSQL,
+			finalHarness, finalEmbJSON, createdAt, now, expiresAtSQL, mentionsJSON,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -874,10 +1146,11 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				embedding_json = ?,
 				occurrence_count = occurrence_count + 1,
 				updated_at = ?,
-				expires_at = ?
+				expires_at = ?,
+				mentions = ?
 			WHERE id = ?`,
 			in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
-			finalHarness, finalEmbJSON, now, expiresAtSQL, memID,
+			finalHarness, finalEmbJSON, now, expiresAtSQL, mentionsJSON, memID,
 		)
 	}
 	if err != nil {
@@ -889,8 +1162,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	}
 	if _, err := tx.ExecContext(
 		ctx,
-		"INSERT INTO memories_fts (memory_id, title, content, tags, scope) VALUES (?, ?, ?, ?, ?)",
-		memID, finalTitle, finalContent, tagsText, scopeClean,
+		"INSERT INTO memories_fts (memory_id, title, content, tags, scope, mentions) VALUES (?, ?, ?, ?, ?, ?)",
+		memID, finalTitle, finalContent, tagsText, scopeClean, mentionsText,
 	); err != nil {
 		return UpsertResult{}, false, fmt.Errorf("insert fts row: %w", err)
 	}
@@ -919,6 +1192,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
 		ExpiresAt:       expiresAtOut,
+		Mentions:        finalMentions,
 	}, created, nil
 }
 
@@ -938,8 +1212,7 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string, opts ...ReadOp
 
 		mem, err := scanMemoryRow(s.db.QueryRowContext(
 			ctx,
-			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-			        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+			`SELECT `+memoryCols+`
 			 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
 			memID, now,
 		))
@@ -963,8 +1236,7 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string, opts ...ReadOp
 
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+		`SELECT `+memoryCols+`
 		 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
 		memID, now,
 	))
@@ -1017,8 +1289,7 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 
 			mem, err := scanMemoryRow(s.db.QueryRowContext(
 				ctx,
-				`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-				        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+				`SELECT `+memoryCols+`
 				 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
 				memID, now,
 			))
@@ -1064,8 +1335,7 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 
 		mem, err := scanMemoryRow(tx.QueryRowContext(
 			ctx,
-			`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-			        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+			`SELECT `+memoryCols+`
 			 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
 			memID, now,
 		))
@@ -1123,8 +1393,7 @@ func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, b
 
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+		`SELECT `+memoryCols+`
 		 FROM memories WHERE id = ?`,
 		memID,
 	))
@@ -1160,7 +1429,7 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 
 	query := `SELECT id, bucket, scope, title, content, tags_json, source_harness,
 	                 occurrence_count, access_count, last_accessed_at, created_at, updated_at,
-	                 embedding_json
+	                 mentions, embedding_json
 	          FROM memories`
 	var args []any
 	if bucket != "" {
@@ -1184,16 +1453,18 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 			m              Memory
 			tagsJSON       string
 			lastAccessedAt sql.NullString
+			mentionsJSON   sql.NullString
 			embJSON        sql.NullString
 		)
 		if err := rows.Scan(
 			&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 			&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &embJSON,
+			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &mentionsJSON, &embJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan memory with embedding: %w", err)
 		}
 		m.Tags = decodeTags(tagsJSON)
+		m.Mentions = decodeMentions(mentionsJSON.String)
 		if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 			val := lastAccessedAt.String
 			m.LastAccessedAt = &val
@@ -1271,7 +1542,13 @@ func (s *Store) UpdateMemoryConsolidated(
 	}
 	tagsJSON := string(tagsJSONBytes)
 	tagsText := strings.Join(tagsClean, " ")
-	now := UTCNowISO()
+
+	mentions := ExtractMentions(titleClean, contentClean)
+	mentionsJSON, err := encodeMentions(mentions)
+	if err != nil {
+		return Memory{}, fmt.Errorf("marshal mentions: %w", err)
+	}
+	mentionsText := strings.Join(mentions, " ")
 
 	var lastAcc sql.NullString
 	if lastAccessedAt != nil && strings.TrimSpace(*lastAccessedAt) != "" {
@@ -1281,6 +1558,8 @@ func (s *Store) UpdateMemoryConsolidated(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.now().UTC().Format(time.RFC3339)
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Memory{}, fmt.Errorf("begin consolidated update tx: %w", err)
@@ -1289,8 +1568,7 @@ func (s *Store) UpdateMemoryConsolidated(
 
 	mem, err := scanMemoryRow(tx.QueryRowContext(
 		ctx,
-		`SELECT id, bucket, scope, title, content, tags_json, source_harness,
-		        occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at
+		`SELECT `+memoryCols+`
 		 FROM memories WHERE id = ?`,
 		memID,
 	))
@@ -1312,10 +1590,11 @@ func (s *Store) UpdateMemoryConsolidated(
 				occurrence_count = ?,
 				access_count = ?,
 				last_accessed_at = ?,
-				updated_at = ?
+				updated_at = ?,
+				mentions = ?
 			WHERE id = ?`,
 			titleClean, contentClean, tagsJSON, newEmbJSON,
-			occurrenceCount, accessCount, lastAcc, now, memID,
+			occurrenceCount, accessCount, lastAcc, now, mentionsJSON, memID,
 		)
 	} else {
 		_, err = tx.ExecContext(
@@ -1327,10 +1606,11 @@ func (s *Store) UpdateMemoryConsolidated(
 				occurrence_count = ?,
 				access_count = ?,
 				last_accessed_at = ?,
-				updated_at = ?
+				updated_at = ?,
+				mentions = ?
 			WHERE id = ?`,
 			titleClean, contentClean, tagsJSON,
-			occurrenceCount, accessCount, lastAcc, now, memID,
+			occurrenceCount, accessCount, lastAcc, now, mentionsJSON, memID,
 		)
 	}
 	if err != nil {
@@ -1342,8 +1622,8 @@ func (s *Store) UpdateMemoryConsolidated(
 	}
 	if _, err := tx.ExecContext(
 		ctx,
-		"INSERT INTO memories_fts (memory_id, title, content, tags, scope) VALUES (?, ?, ?, ?, ?)",
-		memID, titleClean, contentClean, tagsText, mem.Scope,
+		"INSERT INTO memories_fts (memory_id, title, content, tags, scope, mentions) VALUES (?, ?, ?, ?, ?, ?)",
+		memID, titleClean, contentClean, tagsText, mem.Scope, mentionsText,
 	); err != nil {
 		return Memory{}, fmt.Errorf("insert fts row: %w", err)
 	}
@@ -1361,6 +1641,7 @@ func (s *Store) UpdateMemoryConsolidated(
 	mem.Title = titleClean
 	mem.Content = contentClean
 	mem.Tags = tagsClean
+	mem.Mentions = mentions
 	mem.OccurrenceCount = occurrenceCount
 	mem.AccessCount = accessCount
 	if lastAcc.Valid {
@@ -1403,10 +1684,10 @@ func (s *Store) UpdateMemoryAccessCount(ctx context.Context, id string, accessCo
 // DeleteExpired removes all memories whose expires_at is in the past.
 // It also removes their FTS entries and access_log rows.
 func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
-	now := UTCNowISO()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	now := s.now().UTC().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1506,6 +1787,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		tagsJSON       string
 		lastAccessedAt sql.NullString
 		expiresAt      sql.NullString
+		mentionsJSON   sql.NullString
 	)
 	err := scanner.Scan(
 		&m.ID,
@@ -1521,11 +1803,13 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&m.CreatedAt,
 		&m.UpdatedAt,
 		&expiresAt,
+		&mentionsJSON,
 	)
 	if err != nil {
 		return Memory{}, err
 	}
 	m.Tags = decodeTags(tagsJSON)
+	m.Mentions = decodeMentions(mentionsJSON.String)
 	if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 		val := lastAccessedAt.String
 		m.LastAccessedAt = &val

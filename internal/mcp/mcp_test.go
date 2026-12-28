@@ -713,3 +713,59 @@ func TestMemoryAddWithTTL(t *testing.T) {
 		t.Fatalf("expires_at %s outside expected range [%s, %s]", parsed, minExpected, maxExpected)
 	}
 }
+
+func TestMemorySearchRRFRRecencyAndMentions(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer()
+
+	// Verify schema exposes rrf_k and recency_half_life_days on memory_search.
+	var hasRRFK, hasRecency bool
+	for _, tool := range Tools() {
+		if tool.Name == "memory_search" {
+			props := tool.InputSchema["properties"].(map[string]any)
+			_, hasRRFK = props["rrf_k"]
+			_, hasRecency = props["recency_half_life_days"]
+		}
+	}
+	if !hasRRFK || !hasRecency {
+		t.Fatalf("expected rrf_k and recency_half_life_days in memory_search schema (hasRRFK=%v hasRecency=%v)", hasRRFK, hasRecency)
+	}
+
+	env.seed(store.UpsertInput{
+		ID:      "mcp-ment-1",
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Holt release",
+		Content: "Ping @alice about 0ttr-hq/holt.",
+		Tags:    []string{"release"},
+	})
+
+	res := env.callTool(srv, "memory_search", map[string]any{
+		"query":                  "0ttr-hq/holt",
+		"bucket":                 "team",
+		"rrf_k":                  10,
+		"recency_half_life_days": 30,
+	})
+	if isToolError(res) {
+		t.Fatalf("memory_search with rrf_k/recency failed: %s", resultText(t, res))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, res)), &payload); err != nil {
+		t.Fatalf("decode search payload: %v", err)
+	}
+	if payload["count"] != float64(1) {
+		t.Fatalf("expected 1 hit, got %+v", payload)
+	}
+	first := payload["results"].([]any)[0].(map[string]any)
+	if _, ok := first["mentions"].([]any); !ok {
+		t.Fatalf("expected mentions in memory_search result, got %+v", first)
+	}
+
+	// Out-of-range values return isError.
+	if !isToolError(env.callTool(srv, "memory_search", map[string]any{"query": "holt", "rrf_k": 0})) {
+		t.Fatalf("expected isError for rrf_k=0")
+	}
+	if !isToolError(env.callTool(srv, "memory_search", map[string]any{"query": "holt", "recency_half_life_days": -1})) {
+		t.Fatalf("expected isError for recency_half_life_days=-1")
+	}
+}
