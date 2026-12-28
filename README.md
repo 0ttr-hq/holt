@@ -4,7 +4,7 @@
 
 # Holt
 
-Single static Go binary for durable shared memory across AI agents, tools, and harnesses. Holt combines pure-Go SQLite FTS5 full-text search with optional Ollama vector embeddings, two-phase recall, a built-in MCP stdio server, access analytics, SQLite WAL snapshot sync, and a generalized nightly LoRA consolidation suite.
+Single static Go binary for durable shared memory across AI agents, tools, and harnesses. Holt combines pure-Go SQLite FTS5 full-text search with optional Ollama vector embeddings, two-phase recall, a built-in MCP stdio server, access analytics, and SQLite WAL snapshot sync.
 
 Built by [0ttr](https://github.com/0ttr-hq). MIT licensed.
 
@@ -12,7 +12,7 @@ Built by [0ttr](https://github.com/0ttr-hq). MIT licensed.
 
 **Your data never leaves. Your model gets smarter.**
 
-Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and optional vector search, two-phase recall, a built-in MCP server, and nightly LoRA consolidation from access patterns. Your memories stay in a local SQLite file with no cloud lock-in, and trained LoRA adapters deploy to local inference servers or hosted open-model providers such as Together and Fireworks.
+Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and optional vector search, two-phase recall, a built-in MCP server, and nightly distillation from access patterns. Your memories stay in a local SQLite file with no cloud lock-in.
 
 | Dimension | Holt | Mem0 | Zep | Letta (MemGPT) | chromem-go |
 | --- | --- | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 | **Hybrid search** | Built-in 50/50 SQLite FTS5 BM25 + optional Ollama vectors; FTS5-only fallback | Vector-first; depends on external vector store and embeddings | Hybrid search via external service stack | Agent memory blocks and external stores | Vector similarity only (no FTS5) |
 | **Built-in MCP server** | Built-in `holt mcp` JSON-RPC 2.0 stdio server (5 tools) | External integration or hosted tooling | External integration | Agent runtime tooling | None |
 | **Two-phase recall** | Built-in compact index (`GET /memories/index`) + selective batch fetch | Single-stage retrieval | Session and memory retrieval | Agent-managed paging | None |
-| **LoRA consolidation** | Built-in `holt distill` + `lora/` QLoRA training from access patterns; deploys locally or to hosted open models (Together, Fireworks) | Memory extraction API; no LoRA pipeline | Session summarization; no LoRA pipeline | Agent-driven memory edits; no LoRA pipeline | None |
+| **Consolidation** | Built-in `holt distill` nightly dedup, merge, and prune from access patterns | Memory extraction API; no consolidation pipeline | Session summarization; no consolidation pipeline | Agent-driven memory edits; no consolidation pipeline | None |
 | **Data locality** | Local-first by default; single SQLite file with WAL snapshot sync | Cloud-hosted by default; vendor lock-in on managed tier | Cloud or self-hosted multi-service stack | Local or self-hosted Python stack | In-process inside your Go binary |
 | **License** | MIT | Apache-2.0 (OSS) / Proprietary SaaS | Apache-2.0 (OSS) / Proprietary Cloud | Apache-2.0 | MIT |
 
@@ -34,7 +34,7 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 - **Event webhooks (`--webhook-url`)**: POSTs JSON events (`create`, `update`, `delete`) asynchronously on memory mutations.
 - **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
 - **Two-phase recall**: lets agents scan lightweight summaries through `GET /memories/index` before fetching full records by ID through `GET /memories/<id>` or `POST /memories/batch`.
-- **LoRA analytics & consolidation (`lora/`)**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, and an `access_log` table exposed via `GET /analytics`, plus a standalone nightly QLoRA training, GGUF export, and deployment suite under [`lora/`](lora/README.md).
+- **Access analytics**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, and an `access_log` table exposed via `GET /analytics`.
 - **WAL and snapshot sync**: runs SQLite in WAL mode with `GET /sync/status`, `GET /sync/snapshot` (`VACUUM INTO`), and `POST /sync/checkpoint`.
 - **Constant-time bearer auth**: validates `Authorization: Bearer <token>` with `crypto/subtle.ConstantTimeCompare` on every endpoint except `GET /healthz`.
 
@@ -235,7 +235,7 @@ curl -s "http://127.0.0.1:8790/analytics?bucket=team&since=2026-01-01T00:00:00Z&
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
-Query parameters: `bucket`, `scope`, `since` (ISO-8601 UTC filter on `access_log.accessed_at`), and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `lora_candidates` (ranked by `access_count + occurrence_count` with full `content`).
+Query parameters: `bucket`, `scope`, `since` (ISO-8601 UTC filter on `access_log.accessed_at`), and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `top_candidates` (ranked by `access_count + occurrence_count` with full `content`).
 
 ### WAL and snapshot sync
 
@@ -254,18 +254,6 @@ curl -s -X POST http://127.0.0.1:8790/sync/checkpoint \
 ```
 
 `GET /sync/snapshot` streams `application/vnd.sqlite3` with `Content-Disposition: attachment; filename="holt-snapshot.db"`, `X-Holt-Memories-Count`, and `X-Holt-Snapshot-Time` headers.
-
-## Nightly LoRA Consolidation (`lora/`)
-
-The standalone [`lora/`](lora/README.md) suite extracts memories from Holt's HTTP API (with analytics occurrence weighting and SQLite fallback), runs 4-bit NF4 QLoRA fine-tuning, merges and quantizes to GGUF via `llama.cpp`, and deploys to `magnitude`, `ollama`, `llamacpp`, or any OpenAI-compatible inference server.
-
-```bash
-HOLT_URL=http://127.0.0.1:8790 \
-HOLT_TOKEN_FILE=~/.memory-service/token \
-python3 lora/run_pipeline.py
-```
-
-See [`lora/README.md`](lora/README.md) for all environment variables, remote SSH GPU mode, and cron scheduling.
 
 ## Running with Ollama (optional)
 
@@ -296,13 +284,12 @@ Build `holt`, install it to `/usr/local/bin/holt`, create `/etc/holt/holt.env` w
 
 ## Tests
 
-Run the Go test suite and the LoRA suite tests:
+Run the Go test suite:
 
 ```bash
 gofmt -l .
 go vet ./...
 CGO_ENABLED=0 go test -v ./...
-python3 -m unittest discover -s lora -v
 ```
 
 ## Architecture
@@ -317,18 +304,10 @@ internal/
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
   store/sqlite.go         Pure-Go SQLite store, WAL pragmas, passive dedup, CRUD
   store/search.go         BM25 + cosine 50/50 hybrid search, FTS5 sanitizer, index
-  store/analytics.go      access_log telemetry and LoRA candidate aggregation
+  store/analytics.go      access_log telemetry and top candidate aggregation
   sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
   embed/ollama.go         Ollama /api/embed client with timeout and fallback
   vector/cosine.go        Pure-Go cosine similarity
-lora/
-  extract_memories.py     Holt API / SQLite extractor with analytics weighting
-  train_lora.py           4-bit NF4 QLoRA trainer
-  export_gguf.py          CPU merge, llama.cpp conversion, and quantization
-  deploy_model.py         magnitude, ollama, llamacpp, and openai deployment
-  run_pipeline.py         Local or remote SSH GPU pipeline orchestrator
-  nightly_cron.py         Timeout-enforcing cron wrapper
-  test_extract.py         Stdlib-only unittest suite
 ```
 
 ## Brand Assets
@@ -343,7 +322,7 @@ Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](b
 
 ## License
 
-The entire Holt repository is published under the [MIT License](LICENSE), including the core Go engine, HTTP API, MCP server, search, sync, distill CLI, LoRA suite, and all examples. No Contributor License Agreement (CLA) is required for contributions.
+The entire Holt repository is published under the [MIT License](LICENSE), including the core Go engine, HTTP API, MCP server, search, sync, distill CLI, and all examples. No Contributor License Agreement (CLA) is required for contributions.
 
 You can use, copy, modify, self-host, distribute, and embed Holt in personal or commercial software under MIT terms. Preserve the copyright and permission notice from [LICENSE](LICENSE).
 
