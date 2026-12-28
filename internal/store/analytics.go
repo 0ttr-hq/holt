@@ -39,9 +39,9 @@ type AccessLogEntry struct {
 	AccessedAt string `json:"accessed_at"`
 }
 
-// LoRACandidate includes full memory content and frequency signals for
-// nightly LoRA consolidation pipelines.
-type LoRACandidate struct {
+// TopCandidate includes full memory content and frequency signals for
+// consolidation and analytics pipelines.
+type TopCandidate struct {
 	ID              string   `json:"id"`
 	Bucket          string   `json:"bucket"`
 	Scope           string   `json:"scope"`
@@ -66,7 +66,7 @@ type AnalyticsResponse struct {
 	TopAccessed    []MemoryMetric   `json:"top_accessed"`
 	TopOccurrences []MemoryMetric   `json:"top_occurrences"`
 	RecentAccesses []AccessLogEntry `json:"recent_accesses"`
-	LoRACandidates []LoRACandidate  `json:"lora_candidates"`
+	TopCandidates []TopCandidate `json:"top_candidates"`
 }
 
 func normalizeSince(raw string) (string, error) {
@@ -83,7 +83,7 @@ func normalizeSince(raw string) (string, error) {
 	return "", validationErr("since must be an ISO-8601 UTC timestamp")
 }
 
-// Analytics aggregates memory counts, access telemetry, and LoRA training candidates.
+// Analytics aggregates memory counts, access telemetry, and top candidates.
 func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResponse, error) {
 	bucket := strings.TrimSpace(p.Bucket)
 	if bucket != "" && !IsValidBucket(bucket) {
@@ -111,7 +111,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 		TopAccessed:    make([]MemoryMetric, 0),
 		TopOccurrences: make([]MemoryMetric, 0),
 		RecentAccesses: make([]AccessLogEntry, 0),
-		LoRACandidates: make([]LoRACandidate, 0),
+		TopCandidates: make([]TopCandidate, 0),
 	}
 
 	s.mu.RLock()
@@ -182,11 +182,11 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 	}
 	resp.RecentAccesses = recent
 
-	candidates, err := s.queryLoRACandidatesLocked(ctx, whereSQL, whereParams, limit)
+	candidates, err := s.queryTopCandidatesLocked(ctx, whereSQL, whereParams, limit)
 	if err != nil {
 		return AnalyticsResponse{}, err
 	}
-	resp.LoRACandidates = candidates
+	resp.TopCandidates = candidates
 
 	return resp, nil
 }
@@ -316,12 +316,12 @@ func (s *Store) queryRecentAccessesLocked(
 	return entries, nil
 }
 
-func (s *Store) queryLoRACandidatesLocked(
+func (s *Store) queryTopCandidatesLocked(
 	ctx context.Context,
 	whereSQL string,
 	whereParams []any,
 	limit int,
-) ([]LoRACandidate, error) {
+) ([]TopCandidate, error) {
 	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
 	                    m.source_harness, m.occurrence_count, m.access_count,
 	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
@@ -333,17 +333,17 @@ func (s *Store) queryLoRACandidatesLocked(
 
 	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query lora candidates: %w", err)
+		return nil, fmt.Errorf("query top candidates: %w", err)
 	}
 	defer rows.Close()
 
-	candidates := make([]LoRACandidate, 0)
+	candidates := make([]TopCandidate, 0)
 	for rows.Next() {
 		m, err := scanMemoryRow(rows)
 		if err != nil {
-			return nil, fmt.Errorf("scan lora candidate: %w", err)
+			return nil, fmt.Errorf("scan top candidate: %w", err)
 		}
-		candidates = append(candidates, LoRACandidate{
+		candidates = append(candidates, TopCandidate{
 			ID:              m.ID,
 			Bucket:          m.Bucket,
 			Scope:           m.Scope,
@@ -360,7 +360,7 @@ func (s *Store) queryLoRACandidatesLocked(
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate lora candidates: %w", err)
+		return nil, fmt.Errorf("iterate top candidates: %w", err)
 	}
 	return candidates, nil
 }
