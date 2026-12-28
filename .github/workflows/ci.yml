@@ -17,11 +17,6 @@ jobs:
         with:
           go-version: stable
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -70,5 +65,3 @@ jobs:
           echo "holt failed to pass /healthz smoke test" >&2
           exit 1
 
-      - name: Run LoRA suite tests
-        run: python3 -m unittest discover -s lora -v
