@@ -66,7 +66,7 @@ type AnalyticsResponse struct {
 	TopAccessed    []MemoryMetric   `json:"top_accessed"`
 	TopOccurrences []MemoryMetric   `json:"top_occurrences"`
 	RecentAccesses []AccessLogEntry `json:"recent_accesses"`
-	TopCandidates []TopCandidate `json:"top_candidates"`
+	TopCandidates  []TopCandidate   `json:"top_candidates"`
 }
 
 func normalizeSince(raw string) (string, error) {
@@ -111,7 +111,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 		TopAccessed:    make([]MemoryMetric, 0),
 		TopOccurrences: make([]MemoryMetric, 0),
 		RecentAccesses: make([]AccessLogEntry, 0),
-		TopCandidates: make([]TopCandidate, 0),
+		TopCandidates:  make([]TopCandidate, 0),
 	}
 
 	s.mu.RLock()
