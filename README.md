@@ -304,7 +304,7 @@ curl -s "http://127.0.0.1:8790/analytics?bucket=team&since=2026-01-01T00:00:00Z&
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
-Query parameters: `bucket`, `scope`, `since`, and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `lora_candidates` (the most reinforced memories with full `content`; the name is historical).
+Query parameters: `bucket`, `scope`, `since`, and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `top_candidates` (the most reinforced memories with full `content`).
 
 ### WAL and snapshot sync
 

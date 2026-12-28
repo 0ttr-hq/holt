@@ -354,13 +354,13 @@ func TestTwoPhaseRecallAnalyticsAndSyncHTTP(t *testing.T) {
 	if analytics["total_memories"] != float64(2) || analytics["total_accesses"] != float64(5) {
 		t.Fatalf("unexpected analytics totals: %+v", analytics)
 	}
-	lora := analytics["lora_candidates"].([]any)
-	if len(lora) != 2 {
-		t.Fatalf("expected 2 lora candidates, got %d", len(lora))
+	top := analytics["top_candidates"].([]any)
+	if len(top) != 2 {
+		t.Fatalf("expected 2 top candidates, got %d", len(top))
 	}
-	topCandidate := lora[0].(map[string]any)
+	topCandidate := top[0].(map[string]any)
 	if topCandidate["id"] != "rec-1" || topCandidate["content"] == "" {
-		t.Fatalf("unexpected top lora candidate: %+v", topCandidate)
+		t.Fatalf("unexpected top candidate: %+v", topCandidate)
 	}
 
 	// GET /sync/status
