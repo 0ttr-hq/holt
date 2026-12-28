@@ -16,8 +16,7 @@ Holt is a single static Go binary (~8K LOC) with:
 - **Consolidation**: Nightly `holt distill` with near-duplicate merge
   (cosine > 0.85), LLM topic consolidation, contradiction resolution,
   verbose rewriting, stale decay, low-relevance pruning
-- **Learning**: LoRA QLoRA training from access patterns, GGUF export,
-  deploy to local inference or Together/Fireworks
+- **Learning**: Nightly `holt distill` consolidation from access patterns
 - **MCP**: Built-in JSON-RPC 2.0 stdio server (5 tools)
 - **TTL**: Per-memory expiry with automatic cleanup (just merged)
 - **Deployment**: Single binary, single SQLite file, $0 on local hardware
@@ -82,10 +81,10 @@ runtime, multiple services.
    (fact extraction, entity resolution, link construction) and every reflect.
    At scale, Hindsight's per-operation LLM costs are significant.
 
-4. **LoRA consolidation pipeline**. Holt trains QLoRA adapters from access
-   patterns and deploys them. No other memory system does this. It's a
-   genuine differentiator that makes the agent's model better over time
-   rather than just stuffing more context into prompts.
+4. **Consolidation pipeline**. Holt's nightly distill pipeline consolidates
+   near-duplicates, merges topics, and prunes stale memories. No other
+   single-binary memory system does this. It makes the memory bank better
+   over time rather than just stuffing more context into prompts.
 
 5. **FTS5-only fallback**. When the vector service is down, Holt degrades
    gracefully to BM25-only search. Hindsight has no equivalent -- if
@@ -236,9 +235,9 @@ the infrastructure complexity and per-operation LLM costs.
 
 Holt is a better memory system for agent teams running on local hardware
 where deployment simplicity, data ownership, zero cloud costs, and the
-LoRA training pipeline matter more than benchmarking against LongMemEval.
+consolidation pipeline matter more than benchmarking against LongMemEval.
 
 The honest answer is: adopt RRF scoring, recency weighting, and mentions
 extraction from Hindsight's playbook. Skip the entity graph, 4-way
 retrieval, and per-ingest LLM calls. Keep building on what makes Holt
-different: single binary, single file, $0 GPU, LoRA pipeline.
+different: single binary, single file, $0 GPU, distill pipeline.

@@ -366,11 +366,11 @@ func TestTwoPhaseIndexBatchAndAnalytics(t *testing.T) {
 	if analytics.ByBucket["team"] != 1 || analytics.ByBucket["personal"] != 1 {
 		t.Fatalf("unexpected by_bucket: %+v", analytics.ByBucket)
 	}
-	if len(analytics.LoRACandidates) != 2 || analytics.LoRACandidates[0].ID != "m1" {
-		t.Fatalf("expected m1 top lora candidate, got %+v", analytics.LoRACandidates)
+	if len(analytics.TopCandidates) != 2 || analytics.TopCandidates[0].ID != "m1" {
+		t.Fatalf("expected m1 top candidate, got %+v", analytics.TopCandidates)
 	}
-	if analytics.LoRACandidates[0].Content != strings.TrimSpace(longBody) {
-		t.Fatalf("expected full content in lora candidate")
+	if analytics.TopCandidates[0].Content != strings.TrimSpace(longBody) {
+		t.Fatalf("expected full content in top candidate")
 	}
 
 	// Future `since` filter yields zero accesses.
@@ -900,8 +900,8 @@ func TestExpiredExcludedFromCountAndAnalytics(t *testing.T) {
 	if len(an.TopOccurrences) != 1 || an.TopOccurrences[0].ID != "an-active" {
 		t.Fatalf("unexpected TopOccurrences: %+v", an.TopOccurrences)
 	}
-	if len(an.LoRACandidates) != 1 || an.LoRACandidates[0].ID != "an-active" {
-		t.Fatalf("unexpected LoRACandidates: %+v", an.LoRACandidates)
+	if len(an.TopCandidates) != 1 || an.TopCandidates[0].ID != "an-active" {
+		t.Fatalf("unexpected TopCandidates: %+v", an.TopCandidates)
 	}
 }
 
@@ -1058,7 +1058,7 @@ func TestAccessTrackingOptOutAndEmptyQueryList(t *testing.T) {
 	}
 
 	// NoTrack batch read must NOT mutate access_count or last_accessed_at.
-	batchNoTrack, err := st.BatchGetMemories(ctx, []string{"track-1"}, "lora-extract", WithNoTrack(true))
+	batchNoTrack, err := st.BatchGetMemories(ctx, []string{"track-1"}, "bulk-extract", WithNoTrack(true))
 	if err != nil {
 		t.Fatalf("BatchGetMemories WithNoTrack: %v", err)
 	}
@@ -1113,7 +1113,7 @@ func TestAccessTrackingOptOutAndEmptyQueryList(t *testing.T) {
 	if _, err := st.Search(ctx, SearchParams{Query: "", Limit: 10}); err != nil {
 		t.Fatalf("second empty search: %v", err)
 	}
-	batchAgain, err := st.BatchGetMemories(ctx, []string{"track-1"}, "lora-extract", WithNoTrack(true))
+	batchAgain, err := st.BatchGetMemories(ctx, []string{"track-1"}, "bulk-extract", WithNoTrack(true))
 	if err != nil {
 		t.Fatalf("second no-track batch get: %v", err)
 	}
