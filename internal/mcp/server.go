@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -157,6 +158,16 @@ func Tools() []Tool {
 						"minimum": 1,
 						"maximum": 100,
 						"default": 10,
+					},
+					"rrf_k": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Optional RRF smoothing constant k (overrides server default)",
+					},
+					"recency_half_life_days": map[string]any{
+						"type":        "number",
+						"minimum":     0,
+						"description": "Optional recency decay half-life in days (0 disables recency weighting)",
 					},
 				},
 				"required": []string{"query"},
@@ -478,10 +489,12 @@ func decodeToolArgs(raw json.RawMessage, dst any) *RPCError {
 }
 
 type searchArgs struct {
-	Query  string `json:"query"`
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Limit  *int   `json:"limit"`
+	Query               string   `json:"query"`
+	Bucket              string   `json:"bucket"`
+	Scope               string   `json:"scope"`
+	Limit               *int     `json:"limit"`
+	RRFK                *int     `json:"rrf_k"`
+	RecencyHalfLifeDays *float64 `json:"recency_half_life_days"`
 }
 
 func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -507,6 +520,18 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
+	}
+	if args.RRFK != nil {
+		if *args.RRFK < 1 {
+			return nil, newToolError("rrf_k must be >= 1"), nil
+		}
+		q.Set("rrf_k", strconv.Itoa(*args.RRFK))
+	}
+	if args.RecencyHalfLifeDays != nil {
+		if *args.RecencyHalfLifeDays < 0 || math.IsNaN(*args.RecencyHalfLifeDays) || math.IsInf(*args.RecencyHalfLifeDays, 0) {
+			return nil, newToolError("recency_half_life_days must be >= 0"), nil
+		}
+		q.Set("recency_half_life_days", strconv.FormatFloat(*args.RecencyHalfLifeDays, 'f', -1, 64))
 	}
 	res, err := s.httpCall(ctx, http.MethodGet, "/memories/search?"+q.Encode(), nil)
 	return res, err, nil

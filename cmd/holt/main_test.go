@@ -154,3 +154,21 @@ func TestDistillSubcommandCLI(t *testing.T) {
 		t.Fatalf("expected exit 2 for invalid format, got %d", code)
 	}
 }
+
+func TestServeRejectsInvalidRetrievalFlags(t *testing.T) {
+	cases := [][]string{
+		{"serve", "--rrf-k", "0"},
+		{"serve", "--rrf-k", "-3"},
+		{"serve", "--recency-half-life-days", "-1"},
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		code := run(args, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("run(%v) exit=%d, want 2; stderr=%s", args, code, stderr.String())
+		}
+		if stderr.Len() == 0 {
+			t.Fatalf("run(%v) expected error message on stderr", args)
+		}
+	}
+}

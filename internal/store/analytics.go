@@ -55,6 +55,7 @@ type TopCandidate struct {
 	LastAccessedAt  *string  `json:"last_accessed_at"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
+	Mentions        []string `json:"mentions,omitempty"`
 }
 
 // AnalyticsResponse is returned by GET /analytics.
@@ -245,9 +246,7 @@ func (s *Store) queryMemoryMetricsLocked(
 	orderSQL string,
 	limit int,
 ) ([]MemoryMetric, error) {
-	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+	sqlQuery := `SELECT ` + memoryColsAliased + `
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + " " + orderSQL + " LIMIT ?"
 	args := append(append([]any{}, whereParams...), limit)
@@ -322,9 +321,7 @@ func (s *Store) queryTopCandidatesLocked(
 	whereParams []any,
 	limit int,
 ) ([]TopCandidate, error) {
-	sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-	                    m.source_harness, m.occurrence_count, m.access_count,
-	                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+	sqlQuery := `SELECT ` + memoryColsAliased + `
 	             FROM memories m
 	             WHERE 1=1` + whereSQL + `
 	             ORDER BY (m.access_count + m.occurrence_count) DESC, m.updated_at DESC
@@ -357,6 +354,7 @@ func (s *Store) queryTopCandidatesLocked(
 			LastAccessedAt:  m.LastAccessedAt,
 			CreatedAt:       m.CreatedAt,
 			UpdatedAt:       m.UpdatedAt,
+			Mentions:        m.Mentions,
 		})
 	}
 	if err := rows.Err(); err != nil {

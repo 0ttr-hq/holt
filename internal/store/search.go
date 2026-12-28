@@ -8,12 +8,55 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/0ttr-hq/holt/internal/vector"
 )
 
-const summaryMaxRunes = 160
+const (
+	summaryMaxRunes    = 160
+	recencyBlendWeight = 0.5
+)
+
+// RecencyDecay returns the exponential time-decay factor exp(-ln(2) * ageDays / halfLifeDays).
+// When halfLifeDays <= 0 or ageDays <= 0 (or non-finite), it returns 1.0.
+func RecencyDecay(ageDays, halfLifeDays float64) float64 {
+	if halfLifeDays <= 0 || ageDays <= 0 ||
+		math.IsNaN(ageDays) || math.IsInf(ageDays, 0) ||
+		math.IsNaN(halfLifeDays) || math.IsInf(halfLifeDays, 0) {
+		return 1.0
+	}
+	return math.Exp(-math.Ln2 * ageDays / halfLifeDays)
+}
+
+func applyRecencyWeight(rrfScore, ageDays, halfLifeDays float64) float64 {
+	if halfLifeDays <= 0 || math.IsNaN(halfLifeDays) || math.IsInf(halfLifeDays, 0) {
+		return rrfScore
+	}
+	return rrfScore * ((1.0 - recencyBlendWeight) + recencyBlendWeight*RecencyDecay(ageDays, halfLifeDays))
+}
+
+func parseRFC3339(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+func validateRankParams(rrfK int, halfLife *float64) error {
+	if rrfK < 0 {
+		return validationErr("rrf_k must be a positive integer")
+	}
+	if halfLife != nil && (*halfLife < 0 || math.IsNaN(*halfLife) || math.IsInf(*halfLife, 0)) {
+		return validationErr("recency_half_life_days must be a non-negative number")
+	}
+	return nil
+}
 
 var tokenRE = regexp.MustCompile(`[\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*`)
 
@@ -51,12 +94,14 @@ func MakeSummary(content string) string {
 
 // SearchParams configures a GET /memories/search query.
 type SearchParams struct {
-	Query   string
-	Bucket  string
-	Scope   string
-	Limit   int
-	Caller  string
-	NoTrack bool
+	Query               string
+	Bucket              string
+	Scope               string
+	Limit               int
+	Caller              string
+	NoTrack             bool
+	RRFK                int
+	RecencyHalfLifeDays *float64
 }
 
 // SearchResult is a single scored memory returned by GET /memories/search.
@@ -67,6 +112,7 @@ type SearchResult struct {
 	Title         string   `json:"title"`
 	Content       string   `json:"content"`
 	Tags          []string `json:"tags"`
+	Mentions      []string `json:"mentions,omitempty"`
 	SourceHarness string   `json:"source_harness"`
 	CreatedAt     string   `json:"created_at"`
 	UpdatedAt     string   `json:"updated_at"`
@@ -85,12 +131,14 @@ type SearchResponse struct {
 
 // IndexParams configures a Phase 1 GET /memories/index query.
 type IndexParams struct {
-	Query  string
-	Bucket string
-	Scope  string
-	Tag    string
-	Limit  int
-	Offset int
+	Query               string
+	Bucket              string
+	Scope               string
+	Tag                 string
+	Limit               int
+	Offset              int
+	RRFK                int
+	RecencyHalfLifeDays *float64
 }
 
 // IndexItem is a lightweight memory summary returned by GET /memories/index.
@@ -100,6 +148,7 @@ type IndexItem struct {
 	Scope           string   `json:"scope"`
 	Title           string   `json:"title"`
 	Tags            []string `json:"tags"`
+	Mentions        []string `json:"mentions,omitempty"`
 	Summary         string   `json:"summary"`
 	SourceHarness   string   `json:"source_harness"`
 	OccurrenceCount int      `json:"occurrence_count"`
@@ -164,6 +213,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if bucket != "" && !IsValidBucket(bucket) {
 		return SearchResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
+	if err := validateRankParams(p.RRFK, p.RecencyHalfLifeDays); err != nil {
+		return SearchResponse{}, err
+	}
 	scope := strings.TrimSpace(p.Scope)
 	limit := p.Limit
 	if limit < 1 {
@@ -176,9 +228,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if qClean == "" {
 		whereSQL, whereParams := buildWhereClause(bucket, scope)
 		now := UTCNowISO()
-		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+		sqlQuery := `SELECT ` + memoryColsAliased + `
 		             FROM memories m
 		             WHERE 1=1` + whereSQL + expiryFilter() + `
 		             ORDER BY m.updated_at DESC
@@ -217,6 +267,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 				Title:         m.Title,
 				Content:       m.Content,
 				Tags:          m.Tags,
+				Mentions:      m.Mentions,
 				SourceHarness: m.SourceHarness,
 				CreatedAt:     m.CreatedAt,
 				UpdatedAt:     m.UpdatedAt,
@@ -238,7 +289,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if ftsLimit < 50 {
 		ftsLimit = 50
 	}
-	mode, _, scored, err := s.rankMemories(ctx, qClean, bucket, scope, "", ftsLimit, 0, limit)
+	mode, _, scored, err := s.rankMemories(ctx, qClean, bucket, scope, "", ftsLimit, 0, limit, p.RRFK, p.RecencyHalfLifeDays)
 	if err != nil {
 		return SearchResponse{}, err
 	}
@@ -255,6 +306,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			Title:         m.Title,
 			Content:       m.Content,
 			Tags:          m.Tags,
+			Mentions:      m.Mentions,
 			SourceHarness: m.SourceHarness,
 			CreatedAt:     m.CreatedAt,
 			UpdatedAt:     m.UpdatedAt,
@@ -284,6 +336,9 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if bucket != "" && !IsValidBucket(bucket) {
 		return IndexResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
+	if err := validateRankParams(p.RRFK, p.RecencyHalfLifeDays); err != nil {
+		return IndexResponse{}, err
+	}
 	scope := strings.TrimSpace(p.Scope)
 	tag := strings.TrimSpace(p.Tag)
 	limit := p.Limit
@@ -301,9 +356,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if qClean == "" {
 		whereSQL, whereParams := buildWhereClause(bucket, scope)
 		now := UTCNowISO()
-		sqlQuery := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+		sqlQuery := `SELECT ` + memoryColsAliased + `
 		             FROM memories m
 		             WHERE 1=1` + whereSQL + expiryFilter() + `
 		             ORDER BY m.updated_at DESC`
@@ -345,6 +398,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 				Scope:           m.Scope,
 				Title:           m.Title,
 				Tags:            m.Tags,
+				Mentions:        m.Mentions,
 				Summary:         MakeSummary(m.Content),
 				SourceHarness:   m.SourceHarness,
 				OccurrenceCount: m.OccurrenceCount,
@@ -367,7 +421,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if ftsLimit < 200 {
 		ftsLimit = 200
 	}
-	mode, total, page, err := s.rankMemories(ctx, qClean, bucket, scope, tag, ftsLimit, offset, limit)
+	mode, total, page, err := s.rankMemories(ctx, qClean, bucket, scope, tag, ftsLimit, offset, limit, p.RRFK, p.RecencyHalfLifeDays)
 	if err != nil {
 		return IndexResponse{}, err
 	}
@@ -382,6 +436,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			Scope:           m.Scope,
 			Title:           m.Title,
 			Tags:            m.Tags,
+			Mentions:        m.Mentions,
 			Summary:         MakeSummary(m.Content),
 			SourceHarness:   m.SourceHarness,
 			OccurrenceCount: m.OccurrenceCount,
@@ -412,6 +467,39 @@ func sliceWindow[T any](items []T, offset, limit int) []T {
 	return items[offset:end]
 }
 
+type rankedItem struct {
+	id        string
+	score     float64
+	updatedAt string
+}
+
+func assignRanks(entries []rankedItem) map[string]int {
+	if len(entries) == 0 {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].score != entries[j].score {
+			return entries[i].score > entries[j].score
+		}
+		if entries[i].updatedAt != entries[j].updatedAt {
+			return entries[i].updatedAt > entries[j].updatedAt
+		}
+		return entries[i].id < entries[j].id
+	})
+	ranks := make(map[string]int, len(entries))
+	prevRank := 1
+	for i, e := range entries {
+		if i > 0 && math.Abs(entries[i-1].score-e.score) <= 1e-12 {
+			ranks[e.id] = prevRank
+			continue
+		}
+		rank := i + 1
+		ranks[e.id] = rank
+		prevRank = rank
+	}
+	return ranks
+}
+
 type scoredCandidate struct {
 	id          string
 	updatedAt   string
@@ -423,7 +511,8 @@ type scoredCandidate struct {
 func (s *Store) rankMemories(
 	ctx context.Context,
 	query, bucket, scope, tag string,
-	ftsLimit, offset, limit int,
+	ftsLimit, offset, limit, rrfKOverride int,
+	recencyOverride *float64,
 ) (string, int, []scoredMemory, error) {
 	var queryVec []float64
 	if s.embedder != nil {
@@ -442,20 +531,33 @@ func (s *Store) rankMemories(
 
 	ftsQuery := BuildFTSQuery(query)
 	whereSQL, whereParams := buildWhereClause(bucket, scope)
-	now := UTCNowISO()
 
 	ftsScores := make(map[string]float64)
 	vectorScores := make(map[string]float64)
+	var ftsRanked []rankedItem
+	var vecRanked []rankedItem
 	byID := make(map[string]Memory)
 	updatedAtByID := make(map[string]string)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	rrfK := s.rrfK
+	if rrfKOverride > 0 {
+		rrfK = rrfKOverride
+	}
+	if rrfK <= 0 {
+		rrfK = DefaultRRFK
+	}
+	halfLifeDays := s.recencyHalfLifeDays
+	if recencyOverride != nil {
+		halfLifeDays = *recencyOverride
+	}
+	nowTime := s.now().UTC()
+	now := nowTime.Format(time.RFC3339)
+
 	if ftsQuery != "" {
-		ftsSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                  m.source_harness, m.occurrence_count, m.access_count,
-		                  m.last_accessed_at, m.created_at, m.updated_at, m.expires_at,
+		ftsSQL := `SELECT ` + memoryColsAliased + `,
 		                  bm25(memories_fts) AS bm25_rank
 		           FROM memories_fts
 		           JOIN memories m ON m.id = memories_fts.memory_id
@@ -477,17 +579,19 @@ func (s *Store) rankMemories(
 				tagsJSON       string
 				lastAccessedAt sql.NullString
 				expiresAt      sql.NullString
+				mentionsJSON   sql.NullString
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &bm25Rank,
+				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
 				return "", 0, nil, fmt.Errorf("scan fts5 row: %w", err)
 			}
 			m.Tags = decodeTags(tagsJSON)
+			m.Mentions = decodeMentions(mentionsJSON.String)
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 				val := lastAccessedAt.String
 				m.LastAccessedAt = &val
@@ -504,6 +608,11 @@ func (s *Store) rankMemories(
 				rawBM25 = 0
 			}
 			ftsScores[m.ID] = rawBM25 / (1.0 + rawBM25)
+			ftsRanked = append(ftsRanked, rankedItem{
+				id:        m.ID,
+				score:     rawBM25,
+				updatedAt: m.UpdatedAt,
+			})
 			byID[m.ID] = m
 			updatedAtByID[m.ID] = m.UpdatedAt
 		}
@@ -526,6 +635,11 @@ func (s *Store) rankMemories(
 				sim := vector.CosineSimilarityWithNorms(queryVec, queryNorm, entry.vec, entry.norm)
 				if sim > 0 {
 					vectorScores[entry.id] = sim
+					vecRanked = append(vecRanked, rankedItem{
+						id:        entry.id,
+						score:     sim,
+						updatedAt: entry.updatedAt,
+					})
 					if _, exists := updatedAtByID[entry.id]; !exists {
 						updatedAtByID[entry.id] = entry.updatedAt
 					}
@@ -553,25 +667,39 @@ func (s *Store) rankMemories(
 		mode = "hybrid"
 	}
 
+	bm25Ranks := assignRanks(ftsRanked)
+	var vectorRanks map[string]int
+	if mode == "hybrid" {
+		vectorRanks = assignRanks(vecRanked)
+	}
+
 	candidates := make([]scoredCandidate, 0, len(updatedAtByID))
 	for id, updatedAt := range updatedAtByID {
-		fScore := ftsScores[id]
-		vScore := vectorScores[id]
-		var combined float64
-		if mode == "hybrid" {
-			combined = 0.5*fScore + 0.5*vScore
-		} else {
-			combined = fScore
+		var rrfScore float64
+		if rank, ok := bm25Ranks[id]; ok {
+			rrfScore += 1.0 / float64(rrfK+rank)
 		}
-		if combined <= 0 {
+		if mode == "hybrid" {
+			if rank, ok := vectorRanks[id]; ok {
+				rrfScore += 1.0 / float64(rrfK+rank)
+			}
+		}
+		if rrfScore <= 0 {
 			continue
+		}
+		combined := rrfScore
+		if halfLifeDays > 0 {
+			if updatedTime, err := parseRFC3339(updatedAt); err == nil {
+				ageDays := nowTime.Sub(updatedTime).Hours() / 24.0
+				combined = applyRecencyWeight(rrfScore, ageDays, halfLifeDays)
+			}
 		}
 		candidates = append(candidates, scoredCandidate{
 			id:          id,
 			updatedAt:   updatedAt,
 			combined:    combined,
-			ftsScore:    fScore,
-			vectorScore: vScore,
+			ftsScore:    ftsScores[id],
+			vectorScore: vectorScores[id],
 		})
 	}
 
@@ -601,9 +729,7 @@ func (s *Store) rankMemories(
 	if len(missingIDs) > 0 {
 		placeholders := strings.Repeat("?,", len(missingIDs))
 		placeholders = placeholders[:len(placeholders)-1]
-		fetchSQL := `SELECT m.id, m.bucket, m.scope, m.title, m.content, m.tags_json,
-		                    m.source_harness, m.occurrence_count, m.access_count,
-		                    m.last_accessed_at, m.created_at, m.updated_at, m.expires_at
+		fetchSQL := `SELECT ` + memoryColsAliased + `
 		             FROM memories m
 		             WHERE m.id IN (` + placeholders + `)` + expiryFilter()
 		fetchArgs := make([]any, 0, len(missingIDs)+1)

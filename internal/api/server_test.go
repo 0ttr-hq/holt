@@ -668,3 +668,117 @@ func TestAccessTrackingEmptyQueryAndNoTrackHeader(t *testing.T) {
 		t.Fatalf("expected access_count=1 and last_accessed_at=%q preserved, got %+v", recordedAt, afterMem)
 	}
 }
+
+func TestSearchAndIndexRRFRRecencyAndMentionsHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// Create memory with mentions.
+	status, created, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":      "http-ment-1",
+		"bucket":  "team",
+		"scope":   "ops",
+		"title":   "Release owner",
+		"content": "Alice reviewed 0ttr-hq/holt with @bob.",
+		"tags":    []string{"release"},
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("create with mentions status=%d want 201", status)
+	}
+	if _, ok := created["mentions"].([]any); !ok {
+		t.Fatalf("expected mentions array on create response, got %+v", created)
+	}
+
+	// Create memory without mentions -> key omitted.
+	status, createdEmpty, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":      "http-ment-empty",
+		"bucket":  "team",
+		"scope":   "ops",
+		"title":   "short note",
+		"content": "always check everything carefully",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("create without mentions status=%d want 201", status)
+	}
+	if _, exists := createdEmpty["mentions"]; exists {
+		t.Fatalf("expected mentions omitted when empty, got %+v", createdEmpty)
+	}
+
+	// GET /memories/<id> includes mentions when present and omits when empty.
+	status, got, _ := env.doJSON(http.MethodGet, "/memories/http-ment-1", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("GET http-ment-1 status=%d", status)
+	}
+	if _, ok := got["mentions"].([]any); !ok {
+		t.Fatalf("expected mentions on GET /memories/http-ment-1, got %+v", got)
+	}
+	status, gotEmpty, _ := env.doJSON(http.MethodGet, "/memories/http-ment-empty", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("GET http-ment-empty status=%d", status)
+	}
+	if _, exists := gotEmpty["mentions"]; exists {
+		t.Fatalf("expected mentions omitted on empty GET, got %+v", gotEmpty)
+	}
+
+	// GET /memories/search with rrf_k & recency_half_life_days ranks mention hit first and omits empty mentions.
+	status, searchRes, _ := env.doJSON(http.MethodGet, "/memories/search?q=0ttr-hq/holt&bucket=team&rrf_k=10&recency_half_life_days=30", nil, testToken, true)
+	if status != http.StatusOK || searchRes["count"] != float64(2) {
+		t.Fatalf("search with rrf_k/recency failed: %d %+v", status, searchRes)
+	}
+	results := searchRes["results"].([]any)
+	sr := results[0].(map[string]any)
+	if sr["id"] != "http-ment-1" {
+		t.Fatalf("unexpected top search result: %+v", sr)
+	}
+	if _, ok := sr["mentions"].([]any); !ok {
+		t.Fatalf("expected mentions in top search result, got %+v", sr)
+	}
+	srEmpty := results[1].(map[string]any)
+	if srEmpty["id"] != "http-ment-empty" {
+		t.Fatalf("unexpected second search result: %+v", srEmpty)
+	}
+	if _, exists := srEmpty["mentions"]; exists {
+		t.Fatalf("expected mentions omitted in empty search result, got %+v", srEmpty)
+	}
+
+	// GET /memories/index with rrf_k & recency_half_life_days ranks mention hit first and omits empty mentions.
+	status, idxRes, _ := env.doJSON(http.MethodGet, "/memories/index?q=0ttr-hq/holt&bucket=team&rrf_k=10&recency_half_life_days=30", nil, testToken, true)
+	if status != http.StatusOK || idxRes["count"] != float64(2) {
+		t.Fatalf("index with rrf_k/recency failed: %d %+v", status, idxRes)
+	}
+	items := idxRes["items"].([]any)
+	item := items[0].(map[string]any)
+	if item["id"] != "http-ment-1" {
+		t.Fatalf("unexpected top index item: %+v", item)
+	}
+	if _, ok := item["mentions"].([]any); !ok {
+		t.Fatalf("expected mentions in top index item, got %+v", item)
+	}
+	itemEmpty := items[1].(map[string]any)
+	if itemEmpty["id"] != "http-ment-empty" {
+		t.Fatalf("unexpected second index item: %+v", itemEmpty)
+	}
+	if _, exists := itemEmpty["mentions"]; exists {
+		t.Fatalf("expected mentions omitted in empty index item, got %+v", itemEmpty)
+	}
+
+	// Invalid query params return 400 on both endpoints.
+	for _, path := range []string{
+		"/memories/search?q=test&rrf_k=0",
+		"/memories/search?q=test&rrf_k=-5",
+		"/memories/search?q=test&rrf_k=abc",
+		"/memories/search?q=test&recency_half_life_days=-1",
+		"/memories/search?q=test&recency_half_life_days=NaN",
+		"/memories/search?q=test&recency_half_life_days=abc",
+		"/memories/index?q=test&rrf_k=0",
+		"/memories/index?q=test&rrf_k=-2",
+		"/memories/index?q=test&rrf_k=abc",
+		"/memories/index?q=test&recency_half_life_days=-1",
+		"/memories/index?q=test&recency_half_life_days=Inf",
+		"/memories/index?q=test&recency_half_life_days=abc",
+	} {
+		st, _, _ := env.doJSON(http.MethodGet, path, nil, testToken, true)
+		if st != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d, want 400", path, st)
+		}
+	}
+}
