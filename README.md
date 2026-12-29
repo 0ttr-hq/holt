@@ -209,7 +209,7 @@ curl -s "http://127.0.0.1:8790/memories/index?bucket=team&scope=backend&tag=ops&
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
-Query parameters: `q`, `bucket`, `scope`, `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (160-rune collapsed preview), `source_harness`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
+Query parameters: `q`, `bucket`, `scope`, `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (400-rune collapsed preview), `source_harness`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
 
 Phase 2 loads full content for one memory or a batch of up to 100 IDs:
 

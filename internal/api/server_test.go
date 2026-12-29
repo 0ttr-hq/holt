@@ -294,7 +294,7 @@ func TestTwoPhaseRecallAnalyticsAndSyncHTTP(t *testing.T) {
 	for _, body := range []map[string]any{
 		{
 			"id": "rec-1", "bucket": "team", "scope": "backend",
-			"title": "WAL mode settings", "content": strings.Repeat("Use WAL mode for concurrent reads. ", 10),
+			"title": "WAL mode settings", "content": strings.Repeat("Use WAL mode for concurrent reads. ", 20),
 			"tags": []string{"sqlite", "wal"}, "source_harness": "cli",
 		},
 		{

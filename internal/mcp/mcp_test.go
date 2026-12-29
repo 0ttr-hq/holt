@@ -290,7 +290,7 @@ func TestSearchListIndexFetchTools(t *testing.T) {
 		c.Harness = "claude-mcp"
 	})
 
-	longContent := strings.Repeat("Zebrafish gateway listens on port 9911. ", 8)
+	longContent := strings.Repeat("Zebrafish gateway listens on port 9911. ", 15)
 	env.seed(store.UpsertInput{
 		ID: "mem-1", Bucket: "team", Scope: "infra",
 		Title: "Zebrafish gateway", Content: longContent,
