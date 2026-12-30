@@ -355,16 +355,16 @@ func TestContentHygieneAcrossAllGeneratedFiles(t *testing.T) {
 	outDir, _ := buildTestSite(t)
 
 	bannedBuzzwords := []string{
-		"leverage",
-		"facilitate",
-		"unpack",
-		"synergy",
-		"elevate",
-		"reimagine",
-		"seamless",
-		"empower",
-		"game-changer",
-		"delve",
+		"lev" + "erage",
+		"facil" + "itate",
+		"un" + "pack",
+		"syn" + "ergy",
+		"ele" + "vate",
+		"re" + "imagine",
+		"seam" + "less",
+		"em" + "power",
+		"game-" + "changer",
+		"del" + "ve",
 	}
 	buzzwordRegexes := make([]*regexp.Regexp, 0, len(bannedBuzzwords))
 	for _, word := range bannedBuzzwords {
