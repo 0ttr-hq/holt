@@ -459,8 +459,8 @@ type bucketScope struct {
 
 type cachedEmbedding struct {
 	id             string
-	vec            []float64
-	norm           float64
+	vec            []float32
+	norm           float32
 	tags           []string
 	tier           string
 	createdAt      string
@@ -1099,11 +1099,11 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 		if !embJSON.Valid || embJSON.String == "" {
 			continue
 		}
-		var vec []float64
+		var vec []float32
 		if err := json.Unmarshal([]byte(embJSON.String), &vec); err != nil || len(vec) == 0 {
 			continue
 		}
-		norm := vector.Norm(vec)
+		norm := vector.Norm32(vec)
 		if norm <= 0 {
 			continue
 		}
@@ -1175,13 +1175,17 @@ func (s *Store) putVectorCacheLocked(
 	if oldBS, exists := s.vecCacheByID[id]; exists {
 		if m := s.vecCache[oldBS]; m != nil {
 			delete(m, id)
+			if len(m) == 0 {
+				delete(s.vecCache, oldBS)
+			}
 		}
 		delete(s.vecCacheByID, id)
 	}
-	if len(vec) == 0 {
+	vec32 := vector.ToFloat32(vec)
+	if len(vec32) == 0 {
 		return
 	}
-	norm := vector.Norm(vec)
+	norm := vector.Norm32(vec32)
 	if norm <= 0 {
 		return
 	}
@@ -1192,13 +1196,11 @@ func (s *Store) putVectorCacheLocked(
 	if s.vecCache[bs] == nil {
 		s.vecCache[bs] = make(map[string]cachedEmbedding)
 	}
-	copied := make([]float64, len(vec))
-	copy(copied, vec)
 	tagsCopy := make([]string, len(tags))
 	copy(tagsCopy, tags)
 	s.vecCache[bs][id] = cachedEmbedding{
 		id:             id,
-		vec:            copied,
+		vec:            vec32,
 		norm:           norm,
 		tags:           tagsCopy,
 		tier:           tier,
@@ -1343,6 +1345,9 @@ func (s *Store) deleteVectorCacheLocked(id string) {
 	if oldBS, exists := s.vecCacheByID[id]; exists {
 		if m := s.vecCache[oldBS]; m != nil {
 			delete(m, id)
+			if len(m) == 0 {
+				delete(s.vecCache, oldBS)
+			}
 		}
 		delete(s.vecCacheByID, id)
 	}
@@ -1353,7 +1358,8 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 		return "", 0, nil
 	}
 	now := nowTime.UTC().Format(time.RFC3339)
-	queryNorm := vector.Norm(vec)
+	queryVec32 := vector.ToFloat32(vec)
+	queryNorm := vector.Norm32(queryVec32)
 	if queryNorm <= 0 {
 		return "", 0, nil
 	}
@@ -1383,7 +1389,7 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 		if entry.pinned || isLockActiveAt(entry.lockedUntil, nowTime) {
 			continue
 		}
-		sim := vector.CosineSimilarityWithNorms(vec, queryNorm, entry.vec, entry.norm)
+		sim := vector.CosineSimilarityWithNorms32(queryVec32, queryNorm, entry.vec, entry.norm)
 		if sim > threshold && (sim > bestSim || (sim == bestSim && (bestID == "" || entry.id < bestID))) {
 			bestSim = sim
 			bestID = entry.id

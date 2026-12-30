@@ -799,7 +799,8 @@ func (s *Store) rankMemories(
 		}
 	}
 
-	queryNorm := vector.Norm(queryVec)
+	queryVec32 := vector.ToFloat32(queryVec)
+	queryNorm := vector.Norm32(queryVec32)
 	if queryNorm > 0 {
 		if err := s.ensureVectorCache(ctx); err != nil {
 			return "", 0, nil, err
@@ -958,7 +959,7 @@ func (s *Store) rankMemories(
 				if !hasExactTag(entry.tags, tag) {
 					continue
 				}
-				sim := vector.CosineSimilarityWithNorms(queryVec, queryNorm, entry.vec, entry.norm)
+				sim := vector.CosineSimilarityWithNorms32(queryVec32, queryNorm, entry.vec, entry.norm)
 				if sim > 0 {
 					vectorScores[entry.id] = sim
 					vecRanked = append(vecRanked, rankedItem{
