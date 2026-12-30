@@ -281,18 +281,19 @@ func TestProtocolMethodsAndErrors(t *testing.T) {
 		t.Fatalf("ping failed: %+v", pingResp)
 	}
 
-	// tools/list exposes all 5 tools.
+	// tools/list exposes all 6 tools.
 	listResp := env.rpc(srv, "tools/list", nil, 3)
 	if listResp == nil || listResp.Error != nil {
 		t.Fatalf("tools/list failed: %+v", listResp)
 	}
 	tools := listResp.Result.(map[string]any)["tools"].([]Tool)
 	wantNames := map[string]bool{
-		"memory_search": false,
-		"memory_list":   false,
-		"memory_index":  false,
-		"memory_fetch":  false,
-		"memory_add":    false,
+		"memory_search":   false,
+		"memory_list":     false,
+		"memory_index":    false,
+		"memory_fetch":    false,
+		"memory_add":      false,
+		"memory_downrank": false,
 	}
 	for _, tool := range tools {
 		if _, ok := wantNames[tool.Name]; !ok {
@@ -730,8 +731,8 @@ func TestServeLoopAndLargePayload(t *testing.T) {
 		t.Fatalf("unexpected reply 2: %+v", r2)
 	}
 	tools := r3["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(tools))
+	if len(tools) != len(Tools()) {
+		t.Fatalf("expected %d tools, got %d", len(Tools()), len(tools))
 	}
 	r4Res := r4["result"].(map[string]any)
 	if isToolError(r4Res) {
@@ -1380,5 +1381,208 @@ func TestMemoryAddProtectionAndForce(t *testing.T) {
 	}
 	if _, hasPinned := updated["pinned"]; hasPinned {
 		t.Fatalf("expected pinned omitted when false, got %+v", updated)
+	}
+}
+
+func TestMCPDomainDownrankAndQueryForwarding(t *testing.T) {
+	vecs := map[string][]float64{
+		"deploy checklist": {1.0, 0.0, 0.0},
+		"Target Note":      {0.99, 0.14, 0.0},
+		"Ops Note 1":       {0.95, 0.31, 0.0},
+		"Ops Note 2":       {0.92, 0.39, 0.0},
+		"Ops Note 3":       {0.89, 0.45, 0.0},
+		"Ops Note 4":       {0.85, 0.52, 0.0},
+		"Ops Note 5":       {0.80, 0.60, 0.0},
+	}
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		if v, ok := vecs[text]; ok {
+			return v, nil
+		}
+		if idx := strings.Index(text, "\n\n"); idx > 0 {
+			if v, ok := vecs[text[:idx]]; ok {
+				return v, nil
+			}
+		}
+		return []float64{0.5, 0.5, 0.5}, nil
+	}}
+
+	env := newMCPTestEnvWithEmbedder(t, emb)
+	env.store.SetDedupThreshold(0)
+
+	// Verify schemas expose domain and downrank_weight on memory_search & memory_index,
+	// and memory_downrank has required id/domain plus optional weight/reason.
+	byName := make(map[string]Tool)
+	for _, tool := range Tools() {
+		byName[tool.Name] = tool
+	}
+	for _, name := range []string{"memory_search", "memory_index"} {
+		props := byName[name].InputSchema["properties"].(map[string]any)
+		for _, prop := range []string{"domain", "downrank_weight"} {
+			if _, ok := props[prop]; !ok {
+				t.Fatalf("expected %q in %s schema", prop, name)
+			}
+		}
+	}
+	drProps := byName["memory_downrank"].InputSchema["properties"].(map[string]any)
+	for _, prop := range []string{"id", "domain", "weight", "reason"} {
+		if _, ok := drProps[prop]; !ok {
+			t.Fatalf("expected %q in memory_downrank schema", prop)
+		}
+	}
+
+	env.seed(store.UpsertInput{
+		ID:      "mcp-target",
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Target Note",
+		Content: "deploy checklist deploy checklist deploy checklist primary reference.",
+		Tags:    []string{"domain:brand"},
+	})
+	for i := 1; i <= 5; i++ {
+		env.seed(store.UpsertInput{
+			ID:      "mcp-ops-" + string(rune('0'+i)),
+			Bucket:  "team",
+			Scope:   "ops",
+			Title:   "Ops Note " + string(rune('0'+i)),
+			Content: "Production deploy checklist for ops service.",
+			Tags:    []string{"domain:ops"},
+		})
+	}
+
+	// Read-only MCP server blocks memory_downrank.
+	roSrv := env.newServer(func(c *Config) { c.AllowWrite = false })
+	denied := env.callTool(roSrv, "memory_downrank", map[string]any{
+		"id":     "mcp-target",
+		"domain": "domain:ops",
+	})
+	if !isToolError(denied) || !strings.Contains(resultText(t, denied), "read-only") {
+		t.Fatalf("expected read-only error for memory_downrank, got %+v", denied)
+	}
+
+	// Write-enabled MCP server executes memory_downrank.
+	rwSrv := env.newServer(func(c *Config) { c.AllowWrite = true })
+	drRes := env.callTool(rwSrv, "memory_downrank", map[string]any{
+		"id":     "mcp-target",
+		"domain": "domain:ops",
+		"weight": 0.2,
+		"reason": "brand checklist is noisy in ops",
+	})
+	if isToolError(drRes) {
+		t.Fatalf("memory_downrank failed: %s", resultText(t, drRes))
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, drRes)), &rec); err != nil {
+		t.Fatalf("decode memory_downrank response: %v", err)
+	}
+	if rec["memory_id"] != "mcp-target" || rec["domain"] != "domain:ops" || rec["count"] != float64(1) || rec["weight"] != float64(0.2) {
+		t.Fatalf("unexpected memory_downrank record: %+v", rec)
+	}
+
+	// memory_search forwards domain=domain:ops and drops mcp-target below top-5.
+	opsSearch := env.callTool(roSrv, "memory_search", map[string]any{
+		"query":  "deploy checklist",
+		"bucket": "team",
+		"domain": "domain:ops",
+		"limit":  10,
+	})
+	if isToolError(opsSearch) {
+		t.Fatalf("memory_search ops failed: %s", resultText(t, opsSearch))
+	}
+	var opsPayload struct {
+		Results []struct {
+			ID    string  `json:"id"`
+			Score float64 `json:"score"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, opsSearch)), &opsPayload); err != nil {
+		t.Fatalf("decode ops search: %v", err)
+	}
+	targetIdx := -1
+	var opsScore float64
+	for i, r := range opsPayload.Results {
+		if r.ID == "mcp-target" {
+			targetIdx = i
+			opsScore = r.Score
+			break
+		}
+	}
+	if targetIdx < 5 {
+		t.Fatalf("expected mcp-target below top-5 in MCP domain:ops search, got index %d", targetIdx)
+	}
+
+	// memory_search forwards downrank_weight override (0.95 keeps score much higher than 0.2).
+	overrideSearch := env.callTool(roSrv, "memory_search", map[string]any{
+		"query":           "deploy checklist",
+		"bucket":          "team",
+		"domain":          "domain:ops",
+		"downrank_weight": 0.95,
+		"limit":           10,
+	})
+	if isToolError(overrideSearch) {
+		t.Fatalf("memory_search override failed: %s", resultText(t, overrideSearch))
+	}
+	var overridePayload struct {
+		Results []struct {
+			ID    string  `json:"id"`
+			Score float64 `json:"score"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, overrideSearch)), &overridePayload); err != nil {
+		t.Fatalf("decode override search: %v", err)
+	}
+	var overrideScore float64
+	for _, r := range overridePayload.Results {
+		if r.ID == "mcp-target" {
+			overrideScore = r.Score
+			break
+		}
+	}
+	if overrideScore <= opsScore*3 {
+		t.Fatalf("expected downrank_weight=0.95 score (%.6f) to be significantly higher than weight=0.2 score (%.6f)", overrideScore, opsScore)
+	}
+
+	// memory_index forwards domain and downrank_weight.
+	idxRes := env.callTool(roSrv, "memory_index", map[string]any{
+		"query":  "deploy checklist",
+		"bucket": "team",
+		"domain": "domain:ops",
+		"limit":  10,
+	})
+	if isToolError(idxRes) {
+		t.Fatalf("memory_index ops failed: %s", resultText(t, idxRes))
+	}
+	var idxPayload struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, idxRes)), &idxPayload); err != nil {
+		t.Fatalf("decode index: %v", err)
+	}
+	idxPos := -1
+	for i, it := range idxPayload.Items {
+		if it.ID == "mcp-target" {
+			idxPos = i
+			break
+		}
+	}
+	if idxPos < 5 {
+		t.Fatalf("expected mcp-target below top-5 in MCP memory_index domain:ops, got index %d", idxPos)
+	}
+
+	// Invalid downrank_weight / weight arguments return tool errors.
+	if !isToolError(env.callTool(roSrv, "memory_search", map[string]any{
+		"query":           "deploy checklist",
+		"domain":          "domain:ops",
+		"downrank_weight": 1.0,
+	})) {
+		t.Fatalf("expected tool error for downrank_weight=1.0 on memory_search")
+	}
+	if !isToolError(env.callTool(rwSrv, "memory_downrank", map[string]any{
+		"id":     "mcp-target",
+		"domain": "domain:ops",
+		"weight": 0.0,
+	})) {
+		t.Fatalf("expected tool error for weight=0.0 on memory_downrank")
 	}
 }

@@ -169,6 +169,12 @@ func TestServeRejectsInvalidRetrievalFlags(t *testing.T) {
 		{"serve", "--dedup-threshold", "NaN"},
 		{"serve", "--dedup-threshold", "Inf"},
 		{"serve", "--dedup-mode", "replace"},
+		{"serve", "--downrank-weight", "0"},
+		{"serve", "--downrank-weight", "-0.2"},
+		{"serve", "--downrank-weight", "1"},
+		{"serve", "--downrank-weight", "1.5"},
+		{"serve", "--downrank-weight", "NaN"},
+		{"serve", "--downrank-weight", "Inf"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -191,6 +197,7 @@ func TestServeAcceptsDedupAndProvenanceFlags(t *testing.T) {
 		"--db", "",
 		"--dedup-threshold", "0.85",
 		"--dedup-mode", "link",
+		"--downrank-weight", "0.3",
 		"--require-provenance",
 	}, strings.NewReader(""), &stdout, &stderr)
 	if code != 1 {

@@ -478,8 +478,8 @@ func TestSchemaV4ToV5Migration(t *testing.T) {
 	}
 	defer st.Close()
 
-	if st.SchemaVersion() != SchemaVersion || SchemaVersion != 7 {
-		t.Fatalf("expected SchemaVersion=7, got %d", st.SchemaVersion())
+	if st.SchemaVersion() != SchemaVersion || SchemaVersion < 7 {
+		t.Fatalf("expected SchemaVersion>=7 matching constant, got %d (const %d)", st.SchemaVersion(), SchemaVersion)
 	}
 
 	mem, err := st.GetMemory(ctx, "v4-1", "test", WithNoTrack(true))

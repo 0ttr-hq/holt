@@ -232,6 +232,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handleSupersedeMemory(w, r, memID)
 			return
 		}
+		if strings.HasSuffix(rest, "/downrank") {
+			memID := strings.TrimSuffix(rest, "/downrank")
+			if memID == "" || strings.Contains(memID, "/") {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+				return
+			}
+			switch r.Method {
+			case http.MethodPost:
+				s.handleDownrankMemory(w, r, memID)
+			case http.MethodDelete:
+				s.handleClearDownrank(w, r, memID)
+			case http.MethodGet:
+				s.handleListDownranks(w, r, memID)
+			default:
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			}
+			return
+		}
 		memID := rest
 		if memID == "" || strings.Contains(memID, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
@@ -539,6 +557,18 @@ func parseNonNegativeFloatQueryParam(raw string) (*float64, error) {
 	return &f, nil
 }
 
+func parseDownrankWeightQueryParam(raw string) (*float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	f, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || f <= 0 || f >= 1 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, errors.New("must be a finite number strictly between 0 and 1")
+	}
+	return &f, nil
+}
+
 func parseBoolQueryParam(raw string) bool {
 	return isTruthyFlag(raw)
 }
@@ -573,6 +603,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recency_half_life_days must be a non-negative number"})
 		return
 	}
+	downrankWeight, err := parseDownrankWeightQueryParam(q.Get("downrank_weight"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "downrank_weight must be a finite number strictly between 0 and 1"})
+		return
+	}
 
 	res, err := s.store.Search(r.Context(), store.SearchParams{
 		Query:               q.Get("q"),
@@ -587,6 +622,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		NoTrack:             isNoTrack(r),
 		RRFK:                rrfK,
 		RecencyHalfLifeDays: halfLifeDays,
+		Domain:              q.Get("domain"),
+		DownrankWeight:      downrankWeight,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -618,6 +655,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recency_half_life_days must be a non-negative number"})
 		return
 	}
+	downrankWeight, err := parseDownrankWeightQueryParam(q.Get("downrank_weight"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "downrank_weight must be a finite number strictly between 0 and 1"})
+		return
+	}
 
 	res, err := s.store.Index(r.Context(), store.IndexParams{
 		Query:               q.Get("q"),
@@ -632,6 +674,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Offset:              offset,
 		RRFK:                rrfK,
 		RecencyHalfLifeDays: halfLifeDays,
+		Domain:              q.Get("domain"),
+		DownrankWeight:      downrankWeight,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -639,6 +683,59 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordTelemetry(telemetry.EventAPIMemoryIndex)
 	writeJSON(w, http.StatusOK, res)
+}
+
+type downrankRequest struct {
+	Domain string   `json:"domain"`
+	Weight *float64 `json:"weight"`
+	Reason string   `json:"reason"`
+}
+
+func (s *Server) handleDownrankMemory(w http.ResponseWriter, r *http.Request, id string) {
+	var req downrankRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+	rec, err := s.store.DownrankMemory(r.Context(), store.DownrankInput{
+		MemoryID: id,
+		Domain:   req.Domain,
+		Weight:   req.Weight,
+		Reason:   req.Reason,
+		Caller:   strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleClearDownrank(w http.ResponseWriter, r *http.Request, id string) {
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	deleted, err := s.store.ClearDownrank(r.Context(), id, domain)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":   deleted,
+		"memory_id": id,
+		"domain":    domain,
+	})
+}
+
+func (s *Server) handleListDownranks(w http.ResponseWriter, r *http.Request, id string) {
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	records, err := s.store.ListDownranks(r.Context(), id, domain)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory_id": id,
+		"count":     len(records),
+		"downranks": records,
+	})
 }
 
 func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request, id string) {
