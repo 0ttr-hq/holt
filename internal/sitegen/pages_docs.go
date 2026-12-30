@@ -10,6 +10,8 @@ func docsPage() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "weekly",
 		Priority:    "0.9",
+		OGImage:     "/assets/og/docs.png",
+		OGImageAlt:  "Holt technical documentation: install, CLI, MCP stdio, and HTTP API reference.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Docs"},
@@ -40,6 +42,10 @@ export HOLT_TOKEN="$(openssl rand -base64 32)"
   <div class="callout">
     <p><strong>Optional Ollama vectors:</strong> Holt connects to <code>http://127.0.0.1:11434/api/embed</code> with <code>nomic-embed-text</code> by default. Pass <code>--ollama-url ""</code> to run strictly in FTS5-only mode. If Ollama is unreachable, Holt falls back to FTS5 automatically without failing writes or queries.</p>
   </div>
+  <figure class="demo-figure">
+    <img src="/assets/demos/install-and-write.svg" alt="Terminal walkthrough showing SHA-256 verified single-binary Holt installation and a zero-LLM SQLite memory write." width="880" height="636" loading="lazy">
+    <figcaption><strong>Walkthrough:</strong> Single-binary install, <code>holt serve</code> startup, and zero-LLM memory write.</figcaption>
+  </figure>
 </section>
 
 <section id="cli" class="section">
@@ -103,6 +109,10 @@ export HOLT_TOKEN="$(openssl rand -base64 32)"
 <section id="mcp" class="section">
   <h2>MCP stdio server configuration</h2>
   <p><code>holt mcp</code> exposes 5 tools over stdio with zero third-party bridge scripts: <code>memory_search</code>, <code>memory_list</code>, <code>memory_index</code>, <code>memory_fetch</code>, and write-gated <code>memory_add</code>. Reads work by default; set <code>HOLT_MCP_ALLOW_WRITE=1</code> (or pass <code>-allow-write</code>) to enable writes with mandatory provenance metadata (<code>source_ref</code> and <code>author_profile</code>).</p>
+  <figure class="demo-figure">
+    <img src="/assets/demos/supersession-and-mcp.svg" alt="Terminal walkthrough showing temporal supersession and hybrid MCP memory_search JSON-RPC output." width="880" height="614" loading="lazy">
+    <figcaption><strong>Walkthrough:</strong> Deterministic temporal supersession and hybrid retrieval over <code>holt mcp</code>.</figcaption>
+  </figure>
 
   <h3>Claude Code (<code>.mcp.json</code> or <code>~/.claude.json</code>)</h3>
   <pre><code>{
@@ -322,6 +332,8 @@ func migrateFromMem0Page() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "monthly",
 		Priority:    "0.8",
+		OGImage:     "/assets/og/migrate-mem0.png",
+		OGImageAlt:  "Migrate from Mem0 to self-hosted Holt SQLite memory.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Docs", Path: "/docs/"},
@@ -463,6 +475,8 @@ func migrateFromMarkdownPage() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "monthly",
 		Priority:    "0.8",
+		OGImage:     "/assets/og/migrate-markdown.png",
+		OGImageAlt:  "Migrate Markdown notes to Holt ranked hybrid recall.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Docs", Path: "/docs/"},

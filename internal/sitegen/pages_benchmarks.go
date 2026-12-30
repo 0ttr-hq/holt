@@ -10,6 +10,8 @@ func benchmarksPage() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "monthly",
 		Priority:    "0.9",
+		OGImage:     "/assets/og/benchmarks.png",
+		OGImageAlt:  "Holt search quality and latency benchmarks.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Benchmarks"},

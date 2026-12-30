@@ -10,6 +10,8 @@ func comparePage() Page {
 		ArticleType: "WebPage",
 		ChangeFreq:  "weekly",
 		Priority:    "0.9",
+		OGImage:     "/assets/og/compare.png",
+		OGImageAlt:  "Compare Holt vs. Mem0, Zep, and flat-file Markdown agent memory.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Compare"},
@@ -163,6 +165,8 @@ func compareMem0Page() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "monthly",
 		Priority:    "0.8",
+		OGImage:     "/assets/og/compare-mem0.png",
+		OGImageAlt:  "Holt vs. Mem0 architecture and cost comparison.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Compare", Path: "/compare/"},
@@ -282,6 +286,8 @@ func compareZepPage() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "monthly",
 		Priority:    "0.8",
+		OGImage:     "/assets/og/compare-zep.png",
+		OGImageAlt:  "Holt vs. Zep and Graphiti architecture comparison.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Compare", Path: "/compare/"},
@@ -402,6 +408,8 @@ func compareMarkdownPage() Page {
 		ArticleType: "TechArticle",
 		ChangeFreq:  "monthly",
 		Priority:    "0.8",
+		OGImage:     "/assets/og/compare-markdown.png",
+		OGImageAlt:  "Holt vs. flat-file Markdown memory comparison.",
 		Breadcrumbs: []Breadcrumb{
 			{Name: "Home", Path: "/"},
 			{Name: "Compare", Path: "/compare/"},

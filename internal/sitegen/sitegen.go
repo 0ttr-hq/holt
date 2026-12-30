@@ -2,6 +2,7 @@ package sitegen
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,8 @@ type Page struct {
 	ChangeFreq  string
 	Priority    string
 	NoIndex     bool
+	OGImage     string
+	OGImageAlt  string
 	Breadcrumbs []Breadcrumb
 	BodyHTML    string
 	FAQs        []FAQItem
@@ -140,6 +143,29 @@ func Build(opts Options) (*Result, error) {
 			return nil, err
 		}
 		written = append(written, sf.rel)
+	}
+
+	err = fs.WalkDir(embeddedStatic, "static", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel := strings.TrimPrefix(path, "static/")
+		data, readErr := embeddedStatic.ReadFile(path)
+		if readErr != nil {
+			return fmt.Errorf("read embedded %q: %w", path, readErr)
+		}
+		target := filepath.Join(outDir, filepath.FromSlash(rel))
+		if writeErr := writeStaticFile(target, data); writeErr != nil {
+			return writeErr
+		}
+		written = append(written, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("copy embedded static assets: %w", err)
 	}
 
 	return &Result{
