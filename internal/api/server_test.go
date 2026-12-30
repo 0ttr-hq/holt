@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0ttr-hq/holt/internal/embed"
 	"github.com/0ttr-hq/holt/internal/store"
@@ -320,8 +322,19 @@ func TestTwoPhaseRecallAnalyticsAndSyncHTTP(t *testing.T) {
 	if _, hasContent := firstItem["content"]; hasContent {
 		t.Fatalf("index item must not contain full content: %+v", firstItem)
 	}
-	if !strings.HasSuffix(firstItem["summary"].(string), "...") {
-		t.Fatalf("expected truncated summary: %+v", firstItem)
+	summary := firstItem["summary"].(string)
+	if utf8.RuneCountInString(summary) > store.IndexSummaryMaxRunes {
+		t.Fatalf("expected summary <= %d runes, got %d: %q", store.IndexSummaryMaxRunes, utf8.RuneCountInString(summary), summary)
+	}
+	if strings.ContainsAny(summary, "\n\r\t") {
+		t.Fatalf("expected single-line summary, got %q", summary)
+	}
+	parts := strings.Split(summary, " | ")
+	if len(parts) != 4 || parts[0] != "rec-1" || parts[2] != "domain:backend" || parts[3] != "WAL mode settings" {
+		t.Fatalf("unexpected standardized index summary: %q", summary)
+	}
+	if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(parts[1]) {
+		t.Fatalf("unexpected date field in summary: %q", parts[1])
 	}
 
 	// Phase 2: GET /memories/<id>

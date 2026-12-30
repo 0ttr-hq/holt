@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -11,9 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0ttr-hq/holt/internal/api"
 	"github.com/0ttr-hq/holt/internal/embed"
@@ -482,8 +485,19 @@ func TestSearchListIndexFetchTools(t *testing.T) {
 	if _, hasContent := idxItem["content"]; hasContent {
 		t.Fatalf("memory_index item must not include full content: %+v", idxItem)
 	}
-	if !strings.HasSuffix(idxItem["summary"].(string), "...") {
-		t.Fatalf("expected truncated summary, got %+v", idxItem)
+	idxSummary := idxItem["summary"].(string)
+	if utf8.RuneCountInString(idxSummary) > store.IndexSummaryMaxRunes {
+		t.Fatalf("expected summary <= %d runes, got %d: %q", store.IndexSummaryMaxRunes, utf8.RuneCountInString(idxSummary), idxSummary)
+	}
+	if strings.ContainsAny(idxSummary, "\n\r\t") {
+		t.Fatalf("expected single-line summary, got %q", idxSummary)
+	}
+	idxParts := strings.Split(idxSummary, " | ")
+	if len(idxParts) != 4 || idxParts[0] != "mem-1" || idxParts[2] != "domain:infra" || idxParts[3] != "Zebrafish gateway" {
+		t.Fatalf("unexpected standardized index summary: %q", idxSummary)
+	}
+	if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(idxParts[1]) {
+		t.Fatalf("unexpected date field in summary: %q", idxParts[1])
 	}
 
 	// memory_index with query and pagination offset.
@@ -1584,5 +1598,134 @@ func TestMCPDomainDownrankAndQueryForwarding(t *testing.T) {
 		"weight": 0.0,
 	})) {
 		t.Fatalf("expected tool error for weight=0.0 on memory_downrank")
+	}
+}
+
+func TestMemoryIndexStandardizedSummary20Records(t *testing.T) {
+	env := newMCPTestEnv(t)
+	env.store.SetDedupThreshold(0)
+	srv := env.newServer()
+
+	// Seed 20 diverse records across dates, domains, scopes, buckets, unicode,
+	// pipes, multiline titles, and very long titles. All share the keyword
+	// "atlasindex" in content so both recent mode and query mode return all 20.
+	baseTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	records := []store.UpsertInput{
+		{ID: "idx-01", Bucket: "team", Scope: "ops", Title: "Deploy pipeline overview", Content: "atlasindex deployment notes", Tags: []string{"domain:ops", "ci"}},
+		{ID: "idx-02", Bucket: "team", Scope: "backend", Title: "Multiple domain tags pick first", Content: "atlasindex multi-domain", Tags: []string{"misc", "domain:infra", "domain:ops"}},
+		{ID: "idx-03", Bucket: "team", Scope: "Backend Services", Title: "Scope fallback slug", Content: "atlasindex scope slug", Tags: []string{"api"}},
+		{ID: "idx-04", Bucket: "personal", Scope: "global", Title: "Personal global scope", Content: "atlasindex personal note", Tags: []string{"prefs"}},
+		{ID: "idx-05", Bucket: "team", Scope: "analytics", Title: strings.Repeat("Long headline segment ", 20), Content: "atlasindex long title", Tags: []string{"domain:data"}},
+		{ID: "idx-06", Bucket: "team", Scope: "i18n", Title: strings.Repeat("日本語テスト🚀", 40), Content: "atlasindex unicode CJK emoji", Tags: []string{"domain:i18n"}},
+		{ID: "idx-07", Bucket: "team", Scope: "ops", Title: "Pipe | separated | title\nwith\tnewlines\r\nand tabs", Content: "atlasindex sanitized title", Tags: []string{"domain:ops"}},
+		{ID: "idx-08", Bucket: "team", Scope: "sec", Title: "Rotate TLS certificates", Content: "atlasindex security certs", Tags: []string{"domain:security"}},
+		{ID: "idx-09", Bucket: "personal", Scope: "notes", Title: "Vim keybindings", Content: "atlasindex editor setup", Tags: []string{"editor"}},
+		{ID: "idx-10", Bucket: "team", Scope: "frontend", Title: "Design tokens v3", Content: "atlasindex design system", Tags: []string{"domain:ui"}},
+		{ID: "idx-11", Bucket: "team", Scope: "data-eng", Title: "Warehouse partitioning", Content: "atlasindex warehouse", Tags: []string{"sql"}},
+		{ID: "idx-12", Bucket: "team", Scope: "qa", Title: "Flaky test triage | queue", Content: "atlasindex qa process", Tags: []string{"domain:qa"}},
+		{ID: "idx-13", Bucket: "personal", Scope: "reading", Title: "Distributed consensus paper", Content: "atlasindex raft notes", Tags: []string{"domain:research"}},
+		{ID: "idx-14", Bucket: "team", Scope: "billing", Title: "Invoice reconciliation\nchecklist", Content: "atlasindex billing flow", Tags: []string{"finance"}},
+		{ID: "idx-15", Bucket: "team", Scope: "mobile", Title: "iOS release checklist 📱", Content: "atlasindex mobile release", Tags: []string{"domain:mobile"}},
+		{ID: "idx-16", Bucket: "team", Scope: "platform", Title: "SQLite busy timeout tuning", Content: "atlasindex sqlite tuning", Tags: []string{"domain:storage"}},
+		{ID: "idx-17", Bucket: "personal", Scope: "career", Title: "Quarterly review goals", Content: "atlasindex goals", Tags: []string{"planning"}},
+		{ID: "idx-18", Bucket: "team", Scope: "support", Title: "Escalation matrix | tier-2", Content: "atlasindex support triage", Tags: []string{"domain:support"}},
+		{ID: "idx-19", Bucket: "team", Scope: "ml", Title: strings.Repeat("Embedding benchmark detail ", 15), Content: "atlasindex embedding eval", Tags: []string{"domain:ml"}},
+		{ID: "idx-20", Bucket: "team", Scope: "sre", Title: "On-call handoff\ttemplate", Content: "atlasindex oncall handoff", Tags: []string{"domain:sre"}},
+	}
+	if len(records) != 20 {
+		t.Fatalf("expected 20 seed records, got %d", len(records))
+	}
+
+	for i, rec := range records {
+		ts := baseTime.AddDate(0, 0, i)
+		env.store.SetNowFunc(func() time.Time { return ts })
+		env.seed(rec)
+	}
+
+	headlineRE := regexp.MustCompile(`^[^\s|]+ \| \d{4}-\d{2}-\d{2} \| domain:[^\s|]+ \| .+$`)
+
+	verifyIndexCall := func(modeName string, args map[string]any) map[string]string {
+		t.Helper()
+		res := env.callTool(srv, "memory_index", args)
+		if isToolError(res) {
+			t.Fatalf("%s memory_index failed: %s", modeName, resultText(t, res))
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(resultText(t, res)), &payload); err != nil {
+			t.Fatalf("%s decode memory_index payload: %v", modeName, err)
+		}
+		if payload["count"] != float64(20) || payload["total"] != float64(20) {
+			t.Fatalf("%s expected count=20 total=20, got count=%v total=%v", modeName, payload["count"], payload["total"])
+		}
+		items := payload["items"].([]any)
+		if len(items) != 20 {
+			t.Fatalf("%s expected 20 items, got %d", modeName, len(items))
+		}
+
+		summariesByID := make(map[string]string, len(items))
+		for i, rawItem := range items {
+			item := rawItem.(map[string]any)
+			id := item["id"].(string)
+			summary := item["summary"].(string)
+			if utf8.RuneCountInString(summary) > store.IndexSummaryMaxRunes {
+				t.Fatalf("%s item %d (%s): summary exceeds %d runes (%d): %q", modeName, i, id, store.IndexSummaryMaxRunes, utf8.RuneCountInString(summary), summary)
+			}
+			if strings.ContainsAny(summary, "\n\r\t") {
+				t.Fatalf("%s item %d (%s): summary is not single-line: %q", modeName, i, id, summary)
+			}
+			if !headlineRE.MatchString(summary) {
+				t.Fatalf("%s item %d (%s): summary does not match headline pattern: %q", modeName, i, id, summary)
+			}
+			parts := strings.Split(summary, " | ")
+			if len(parts) != 4 {
+				t.Fatalf("%s item %d (%s): expected 4 parts, got %d: %q", modeName, i, id, len(parts), summary)
+			}
+			if parts[0] != id {
+				t.Fatalf("%s item %d (%s): field 0 = %q, want %q", modeName, i, id, parts[0], id)
+			}
+			summariesByID[id] = summary
+		}
+		for i := 1; i <= 20; i++ {
+			wantID := fmt.Sprintf("idx-%02d", i)
+			if _, ok := summariesByID[wantID]; !ok {
+				t.Fatalf("%s missing expected record %s", modeName, wantID)
+			}
+		}
+		return summariesByID
+	}
+
+	recentSummaries := verifyIndexCall("recent", map[string]any{
+		"limit":  50,
+		"offset": 0,
+	})
+	querySummaries := verifyIndexCall("query", map[string]any{
+		"query":  "atlasindex",
+		"limit":  50,
+		"offset": 0,
+	})
+
+	// Spot-check deterministic formatting parity between recent and query modes.
+	for id, recentSum := range recentSummaries {
+		if querySummaries[id] != recentSum {
+			t.Fatalf("summary mismatch for %s: recent=%q query=%q", id, recentSum, querySummaries[id])
+		}
+	}
+	if got := recentSummaries["idx-01"]; got != "idx-01 | 2026-01-01 | domain:ops | Deploy pipeline overview" {
+		t.Fatalf("unexpected idx-01 summary: %q", got)
+	}
+	if got := recentSummaries["idx-02"]; got != "idx-02 | 2026-01-02 | domain:infra | Multiple domain tags pick first" {
+		t.Fatalf("unexpected idx-02 summary: %q", got)
+	}
+	if got := recentSummaries["idx-03"]; got != "idx-03 | 2026-01-03 | domain:backend-services | Scope fallback slug" {
+		t.Fatalf("unexpected idx-03 summary: %q", got)
+	}
+	if got := recentSummaries["idx-07"]; got != "idx-07 | 2026-01-07 | domain:ops | Pipe - separated - title with newlines and tabs" {
+		t.Fatalf("unexpected idx-07 summary: %q", got)
+	}
+	if !strings.HasSuffix(recentSummaries["idx-05"], "...") {
+		t.Fatalf("expected idx-05 long title to be truncated with '...': %q", recentSummaries["idx-05"])
+	}
+	if !strings.HasSuffix(recentSummaries["idx-06"], "...") {
+		t.Fatalf("expected idx-06 long unicode title to be truncated with '...': %q", recentSummaries["idx-06"])
 	}
 }
