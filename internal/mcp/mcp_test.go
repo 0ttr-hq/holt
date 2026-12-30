@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -147,38 +148,108 @@ func TestConfigFromEnvPrecedence(t *testing.T) {
 		"MEMORY_SERVICE_URL", "HOLT_URL",
 		"MEMORY_SERVICE_TOKEN", "HOLT_TOKEN",
 		"MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE",
-		"MEMORY_MCP_ALLOW_WRITE",
-		"MEMORY_MCP_HARNESS", "HOLT_CALLER",
+		"MEMORY_MCP_ALLOW_WRITE", "HOLT_MCP_ALLOW_WRITE",
+		"MEMORY_MCP_HARNESS", "HOLT_MCP_HARNESS", "HOLT_CALLER",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
 	}
 
-	// Defaults when empty.
-	cfg := ConfigFromEnv()
+	// Defaults when empty, with zero deprecation warnings.
+	var warnBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg := ConfigFromEnvWithLogger(logger)
 	if cfg.BaseURL != DefaultURL || cfg.Token != "" || cfg.TokenFile != "" || cfg.AllowWrite || cfg.Harness != DefaultHarness {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
-
-	// Fallback HOLT_* env vars.
-	t.Setenv("HOLT_URL", "http://127.0.0.1:9001")
-	t.Setenv("HOLT_TOKEN", "fallback-tok")
-	t.Setenv("HOLT_TOKEN_FILE", "/tmp/fallback.tok")
-	t.Setenv("HOLT_CALLER", "fallback-caller")
-	cfg = ConfigFromEnv()
-	if cfg.BaseURL != "http://127.0.0.1:9001" || cfg.Token != "fallback-tok" || cfg.TokenFile != "/tmp/fallback.tok" || cfg.Harness != "fallback-caller" {
-		t.Fatalf("unexpected fallback config: %+v", cfg)
+	if warnBuf.Len() != 0 {
+		t.Fatalf("expected 0 warnings when env vars blank, got: %q", warnBuf.String())
 	}
 
-	// Primary MEMORY_SERVICE_* / MEMORY_MCP_* override fallbacks.
+	// Legacy MEMORY_SERVICE_* / MEMORY_MCP_* fallbacks work and emit structured warnings without values.
+	const legacySecret = "legacy-mcp-secret-9911"
 	t.Setenv("MEMORY_SERVICE_URL", "http://127.0.0.1:9002")
-	t.Setenv("MEMORY_SERVICE_TOKEN", "primary-tok")
-	t.Setenv("MEMORY_SERVICE_TOKEN_FILE", "/tmp/primary.tok")
+	t.Setenv("MEMORY_SERVICE_TOKEN", legacySecret)
+	t.Setenv("MEMORY_SERVICE_TOKEN_FILE", "/tmp/legacy-mcp.tok")
 	t.Setenv("MEMORY_MCP_ALLOW_WRITE", "1")
-	t.Setenv("MEMORY_MCP_HARNESS", "primary-caller")
-	cfg = ConfigFromEnv()
-	if cfg.BaseURL != "http://127.0.0.1:9002" || cfg.Token != "primary-tok" || cfg.TokenFile != "/tmp/primary.tok" || !cfg.AllowWrite || cfg.Harness != "primary-caller" {
-		t.Fatalf("unexpected primary config: %+v", cfg)
+	t.Setenv("MEMORY_MCP_HARNESS", "legacy-caller")
+
+	cfg = ConfigFromEnvWithLogger(logger)
+	if cfg.BaseURL != "http://127.0.0.1:9002" || cfg.Token != legacySecret || cfg.TokenFile != "/tmp/legacy-mcp.tok" || !cfg.AllowWrite || cfg.Harness != "legacy-caller" {
+		t.Fatalf("unexpected legacy fallback config: %+v", cfg)
+	}
+	warnOut := warnBuf.String()
+	warnLines := strings.Split(strings.TrimSpace(warnOut), "\n")
+	if len(warnLines) != 5 {
+		t.Fatalf("expected 5 deprecation warnings, got %d:\n%s", len(warnLines), warnOut)
+	}
+	for _, pair := range [][2]string{
+		{"MEMORY_SERVICE_URL", "HOLT_URL"},
+		{"MEMORY_SERVICE_TOKEN", "HOLT_TOKEN"},
+		{"MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE"},
+		{"MEMORY_MCP_ALLOW_WRITE", "HOLT_MCP_ALLOW_WRITE"},
+		{"MEMORY_MCP_HARNESS", "HOLT_MCP_HARNESS"},
+	} {
+		wantLegacy := "legacy_var=" + pair[0]
+		wantReplacement := "replacement_var=" + pair[1]
+		matched := 0
+		for _, line := range warnLines {
+			var hasLegacy, hasReplacement bool
+			for _, field := range strings.Fields(line) {
+				if field == wantLegacy {
+					hasLegacy = true
+				}
+				if field == wantReplacement {
+					hasReplacement = true
+				}
+			}
+			if hasLegacy && hasReplacement {
+				matched++
+			}
+		}
+		if matched != 1 {
+			t.Fatalf("expected 1 deprecation warning for %s -> %s, got %d in:\n%s", pair[0], pair[1], matched, warnOut)
+		}
+	}
+	if strings.Contains(warnOut, legacySecret) || strings.Contains(warnOut, "/tmp/legacy-mcp.tok") || strings.Contains(warnOut, "legacy-caller") {
+		t.Fatalf("deprecation warnings leaked env values: %q", warnOut)
+	}
+
+	// HOLT_CALLER overrides MEMORY_MCP_HARNESS without emitting a warning for harness.
+	warnBuf.Reset()
+	t.Setenv("HOLT_CALLER", "caller-agent")
+	cfg = ConfigFromEnvWithLogger(logger)
+	if cfg.Harness != "caller-agent" {
+		t.Fatalf("expected HOLT_CALLER to override MEMORY_MCP_HARNESS, got %q", cfg.Harness)
+	}
+	if strings.Contains(warnBuf.String(), "MEMORY_MCP_HARNESS") {
+		t.Fatalf("expected no MEMORY_MCP_HARNESS warning when HOLT_CALLER set, got: %q", warnBuf.String())
+	}
+
+	// Canonical HOLT_* override legacy vars and HOLT_CALLER, emitting zero warnings.
+	warnBuf.Reset()
+	t.Setenv("HOLT_URL", "http://127.0.0.1:9001")
+	t.Setenv("HOLT_TOKEN", "canonical-tok")
+	t.Setenv("HOLT_TOKEN_FILE", "/tmp/canonical.tok")
+	t.Setenv("HOLT_MCP_ALLOW_WRITE", "0")
+	t.Setenv("HOLT_MCP_HARNESS", "canonical-harness")
+
+	cfg = ConfigFromEnvWithLogger(logger)
+	if cfg.BaseURL != "http://127.0.0.1:9001" || cfg.Token != "canonical-tok" || cfg.TokenFile != "/tmp/canonical.tok" || cfg.AllowWrite || cfg.Harness != "canonical-harness" {
+		t.Fatalf("unexpected canonical config: %+v", cfg)
+	}
+	if warnBuf.Len() != 0 {
+		t.Fatalf("expected 0 warnings when canonical HOLT_* vars are set, got: %q", warnBuf.String())
+	}
+
+	// HOLT_MCP_ALLOW_WRITE accepts "1" and case-insensitive "true" via ConfigFromEnv too.
+	t.Setenv("HOLT_MCP_ALLOW_WRITE", "TRUE")
+	if !ConfigFromEnv().AllowWrite {
+		t.Fatalf("expected HOLT_MCP_ALLOW_WRITE=TRUE to enable write")
+	}
+	t.Setenv("HOLT_MCP_ALLOW_WRITE", "1")
+	if !ConfigFromEnv().AllowWrite {
+		t.Fatalf("expected HOLT_MCP_ALLOW_WRITE=1 to enable write")
 	}
 }
 
