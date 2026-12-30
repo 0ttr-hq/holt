@@ -587,3 +587,180 @@ func TestDistillArchiveInactive90Days(t *testing.T) {
 		t.Fatalf("expected recent-active unarchived, got mem=%+v err=%v", activeMem, err)
 	}
 }
+
+func TestDistillProtectsPinnedAndLockedRecords(t *testing.T) {
+	ctx := context.Background()
+
+	// Memories in scope "ops" share identical embeddings so near-dup clustering would merge them if unprotected.
+	// Memories in scope "prune-check" have an orthogonal vector so they exercise decay and pruning directly.
+	emb := stubEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		if strings.Contains(text, "Prune target") {
+			return []float64{0.0, 1.0, 0.0}, nil
+		}
+		return []float64{1.0, 0.0, 0.0}, nil
+	}}
+	st, err := store.Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	day0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	current := day0
+	st.SetNowFunc(func() time.Time { return current })
+
+	pinnedTrue := true
+	verboseContent := strings.Repeat("Always verify database backup checksums before executing automated failover procedures in production environments. ", 4)
+
+	// 1. Pinned record (verbose, old, low-relevance, near-dup vector)
+	if _, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+		ID:      "prot-pin",
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Pinned invariant",
+		Content: verboseContent,
+		Tags:    []string{"ops"},
+		Pinned:  &pinnedTrue,
+	}); err != nil {
+		t.Fatalf("seed prot-pin: %v", err)
+	}
+
+	// 2. 7-day correction-locked record (verbose, old, low-relevance, near-dup vector)
+	if _, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+		ID:             "prot-lock",
+		Bucket:         "team",
+		Scope:          "ops",
+		Title:          "Corrected rule",
+		Content:        verboseContent,
+		Tags:           []string{"ops"},
+		CorrectionLock: true,
+	}); err != nil {
+		t.Fatalf("seed prot-lock: %v", err)
+	}
+
+	// 3. 7-day correction-locked record in isolated scope to verify decay and pruning after lock expiry.
+	if _, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+		ID:             "prot-lock-prune",
+		Bucket:         "team",
+		Scope:          "prune-check",
+		Title:          "Prune target locked",
+		Content:        "Prune target note under correction lock.",
+		Tags:           []string{"ops"},
+		CorrectionLock: true,
+	}); err != nil {
+		t.Fatalf("seed prot-lock-prune: %v", err)
+	}
+
+	// 4 & 5. Two unprotected near-duplicate records in scope "ops" (should merge with each other).
+	if _, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+		ID:      "unprot-1",
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Unprotected note A",
+		Content: "Routine note A.",
+		Tags:    []string{"ops"},
+	}); err != nil {
+		t.Fatalf("seed unprot-1: %v", err)
+	}
+	if _, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+		ID:      "unprot-2",
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Unprotected note B",
+		Content: "Routine note B.",
+		Tags:    []string{"ops"},
+	}); err != nil {
+		t.Fatalf("seed unprot-2: %v", err)
+	}
+
+	// Age all memories by 90 days with access_count=1 so unprotected ones decay and prune (relevance = 1/(1+90/30) = 0.25 < 0.5).
+	oldTS := day0.Add(-90 * 24 * time.Hour).Format(time.RFC3339)
+	for _, id := range []string{"prot-pin", "prot-lock", "prot-lock-prune", "unprot-1", "unprot-2"} {
+		if _, err := st.DB().Exec(
+			"UPDATE memories SET occurrence_count = 1, access_count = 1, last_accessed_at = ?, created_at = ?, updated_at = ? WHERE id = ?",
+			oldTS, oldTS, oldTS, id,
+		); err != nil {
+			t.Fatalf("age %s: %v", id, err)
+		}
+	}
+
+	// LLM attempts to merge, drop, and rewrite everything it sees; protected records must not be sent or mutated.
+	mockLLM := stubLLM{fn: func(_ context.Context, sysPrompt, userPrompt string) (string, error) {
+		if strings.Contains(userPrompt, "prot-pin") || strings.Contains(userPrompt, "prot-lock") {
+			if strings.Contains(sysPrompt, `"contradictions"`) || strings.Contains(sysPrompt, `"rewrites"`) {
+				t.Errorf("protected memory should not be passed to mutating LLM stage: prompt=%s", userPrompt)
+			}
+		}
+		return `{}`, nil
+	}}
+
+	// Run distiller on day 3 (lock still active).
+	current = day0.Add(3 * 24 * time.Hour)
+	d := NewDistiller(st, mockLLM, DefaultConfig())
+	d.SetNowFunc(func() time.Time { return current })
+
+	sum, err := d.Run(ctx)
+	if err != nil {
+		t.Fatalf("Run day 3: %v", err)
+	}
+
+	// Near-dup merge should only combine unprot-1 and unprot-2, never prot-pin or prot-lock.
+	if len(sum.NearDupMerged) != 1 {
+		t.Fatalf("expected 1 near-dup merge for unprotected pair, got %+v", sum.NearDupMerged)
+	}
+	if sum.NearDupMerged[0].KeptID == "prot-pin" || sum.NearDupMerged[0].KeptID == "prot-lock" {
+		t.Fatalf("protected record was selected as merge survivor: %+v", sum.NearDupMerged[0])
+	}
+	if len(sum.Rewritten) != 0 {
+		t.Fatalf("expected no protected memories rewritten, got %+v", sum.Rewritten)
+	}
+
+	// Verify prot-pin, prot-lock, and prot-lock-prune were neither decayed nor pruned and content is intact.
+	for _, id := range []string{"prot-pin", "prot-lock", "prot-lock-prune"} {
+		mem, err := st.GetMemory(ctx, id, "verify", store.WithNoTrack(true))
+		if err != nil {
+			t.Fatalf("protected memory %s missing after day 3 distill: %v", id, err)
+		}
+		if mem.AccessCount != 1 {
+			t.Fatalf("protected memory %s was decayed: access_count=%d want 1", id, mem.AccessCount)
+		}
+		if (id == "prot-pin" || id == "prot-lock") && mem.Content != strings.TrimSpace(verboseContent) {
+			t.Fatalf("protected memory %s content was altered", id)
+		}
+	}
+
+	// Advance past the 7-day lock (day 8): expired locked records become eligible for merging, decay, and pruning,
+	// while prot-pin remains protected.
+	current = day0.Add(8 * 24 * time.Hour)
+	dAfter := NewDistiller(st, nil, DefaultConfig())
+	dAfter.SetNowFunc(func() time.Time { return current })
+
+	sumAfter, err := dAfter.Run(ctx)
+	if err != nil {
+		t.Fatalf("Run day 8: %v", err)
+	}
+
+	foundPrunedLock := false
+	for _, p := range sumAfter.Pruned {
+		if p.ID == "prot-lock-prune" {
+			foundPrunedLock = true
+		}
+		if p.ID == "prot-pin" {
+			t.Fatalf("pinned memory must never be pruned: %+v", sumAfter.Pruned)
+		}
+	}
+	if !foundPrunedLock {
+		t.Fatalf("expected prot-lock-prune to be pruned after 7-day lock expired, got %+v", sumAfter)
+	}
+
+	if _, err := st.GetMemory(ctx, "prot-lock-prune", "verify", store.WithNoTrack(true)); err != store.ErrNotFound {
+		t.Fatalf("expected prot-lock-prune deleted after lock expiry, got err=%v", err)
+	}
+	if _, err := st.GetMemory(ctx, "prot-lock", "verify", store.WithNoTrack(true)); err != store.ErrNotFound {
+		t.Fatalf("expected prot-lock merged away after lock expiry, got err=%v", err)
+	}
+	pinStill, err := st.GetMemory(ctx, "prot-pin", "verify", store.WithNoTrack(true))
+	if err != nil || pinStill.AccessCount != 1 {
+		t.Fatalf("expected prot-pin intact after day 8 distill: mem=%+v err=%v", pinStill, err)
+	}
+}

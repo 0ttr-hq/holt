@@ -1293,3 +1293,92 @@ func TestMCPBiTemporalTiersAndSupersede(t *testing.T) {
 		t.Fatalf("expected isError for invalid valid_at")
 	}
 }
+
+func TestMemoryAddProtectionAndForce(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	// Verify memory_add schema exposes pinned, locked_until, correction_lock, and force.
+	for _, tool := range Tools() {
+		if tool.Name != "memory_add" {
+			continue
+		}
+		props := tool.InputSchema["properties"].(map[string]any)
+		for _, prop := range []string{"pinned", "locked_until", "correction_lock", "force"} {
+			if _, ok := props[prop]; !ok {
+				t.Fatalf("expected %q property in memory_add schema", prop)
+			}
+		}
+	}
+
+	day0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	env.store.SetNowFunc(func() time.Time { return day0 })
+
+	// Create pinned + correction-locked memory via MCP.
+	createRes := env.callTool(srv, "memory_add", map[string]any{
+		"id":              "mcp-prot-1",
+		"bucket":          "team",
+		"scope":           "ops",
+		"title":           "Pinned MCP record",
+		"content":         "Critical operational rule.",
+		"source_ref":      "docs/ops.md",
+		"author_profile":  "alice",
+		"pinned":          true,
+		"correction_lock": true,
+	})
+	if isToolError(createRes) {
+		t.Fatalf("memory_add pinned failed: %s", resultText(t, createRes))
+	}
+	var created map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, createRes)), &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	wantLock := day0.Add(store.DefaultCorrectionLockDuration).Format(time.RFC3339)
+	if created["pinned"] != true || created["locked_until"] != wantLock {
+		t.Fatalf("expected pinned=true and locked_until=%q, got %+v", wantLock, created)
+	}
+
+	// Non-forced overwrite returns a tool error (409 Conflict).
+	conflictRes := env.callTool(srv, "memory_add", map[string]any{
+		"id":             "mcp-prot-1",
+		"bucket":         "team",
+		"scope":          "ops",
+		"title":          "Unauthorized overwrite",
+		"content":        "Should be rejected.",
+		"source_ref":     "docs/ops.md",
+		"author_profile": "alice",
+	})
+	if !isToolError(conflictRes) || !strings.Contains(resultText(t, conflictRes), "409") {
+		t.Fatalf("expected 409 tool error on non-forced overwrite, got %+v", conflictRes)
+	}
+
+	// Forced overwrite succeeds and can update locked_until and unpin.
+	explicitLock := day0.Add(14 * 24 * time.Hour).Format(time.RFC3339)
+	forcedRes := env.callTool(srv, "memory_add", map[string]any{
+		"id":             "mcp-prot-1",
+		"bucket":         "team",
+		"scope":          "ops",
+		"title":          "Forced MCP update",
+		"content":        "Updated with explicit force.",
+		"source_ref":     "docs/ops.md",
+		"author_profile": "alice",
+		"pinned":         false,
+		"locked_until":   explicitLock,
+		"force":          true,
+	})
+	if isToolError(forcedRes) {
+		t.Fatalf("forced memory_add failed: %s", resultText(t, forcedRes))
+	}
+	var updated map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, forcedRes)), &updated); err != nil {
+		t.Fatalf("decode forced response: %v", err)
+	}
+	if updated["title"] != "Forced MCP update" || updated["locked_until"] != explicitLock {
+		t.Fatalf("unexpected forced update payload: %+v", updated)
+	}
+	if _, hasPinned := updated["pinned"]; hasPinned {
+		t.Fatalf("expected pinned omitted when false, got %+v", updated)
+	}
+}

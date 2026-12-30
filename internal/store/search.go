@@ -176,6 +176,8 @@ type SearchResult struct {
 	ArchivedAt    *string  `json:"archived_at,omitempty"`
 	CreatedAt     string   `json:"created_at"`
 	UpdatedAt     string   `json:"updated_at"`
+	Pinned        bool     `json:"pinned,omitempty"`
+	LockedUntil   *string  `json:"locked_until,omitempty"`
 	Score         float64  `json:"score"`
 	FTSScore      float64  `json:"fts_score"`
 	VectorScore   float64  `json:"vector_score"`
@@ -222,6 +224,8 @@ type IndexItem struct {
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
 	UpdatedAt       string   `json:"updated_at"`
+	Pinned          bool     `json:"pinned,omitempty"`
+	LockedUntil     *string  `json:"locked_until,omitempty"`
 	Score           *float64 `json:"score,omitempty"`
 }
 
@@ -469,6 +473,8 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 				ArchivedAt:    m.ArchivedAt,
 				CreatedAt:     m.CreatedAt,
 				UpdatedAt:     m.UpdatedAt,
+				Pinned:        m.Pinned,
+				LockedUntil:   m.LockedUntil,
 				Score:         0,
 				FTSScore:      0,
 				VectorScore:   0,
@@ -527,6 +533,8 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			ArchivedAt:    m.ArchivedAt,
 			CreatedAt:     m.CreatedAt,
 			UpdatedAt:     m.UpdatedAt,
+			Pinned:        m.Pinned,
+			LockedUntil:   m.LockedUntil,
 			Score:         round6(entry.combined),
 			FTSScore:      round6(entry.ftsScore),
 			VectorScore:   round6(entry.vectorScore),
@@ -645,6 +653,8 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 				OccurrenceCount: m.OccurrenceCount,
 				AccessCount:     m.AccessCount,
 				UpdatedAt:       m.UpdatedAt,
+				Pinned:          m.Pinned,
+				LockedUntil:     m.LockedUntil,
 			})
 		}
 		return IndexResponse{
@@ -698,6 +708,8 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			OccurrenceCount: m.OccurrenceCount,
 			AccessCount:     m.AccessCount,
 			UpdatedAt:       m.UpdatedAt,
+			Pinned:          m.Pinned,
+			LockedUntil:     m.LockedUntil,
 			Score:           &scoreVal,
 		})
 	}
@@ -856,6 +868,8 @@ func (s *Store) rankMemories(
 				validAt        sql.NullString
 				invalidAt      sql.NullString
 				archivedAt     sql.NullString
+				pinnedInt      int
+				lockedUntil    sql.NullString
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
@@ -863,7 +877,8 @@ func (s *Store) rankMemories(
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
 				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON,
 				&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID,
-				&m.Tier, &validAt, &invalidAt, &archivedAt, &bm25Rank,
+				&m.Tier, &validAt, &invalidAt, &archivedAt,
+				&pinnedInt, &lockedUntil, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
 				return "", 0, nil, fmt.Errorf("scan fts5 row: %w", err)
@@ -873,6 +888,7 @@ func (s *Store) rankMemories(
 			}
 			m.Tags = decodeTags(tagsJSON)
 			m.Mentions = decodeMentions(mentionsJSON.String)
+			m.Pinned = pinnedInt != 0
 			if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 				val := lastAccessedAt.String
 				m.LastAccessedAt = &val
@@ -900,6 +916,10 @@ func (s *Store) rankMemories(
 			if archivedAt.Valid && archivedAt.String != "" {
 				val := archivedAt.String
 				m.ArchivedAt = &val
+			}
+			if lockedUntil.Valid && lockedUntil.String != "" {
+				val := lockedUntil.String
+				m.LockedUntil = &val
 			}
 			if !hasExactTag(m.Tags, tag) {
 				continue

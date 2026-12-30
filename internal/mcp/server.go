@@ -340,6 +340,22 @@ func Tools() []Tool {
 						"enum":        []string{"merge", "link"},
 						"description": "Optional deduplication mode: merge into existing memory or link via related_id",
 					},
+					"pinned": map[string]any{
+						"type":        "boolean",
+						"description": "Pin memory to protect it from automated overwrites, merges, expiration, pruning, and deletion",
+					},
+					"locked_until": map[string]any{
+						"type":        "string",
+						"description": "Optional RFC3339 timestamp until which writes and deletes require force; empty string clears an existing lock",
+					},
+					"correction_lock": map[string]any{
+						"type":        "boolean",
+						"description": "Apply a 7-day write/delete correction lock when locked_until is not specified",
+					},
+					"force": map[string]any{
+						"type":        "boolean",
+						"description": "Override pinned or active lock protection when updating an existing memory",
+					},
 				},
 				"required": []string{"bucket", "title", "content", "source_ref", "author_profile"},
 			},
@@ -759,6 +775,10 @@ type addArgs struct {
 	VerifiedAt     string   `json:"verified_at"`
 	DedupThreshold *float64 `json:"dedup_threshold"`
 	DedupMode      string   `json:"dedup_mode"`
+	Pinned         *bool    `json:"pinned"`
+	LockedUntil    *string  `json:"locked_until"`
+	CorrectionLock bool     `json:"correction_lock"`
+	Force          bool     `json:"force"`
 }
 
 func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -883,6 +903,18 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	if dedupMode != "" {
 		body["dedup_mode"] = dedupMode
+	}
+	if args.Pinned != nil {
+		body["pinned"] = *args.Pinned
+	}
+	if args.LockedUntil != nil {
+		body["locked_until"] = *args.LockedUntil
+	}
+	if args.CorrectionLock {
+		body["correction_lock"] = true
+	}
+	if args.Force {
+		body["force"] = true
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
 	return res, err, nil

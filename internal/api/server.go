@@ -370,6 +370,10 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": valErr.Message})
 		return
 	}
+	if errors.Is(err, store.ErrProtected) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory not found"})
 		return
@@ -409,6 +413,10 @@ type upsertRequest struct {
 	SupersedesID   string   `json:"supersedes_id"`
 	DedupThreshold *float64 `json:"dedup_threshold"`
 	DedupMode      string   `json:"dedup_mode"`
+	Pinned         *bool    `json:"pinned"`
+	LockedUntil    *string  `json:"locked_until"`
+	CorrectionLock bool     `json:"correction_lock"`
+	Force          bool     `json:"force"`
 }
 
 func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
@@ -435,6 +443,10 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		SupersedesID:   req.SupersedesID,
 		DedupThreshold: req.DedupThreshold,
 		DedupMode:      req.DedupMode,
+		Pinned:         req.Pinned,
+		LockedUntil:    req.LockedUntil,
+		CorrectionLock: req.CorrectionLock,
+		Force:          req.Force || isForce(r),
 	})
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -528,13 +540,20 @@ func parseNonNegativeFloatQueryParam(raw string) (*float64, error) {
 }
 
 func parseBoolQueryParam(raw string) bool {
+	return isTruthyFlag(raw)
+}
+
+func isTruthyFlag(raw string) bool {
 	v := strings.TrimSpace(raw)
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
 func isNoTrack(r *http.Request) bool {
-	v := strings.TrimSpace(r.Header.Get("X-Holt-No-Track"))
-	return v == "1" || strings.EqualFold(v, "true")
+	return isTruthyFlag(r.Header.Get("X-Holt-No-Track"))
+}
+
+func isForce(r *http.Request) bool {
+	return isTruthyFlag(r.URL.Query().Get("force")) || isTruthyFlag(r.Header.Get("X-Holt-Force"))
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -665,7 +684,7 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id string) {
-	deletedMem, deleted, err := s.store.DeleteMemoryReturning(r.Context(), id)
+	deletedMem, deleted, err := s.store.DeleteMemoryReturning(r.Context(), id, store.WithForce(isForce(r)))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
