@@ -23,6 +23,68 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Test coverage gate script
+        run: bash scripts/test_coverage_gate.sh
+
+      - name: Run Go tests with coverage gate
+        run: ./scripts/coverage-gate.sh --min-coverage 70.0 --json-out coverage-summary.json
+
+      - name: Run critical-path search benchmark
+        run: |
+          start_s=$(date +%s)
+          CGO_ENABLED=0 go run ./cmd/holt-bench --json --json-out bench-holt-search.json
+          elapsed_s=$(( $(date +%s) - start_s ))
+          if [ "$elapsed_s" -ge 30 ]; then
+            echo "holt-bench exceeded 30s CI limit (${elapsed_s}s)" >&2
+            exit 1
+          fi
+
+      - name: Write coverage and benchmark summary
+        if: always()
+        run: |
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            python3 - <<'PY' >>"$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          cov_path = Path("coverage-summary.json")
+          if cov_path.exists():
+              cov = json.loads(cov_path.read_text(encoding="utf-8"))
+              status = "PASS" if cov.get("passed") else "FAIL"
+              print(f"### Statement Coverage ({status})")
+              print("")
+              print(f"- **Total**: `{cov.get('total_pct', 0):.1f}%` (min threshold: `{cov.get('min_threshold_pct', 0):.1f}%`)")
+              print(f"- **Commit**: `{cov.get('git_sha', 'unknown')}`")
+              print("")
+              pkgs = cov.get("packages") or []
+              if pkgs:
+                  print("| Package | Statement Coverage |")
+                  print("| --- | ---: |")
+                  for pkg in pkgs:
+                      print(f"| `{pkg['package']}` | {pkg['coverage_pct']:.1f}% |")
+                  print("")
+
+          bench_path = Path("bench-holt-search.json")
+          if bench_path.exists():
+              bench = json.loads(bench_path.read_text(encoding="utf-8"))
+              status = "PASS" if bench.get("passed") else "FAIL"
+              print(f"### Critical-Path Search Microbenchmark ({status})")
+              print("")
+              print(
+                  f"- **Docs**: `{bench.get('docs')}` | **Warmup**: `{bench.get('warmup')}` | "
+                  f"**Iterations**: `{bench.get('iterations')}` | **Elapsed**: `{bench.get('elapsed_s')}s`"
+              )
+              print("")
+              print("| Scenario | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | QPS |")
+              print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+              for sc in bench.get("scenarios") or []:
+                  print(
+                      f"| `{sc['name']}` | {sc['mean_ms']:.3f} | {sc['p50_ms']:.3f} | "
+                      f"{sc['p95_ms']:.3f} | {sc['p99_ms']:.3f} | {sc['max_ms']:.3f} | {sc['qps']:.1f} |"
+                  )
+              print("")
+          PY
+          fi
+
       - name: Smoke test
         run: make smoke
-
