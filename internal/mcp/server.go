@@ -391,6 +391,26 @@ func Tools() []Tool {
 			},
 		},
 		{
+			Name:        "memory_history",
+			Description: "List archived revisions of a memory and of texts merged into or replaced by it, newest first. Read-only.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "Memory ID",
+					},
+					"limit": map[string]any{
+						"type":    "integer",
+						"minimum": 1,
+						"maximum": 500,
+						"default": 50,
+					},
+				},
+				"required": []string{"id"},
+			},
+		},
+		{
 			Name: "memory_downrank",
 			Description: "Record a domain-scoped downrank penalty for a memory so it ranks lower in future queries for that domain. " +
 				"Disabled unless the server runs with HOLT_MCP_ALLOW_WRITE=1 or -allow-write.",
@@ -608,6 +628,8 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		payload, err, rpcErr = s.callMemoryFetch(ctx, rawArgs)
 	case "memory_add":
 		payload, err, rpcErr = s.callMemoryAdd(ctx, rawArgs)
+	case "memory_history":
+		payload, err, rpcErr = s.callMemoryHistory(ctx, rawArgs)
 	case "memory_downrank":
 		payload, err, rpcErr = s.callMemoryDownrank(ctx, rawArgs)
 	default:
@@ -1026,6 +1048,31 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		body["force"] = true
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
+	return res, err, nil
+}
+
+type historyArgs struct {
+	ID    string `json:"id"`
+	Limit *int   `json:"limit"`
+}
+
+func (s *Server) callMemoryHistory(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
+	var args historyArgs
+	if rpcErr := decodeToolArgs(raw, &args); rpcErr != nil {
+		return nil, nil, rpcErr
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return nil, newToolError("id is required"), nil
+	}
+	path := "/memories/" + url.PathEscape(id) + "/history"
+	if args.Limit != nil {
+		if *args.Limit < 1 || *args.Limit > 500 {
+			return nil, newToolError("limit must be between 1 and 500"), nil
+		}
+		path += "?limit=" + strconv.Itoa(*args.Limit)
+	}
+	res, err := s.httpCall(ctx, http.MethodGet, path, nil)
 	return res, err, nil
 }
 

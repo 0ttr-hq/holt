@@ -12,6 +12,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,13 +21,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/0ttr-hq/holt/internal/embed"
+	"github.com/0ttr-hq/holt/internal/extract"
 	"github.com/0ttr-hq/holt/internal/vector"
 	_ "modernc.org/sqlite"
 )
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 8
+	SchemaVersion = 9
 
 	// TierWorldFact is the durable memory tier (no automatic decay by default).
 	TierWorldFact = "world-fact"
@@ -629,6 +632,48 @@ func (s *Store) initSchema() error {
 			FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_memory_downranks_domain_tag ON memory_downranks(domain_tag)`,
+		`CREATE TABLE IF NOT EXISTS claims (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			memory_id TEXT NOT NULL,
+			bucket TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			slot_key TEXT NOT NULL,
+			value TEXT NOT NULL,
+			prev_value TEXT NOT NULL DEFAULT '',
+			valid_from TEXT,
+			valid_to TEXT,
+			authority INTEGER NOT NULL DEFAULT 3,
+			transition INTEGER NOT NULL DEFAULT 0,
+			source TEXT NOT NULL DEFAULT 'rule',
+			recorded_at TEXT NOT NULL,
+			superseded_by INTEGER,
+			conflict_group TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_claims_memory_id ON claims(memory_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_claims_slot ON claims(bucket, scope, slot_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_claims_current ON claims(bucket, scope, slot_key) WHERE superseded_by IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_claims_conflict_group ON claims(conflict_group)`,
+		`CREATE TABLE IF NOT EXISTS memory_revisions (
+			rev_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			memory_id TEXT NOT NULL,
+			bucket TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			title TEXT NOT NULL,
+			content TEXT NOT NULL,
+			tags_json TEXT NOT NULL,
+			source_harness TEXT NOT NULL,
+			occurrence_count INTEGER NOT NULL DEFAULT 1,
+			access_count INTEGER NOT NULL DEFAULT 0,
+			last_accessed_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			expires_at TEXT,
+			reason TEXT NOT NULL,
+			superseded_by TEXT,
+			archived_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_revisions_memory_id ON memory_revisions(memory_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_revisions_superseded_by ON memory_revisions(superseded_by)`,
 	}
 
 	for _, stmt := range ddl {
@@ -1391,7 +1436,13 @@ func (s *Store) deleteVectorCacheLocked(id string) {
 	}
 }
 
-func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope string, vec []float64, threshold float64, nowTime time.Time) (string, float64, error) {
+func (s *Store) findBestDedupMatchLocked(
+	ctx context.Context,
+	bucket, scope, title, content, mode string,
+	vec []float64,
+	threshold float64,
+	nowTime time.Time,
+) (string, float64, error) {
 	if threshold <= 0 || len(vec) == 0 {
 		return "", 0, nil
 	}
@@ -1410,10 +1461,11 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 		return "", 0, nil
 	}
 
-	var (
-		bestID  string
-		bestSim float64
-	)
+	type dedupMatch struct {
+		id  string
+		sim float64
+	}
+	var matches []dedupMatch
 	for _, entry := range candidates {
 		if entry.expiresAt != "" && entry.expiresAt <= now {
 			continue
@@ -1428,12 +1480,50 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 			continue
 		}
 		sim := vector.CosineSimilarityWithNorms32(queryVec32, queryNorm, entry.vec, entry.norm)
-		if sim > threshold && (sim > bestSim || (sim == bestSim && (bestID == "" || entry.id < bestID))) {
-			bestSim = sim
-			bestID = entry.id
+		if sim > threshold {
+			matches = append(matches, dedupMatch{id: entry.id, sim: sim})
 		}
 	}
-	return bestID, bestSim, nil
+	if len(matches) == 0 {
+		return "", 0, nil
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].sim != matches[j].sim {
+			return matches[i].sim > matches[j].sim
+		}
+		return matches[i].id < matches[j].id
+	})
+	if mode == DedupModeLink {
+		return matches[0].id, matches[0].sim, nil
+	}
+
+	incoming := extract.ExtractClaims(title, content)
+	identicalOnly := false
+	for _, m := range matches {
+		var (
+			existingTitle, existingContent string
+			stale                          bool
+		)
+		err := s.db.QueryRowContext(ctx, `SELECT m.title, m.content,
+				EXISTS (SELECT 1 FROM claims c WHERE c.memory_id = m.id AND c.superseded_by IS NOT NULL)
+			FROM memories m WHERE m.id = ? AND (m.expires_at IS NULL OR m.expires_at > ?)`,
+			m.id, now,
+		).Scan(&existingTitle, &existingContent, &stale)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return "", 0, fmt.Errorf("query dedup candidate: %w", err)
+		}
+		if stale || (identicalOnly && !strings.EqualFold(existingContent, content)) ||
+			extract.ValuesConflict(existingContent, content) ||
+			claimsDiffer(incoming, extract.ExtractClaims(existingTitle, existingContent)) {
+			identicalOnly = true
+			continue
+		}
+		return m.id, m.sim, nil
+	}
+	return "", 0, nil
 }
 
 func mergeTags(existing, incoming []string) []string {
@@ -1702,7 +1792,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		linkedRelatedID string
 	)
 	if memID == "" && supersedesID == "" && len(embedVec) > 0 && effectiveThreshold > 0 {
-		if matchID, matchSim, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, embedVec, effectiveThreshold, nowTime); err == nil && matchID != "" {
+		if matchID, matchSim, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, titleClean, contentClean, effectiveMode, embedVec, effectiveThreshold, nowTime); err == nil && matchID != "" {
 			deduped = true
 			dedupSim = round6(matchSim)
 			if effectiveMode == DedupModeLink {
@@ -1728,12 +1818,16 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	defer func() { _ = tx.Rollback() }()
 
 	var (
+		existingBucket         string
+		existingScope          string
 		existingTitle          string
 		existingContent        string
 		existingTagsJSON       string
 		existingHarness        string
 		existingEmbJSON        sql.NullString
 		existingCreatedAt      string
+		existingUpdatedAt      string
+		existingExpiresAt      sql.NullString
 		existingOcc            int
 		existingAccessCount    int
 		existingLastAccessedAt sql.NullString
@@ -1751,18 +1845,22 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT title, content, tags_json, source_harness, embedding_json, created_at, occurrence_count,
-		        access_count, last_accessed_at, source_ref, author_profile, verified_at, related_id,
+		`SELECT bucket, scope, title, content, tags_json, source_harness, embedding_json, created_at, updated_at, expires_at,
+		        occurrence_count, access_count, last_accessed_at, source_ref, author_profile, verified_at, related_id,
 		        tier, valid_at, invalid_at, archived_at, pinned, locked_until
 		 FROM memories WHERE id = ?`,
 		memID,
 	).Scan(
+		&existingBucket,
+		&existingScope,
 		&existingTitle,
 		&existingContent,
 		&existingTagsJSON,
 		&existingHarness,
 		&existingEmbJSON,
 		&existingCreatedAt,
+		&existingUpdatedAt,
+		&existingExpiresAt,
 		&existingOcc,
 		&existingAccessCount,
 		&existingLastAccessedAt,
@@ -1990,19 +2088,56 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	}
 
+	var existingMem Memory
+	if !created {
+		var existingExpPtr *string
+		if existingExpiresAt.Valid && existingExpiresAt.String != "" {
+			val := existingExpiresAt.String
+			existingExpPtr = &val
+		}
+		existingMem = Memory{
+			ID:              memID,
+			Bucket:          existingBucket,
+			Scope:           existingScope,
+			Title:           existingTitle,
+			Content:         existingContent,
+			Tags:            decodeTags(existingTagsJSON),
+			SourceHarness:   existingHarness,
+			OccurrenceCount: existingOcc,
+			AccessCount:     existingAccessCount,
+			LastAccessedAt:  finalLastAccessedAt,
+			CreatedAt:       existingCreatedAt,
+			UpdatedAt:       existingUpdatedAt,
+			ExpiresAt:       existingExpPtr,
+		}
+	}
+
 	if !created && deduped {
 		logAction = "dedup_merge"
-		existingTags := decodeTags(existingTagsJSON)
-		finalTags = mergeTags(existingTags, tagsClean)
+		finalTags = mergeTags(existingMem.Tags, tagsClean)
 		if harnessClean == "unknown" && existingHarness != "" {
 			finalHarness = existingHarness
 		}
+		loser := existingMem
 		if strings.EqualFold(existingContent, contentClean) ||
 			strings.Contains(existingContent, contentClean) ||
 			utf8.RuneCountInString(strings.TrimSpace(existingContent)) > utf8.RuneCountInString(contentClean) {
 			finalContent = existingContent
 			if existingTitle != "" {
 				finalTitle = existingTitle
+			}
+			loser = Memory{
+				ID:              memID,
+				Bucket:          in.Bucket,
+				Scope:           scopeClean,
+				Title:           titleClean,
+				Content:         contentClean,
+				Tags:            tagsClean,
+				SourceHarness:   harnessClean,
+				OccurrenceCount: 1,
+				CreatedAt:       now,
+				UpdatedAt:       now,
+				ExpiresAt:       expiresAtOut,
 			}
 			if existingEmbJSON.Valid && existingEmbJSON.String != "" {
 				finalEmbJSON = existingEmbJSON
@@ -2011,6 +2146,22 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 					finalVec = prevVec
 					finalEmbedded = true
 				}
+			}
+		}
+		if loser.Title != finalTitle || loser.Content != finalContent {
+			if err := archiveTx(ctx, tx, loser, ReasonDedupMerge, memID, now); err != nil {
+				return UpsertResult{}, false, err
+			}
+		}
+	}
+
+	textChanged := !created && (existingTitle != finalTitle || existingContent != finalContent)
+	if !created && !deduped {
+		if textChanged || !slices.Equal(existingMem.Tags, finalTags) ||
+			!sameStringPtr(existingMem.ExpiresAt, expiresAtOut) ||
+			existingBucket != in.Bucket || existingScope != scopeClean {
+			if err := archiveTx(ctx, tx, existingMem, ReasonOverwrite, "", now); err != nil {
+				return UpsertResult{}, false, err
 			}
 		}
 	}
@@ -2126,6 +2277,26 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, fmt.Errorf("insert fts row: %w", err)
 	}
 
+	claimValidFrom := validTime(finalValidAt, createdAt)
+	if textChanged && !validAtProvided {
+		claimValidFrom = now
+	}
+	if err := syncMemoryClaimsTx(
+		ctx, tx, memID, in.Bucket, scopeClean, finalTitle, finalContent,
+		claimValidFrom, now, !validAtProvided,
+	); err != nil {
+		return UpsertResult{}, false, err
+	}
+	if supersedesID != "" {
+		supSlots := make(slotSet)
+		if err := supSlots.addMemoryTx(ctx, tx, supersedesID); err != nil {
+			return UpsertResult{}, false, err
+		}
+		if err := reconcileSlotsTx(ctx, tx, supSlots, now); err != nil {
+			return UpsertResult{}, false, err
+		}
+	}
+
 	if err := logAccessTx(ctx, tx, memID, logAction, "", finalHarness, now); err != nil {
 		return UpsertResult{}, false, err
 	}
@@ -2224,12 +2395,28 @@ func (s *Store) SupersedeMemory(ctx context.Context, id string, invalidAt *strin
 		return Memory{}, validationErr("invalid_at must be greater than or equal to valid_at")
 	}
 
-	if _, err := s.db.ExecContext(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Memory{}, fmt.Errorf("begin supersede tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
 		ctx,
 		"UPDATE memories SET invalid_at = ? WHERE id = ?",
 		finalInvalidAt, memID,
 	); err != nil {
 		return Memory{}, fmt.Errorf("supersede memory %q: %w", memID, err)
+	}
+	slots := make(slotSet)
+	if err := slots.addMemoryTx(ctx, tx, memID); err != nil {
+		return Memory{}, err
+	}
+	if err := reconcileSlotsTx(ctx, tx, slots, s.now().UTC().Format(time.RFC3339)); err != nil {
+		return Memory{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Memory{}, fmt.Errorf("commit supersede tx: %w", err)
 	}
 
 	s.updateVectorCacheInvalidAtLocked(memID, finalInvalidAt)
@@ -2550,11 +2737,21 @@ func (s *Store) DeleteMemoryReturning(ctx context.Context, id string, opts ...De
 		return Memory{}, false, newProtectedError(mem.ID, mem.Pinned, mem.LockedUntil, nowTime)
 	}
 
+	slots := make(slotSet)
+	if err := removeMemoryClaimsTx(ctx, tx, memID, slots); err != nil {
+		return Memory{}, false, err
+	}
+	if _, err := deleteRevisionsTx(ctx, tx, memID); err != nil {
+		return Memory{}, false, err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM memories WHERE id = ?", memID); err != nil {
 		return Memory{}, false, fmt.Errorf("delete memory: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", memID); err != nil {
 		return Memory{}, false, fmt.Errorf("delete fts row: %w", err)
+	}
+	if err := reconcileSlotsTx(ctx, tx, slots, nowTime.Format(time.RFC3339)); err != nil {
+		return Memory{}, false, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -2918,6 +3115,20 @@ func (s *Store) UpdateMemoryConsolidated(
 		return Memory{}, fmt.Errorf("insert fts row: %w", err)
 	}
 
+	consolValidFrom := validTime(ptrStrValue(mem.ValidAt), mem.CreatedAt)
+	if mem.Title != titleClean || mem.Content != contentClean {
+		if err := archiveTx(ctx, tx, mem, ReasonRewrite, "", now); err != nil {
+			return Memory{}, err
+		}
+		consolValidFrom = now
+	}
+	if err := syncMemoryClaimsTx(
+		ctx, tx, memID, mem.Bucket, mem.Scope, titleClean, contentClean,
+		consolValidFrom, now, true,
+	); err != nil {
+		return Memory{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return Memory{}, fmt.Errorf("commit consolidated update tx: %w", err)
 	}
@@ -3026,8 +3237,15 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 
-	// Delete FTS entries, access logs, and memories.
+	// Delete claims, revisions, FTS entries, access logs, and memories.
+	slots := make(slotSet)
 	for _, id := range ids {
+		if err := removeMemoryClaimsTx(ctx, tx, id, slots); err != nil {
+			return 0, err
+		}
+		if _, err := deleteRevisionsTx(ctx, tx, id); err != nil {
+			return 0, err
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", id); err != nil {
 			return 0, fmt.Errorf("delete expired fts: %w", err)
 		}
@@ -3049,6 +3267,9 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("check expired rows affected: %w", err)
+	}
+	if err := reconcileSlotsTx(ctx, tx, slots, now); err != nil {
+		return 0, err
 	}
 
 	if err := tx.Commit(); err != nil {

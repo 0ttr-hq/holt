@@ -326,37 +326,42 @@ type SearchParams struct {
 
 // SearchResult is a single scored memory returned by GET /memories/search.
 type SearchResult struct {
-	ID            string   `json:"id"`
-	Bucket        string   `json:"bucket"`
-	Scope         string   `json:"scope"`
-	Tier          string   `json:"tier"`
-	Title         string   `json:"title"`
-	Content       string   `json:"content"`
-	Tags          []string `json:"tags"`
-	Mentions      []string `json:"mentions,omitempty"`
-	SourceHarness string   `json:"source_harness"`
-	SourceRef     string   `json:"source_ref,omitempty"`
-	AuthorProfile string   `json:"author_profile,omitempty"`
-	VerifiedAt    *string  `json:"verified_at,omitempty"`
-	RelatedID     *string  `json:"related_id,omitempty"`
-	ValidAt       *string  `json:"valid_at,omitempty"`
-	InvalidAt     *string  `json:"invalid_at,omitempty"`
-	ArchivedAt    *string  `json:"archived_at,omitempty"`
-	CreatedAt     string   `json:"created_at"`
-	UpdatedAt     string   `json:"updated_at"`
-	Pinned        bool     `json:"pinned,omitempty"`
-	LockedUntil   *string  `json:"locked_until,omitempty"`
-	Score         float64  `json:"score"`
-	FTSScore      float64  `json:"fts_score"`
-	VectorScore   float64  `json:"vector_score"`
+	ID            string       `json:"id"`
+	Bucket        string       `json:"bucket"`
+	Scope         string       `json:"scope"`
+	Tier          string       `json:"tier"`
+	Title         string       `json:"title"`
+	Content       string       `json:"content"`
+	Tags          []string     `json:"tags"`
+	Mentions      []string     `json:"mentions,omitempty"`
+	SourceHarness string       `json:"source_harness"`
+	SourceRef     string       `json:"source_ref,omitempty"`
+	AuthorProfile string       `json:"author_profile,omitempty"`
+	VerifiedAt    *string      `json:"verified_at,omitempty"`
+	RelatedID     *string      `json:"related_id,omitempty"`
+	ValidAt       *string      `json:"valid_at,omitempty"`
+	InvalidAt     *string      `json:"invalid_at,omitempty"`
+	ArchivedAt    *string      `json:"archived_at,omitempty"`
+	CreatedAt     string       `json:"created_at"`
+	UpdatedAt     string       `json:"updated_at"`
+	Pinned        bool         `json:"pinned,omitempty"`
+	LockedUntil   *string      `json:"locked_until,omitempty"`
+	Score         float64      `json:"score"`
+	FTSScore      float64      `json:"fts_score"`
+	VectorScore   float64      `json:"vector_score"`
+	Superseded    bool         `json:"superseded,omitempty"`
+	SupersededBy  string       `json:"superseded_by,omitempty"`
+	StaleClaims   []StaleClaim `json:"stale_claims,omitempty"`
 }
 
 // SearchResponse is returned by GET /memories/search.
 type SearchResponse struct {
-	Query   string         `json:"query"`
-	Mode    string         `json:"mode"`
-	Count   int            `json:"count"`
-	Results []SearchResult `json:"results"`
+	Query     string         `json:"query"`
+	Mode      string         `json:"mode"`
+	Status    string         `json:"status"`
+	Count     int            `json:"count"`
+	Results   []SearchResult `json:"results"`
+	Conflicts []Conflict     `json:"conflicts,omitempty"`
 }
 
 // IndexParams configures a Phase 1 GET /memories/index query.
@@ -748,7 +753,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		}
 
 		results := make([]SearchResult, 0, len(memories))
+		recentIDs := make([]string, 0, len(memories))
 		for _, m := range memories {
+			recentIDs = append(recentIDs, m.ID)
 			results = append(results, SearchResult{
 				ID:            m.ID,
 				Bucket:        m.Bucket,
@@ -776,11 +783,18 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			})
 		}
 
+		status, conflicts, err := s.annotateSearchResults(ctx, results, recentIDs)
+		if err != nil {
+			return SearchResponse{}, err
+		}
+
 		return SearchResponse{
-			Query:   qClean,
-			Mode:    "recent",
-			Count:   len(results),
-			Results: results,
+			Query:     qClean,
+			Mode:      "recent",
+			Status:    status,
+			Count:     len(results),
+			Results:   results,
+			Conflicts: conflicts,
 		}, nil
 	}
 
@@ -839,6 +853,11 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		})
 	}
 
+	status, conflicts, err := s.annotateSearchResults(ctx, results, ids)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+
 	if !p.NoTrack {
 		if err := s.recordSearchAccesses(ctx, ids, qClean, p.Caller); err != nil {
 			return SearchResponse{}, err
@@ -846,11 +865,41 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	}
 
 	return SearchResponse{
-		Query:   qClean,
-		Mode:    mode,
-		Count:   len(results),
-		Results: results,
+		Query:     qClean,
+		Mode:      mode,
+		Status:    status,
+		Count:     len(results),
+		Results:   results,
+		Conflicts: conflicts,
 	}, nil
+}
+
+func (s *Store) annotateSearchResults(ctx context.Context, results []SearchResult, ids []string) (string, []Conflict, error) {
+	if len(ids) == 0 {
+		return "ok", nil, nil
+	}
+	s.mu.RLock()
+	now := s.now().UTC().Format(time.RFC3339)
+	staleByID, hasLiveClaim, conflicts, err := s.querySearchAnnotationsLocked(ctx, ids, now)
+	s.mu.RUnlock()
+	if err != nil {
+		return "", nil, err
+	}
+	for i := range results {
+		stale := staleByID[results[i].ID]
+		if len(stale) > 0 {
+			results[i].StaleClaims = stale
+			if !hasLiveClaim[results[i].ID] {
+				results[i].Superseded = true
+				results[i].SupersededBy = stale[0].SupersededBy
+			}
+		}
+	}
+	status := "ok"
+	if len(conflicts) > 0 {
+		status = "conflict"
+	}
+	return status, conflicts, nil
 }
 
 // Index returns lightweight memory summaries for Phase 1 two-phase recall.

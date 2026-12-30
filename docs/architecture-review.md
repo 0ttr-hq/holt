@@ -17,7 +17,8 @@ Holt is a single static Go binary (~8K LOC) with:
   (cosine > 0.85), LLM topic consolidation, contradiction resolution,
   verbose rewriting, stale decay, low-relevance pruning
 - **Learning**: Nightly `holt distill` consolidation from access patterns
-- **MCP**: Built-in JSON-RPC 2.0 stdio server (5 tools)
+- **Bi-temporal claims & revision history**: Deterministic write-time claim extraction (`internal/extract`) with slot reconciliation in the `claims` table (`stale_claims`, `superseded`, `status`, and `conflicts` on search) plus archived revision history (`memory_revisions` exposed via `GET /memories/<id>/history`)
+- **MCP**: Built-in JSON-RPC 2.0 stdio server (7 tools: `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, `memory_add`, `memory_history`, `memory_downrank`)
 - **TTL**: Per-memory expiry with automatic cleanup (just merged)
 - **Deployment**: Single binary, single SQLite file, $0 on local hardware
 
@@ -52,7 +53,7 @@ runtime, multiple services.
 2. **Entity resolution and linking**. Hindsight automatically resolves
    "Alice", "alice@acme.com", and "my manager" to the same entity, then
    links facts about that entity across sessions. Holt has no entity
-   resolution -- memories about the same person are unlinked unless the
+   resolution: memories about the same person are unlinked unless the
    user manually tags them.
 
 3. **Epistemic distinction**. Separating world facts from agent experiences
@@ -87,7 +88,7 @@ runtime, multiple services.
    over time rather than just stuffing more context into prompts.
 
 5. **FTS5-only fallback**. When the vector service is down, Holt degrades
-   gracefully to BM25-only search. Hindsight has no equivalent -- if
+   gracefully to BM25-only search. Hindsight has no equivalent: if
    pgvector is unavailable, semantic search fails.
 
 6. **CGO_ENABLED=0 static binary**. No runtime dependencies, no shared
@@ -101,7 +102,7 @@ runtime, multiple services.
 **Analysis**: Holt serves agent-specific memory banks, typically 50-500
 memories per agent/bucket. At this scale, BM25+cosine hybrid search is
 O(N) where N is small. The marginal accuracy gain from graph traversal
-and temporal filtering on small banks is minimal -- the top-10 results
+and temporal filtering on small banks is minimal; the top-10 results
 from BM25+cosine will likely already contain the right answer.
 
 4-way retrieval becomes valuable at 10K+ memories where false positives
@@ -143,7 +144,7 @@ the nightly run summary).
 **Recommendation**: Keep Holt's nightly batch distill. Add an optional
 "incremental distill" mode that runs the same logic on recent memories
 (last N hours) for users who want fresher consolidation. Don't add
-per-ingest LLM calls -- they'd break the $0-local-GPU cost model.
+per-ingest LLM calls because they would break the $0-local-GPU cost model.
 
 #### 4. What can SQLite + FTS5 do that Hindsight needs Postgres for?
 
@@ -157,7 +158,7 @@ per-ingest LLM calls -- they'd break the $0-local-GPU cost model.
 
 **Things that would need Postgres or significant effort in SQLite:**
 - pgvector's ANN (approximate nearest neighbor) index for fast similarity
-  search over 100K+ vectors. SQLite has no ANN index -- Holt does brute-
+  search over 100K+ vectors. SQLite has no ANN index, so Holt does brute-
   force cosine over all embeddings. This is fine up to ~10K memories.
 - Graph traversal queries (recursive CTEs work in SQLite but are slow
   for deep graphs)
@@ -199,7 +200,7 @@ Based on the evidence above, not on hype.
 
 7. **Incremental distill**: Run distill logic on memories ingested in the
    last N hours (configurable). Same pipeline as nightly, smaller scope,
-   optional. Keeps the $0 GPU cost model -- uses local Ollama.
+   optional. Keeps the $0 GPU cost model by using local Ollama.
 8. **Memory type tags**: Convention-based tagging to distinguish fact vs
    experience vs opinion: `type:fact`, `type:experience`, `type:opinion`.
    Not enforced at the storage layer (stays simple), but the MCP server

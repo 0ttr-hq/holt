@@ -19,7 +19,7 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 | **Deployment** | Single static Go binary (`CGO_ENABLED=0`) | Cloud SaaS by default; self-hosted needs multiple services | Server with external services (or Zep Cloud) | Full Python agent runtime and server | Embedded Go library (no server) |
 | **Storage** | Pure-Go SQLite file (`modernc.org/sqlite`, WAL mode) | Hosted API or self-hosted external vector store | External Postgres and vector services | Database backend managed by Python runtime | In-process Go structs with optional file persistence |
 | **Hybrid search** | Built-in SQLite FTS5 BM25 + optional Ollama vectors fused with Reciprocal Rank Fusion (RRF), optional recency weighting, and FTS5-only fallback | Vector-first; depends on external vector store and embeddings | Hybrid search via external service stack | Agent memory blocks and external stores | Vector similarity only (no FTS5) |
-| **Built-in MCP server** | Built-in `holt mcp` JSON-RPC 2.0 stdio server (5 tools) | External integration or hosted tooling | External integration | Agent runtime tooling | None |
+| **Built-in MCP server** | Built-in `holt mcp` JSON-RPC 2.0 stdio server (7 tools) | External integration or hosted tooling | External integration | Agent runtime tooling | None |
 | **Two-phase recall** | Built-in compact index (`GET /memories/index`) + selective batch fetch | Single-stage retrieval | Session and memory retrieval | Agent-managed paging | None |
 | **Consolidation** | Built-in `holt distill` nightly dedup, merge, and prune from access patterns | Memory extraction API; no consolidation pipeline | Session summarization; no consolidation pipeline | Agent-driven memory edits; no consolidation pipeline | None |
 | **Data locality** | Local-first by default; single SQLite file with WAL snapshot sync | Cloud-hosted by default; vendor lock-in on managed tier | Cloud or self-hosted multi-service stack | Local or self-hosted Python stack | In-process inside your Go binary |
@@ -28,7 +28,9 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 ## Features
 
 - **Single static binary**: compiles with `CGO_ENABLED=0` and zero CGo dependencies using `modernc.org/sqlite` (BSD-3-Clause) and the Go standard library.
-- **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, and write-gated `memory_add`.
+- **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing 7 tools: read-only `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, `memory_history`, and write-gated `memory_add`, `memory_downrank`.
+- **Write-time bi-temporal claims & conflict detection**: deterministic rule-based claim extraction (`internal/extract`) runs on every write, tracking slot-value facts in the `claims` table and reconciling each `(bucket, scope, slot_key)` slot. When a newer or explicit-transition claim supersedes an older value, searches keep the older note visible and annotate it with `stale_claims` (and `superseded`/`superseded_by` when all claims on the note are superseded) while returning `status: "ok"`. When two current claims disagree with equal precedence (such as identical timestamps and authority), searches return `status: "conflict"` with the unresolved `conflicts` array.
+- **Revision history**: overwrites and dedup merges automatically archive the superseded text into `memory_revisions`, queryable via `GET /memories/<id>/history` and the read-only `memory_history` MCP tool.
 - **Hybrid search, RRF, recency & mentions**: combines BM25 full-text ranking and cosine-similarity vector search with Reciprocal Rank Fusion (`1 / (k + rank)`, default `k = 60`), falling back to BM25-only when Ollama is unavailable. Optional exponential recency weighting (`HOLT_RECENCY_HALF_LIFE_DAYS`, disabled by default) boosts fresher memories when relevance is comparable, and deterministic `mentions` extraction (proper nouns, `@handles`, `org/repo` identifiers, capitalized multi-word names) is indexed in FTS5 and returned as `mentions` (`omitempty`). Inline passive deduplication compares new writes against existing embeddings above a configurable cosine threshold (default `0.92`) in either `merge` mode (updating the existing memory and incrementing `occurrence_count`) or `link` mode (creating a linked memory with `related_id`).
 - **Provenance metadata**: tracks `source_ref`, `author_profile`, and `verified_at` on stored memories, enforced on MCP `memory_add` writes and optionally on HTTP writes via `--require-provenance` / `HOLT_REQUIRE_PROVENANCE`.
 - **Nightly distillation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics, condense verbose entries, resolve contradictions (keeping newer), and synthesize cross-cutting insights, plus decays stale access scores and prunes low-relevance memories.
@@ -211,15 +213,17 @@ Add Holt to any MCP-compatible client configuration:
 
 Every request sends `X-Holt-Caller: <harness>` (and `X-Holt-Profile: <profile>` when configured) and `memory_add` stamps `source_harness` with the harness value.
 
-Exposed MCP tools:
+Exposed MCP tools (7 tools):
 
 | Tool | Access | Endpoint | Description |
 | --- | --- | --- | --- |
-| `memory_search` | Read-only | `GET /memories/search` | Hybrid FTS5 + vector search (`query`, `bucket`, `scope`, `profile`, `all_scopes`, `limit` 1..100) |
+| `memory_search` | Read-only | `GET /memories/search` | Hybrid FTS5 + vector search (`query`, `bucket`, `scope`, `profile`, `all_scopes`, `limit` 1..100) with `status`, `stale_claims`, and `conflicts` |
 | `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `profile`, `all_scopes`, `limit` 1..100) |
 | `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `profile`, `all_scopes`, `tag`, `limit` 1..200, `offset`) |
 | `memory_fetch` | Read-only | `POST /memories/batch` | Two-phase recall phase 2: fetch full records by `ids` |
 | `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`HOLT_MCP_ALLOW_WRITE=1` or `-allow-write` required). Requires `bucket`, `title`, `content`, `source_ref`, and `author_profile`; accepts optional `verified_at` (RFC3339, defaults to current UTC time), `dedup_threshold` (`0`..`1`), and `dedup_mode` (`merge` or `link`) |
+| `memory_history` | Read-only | `GET /memories/<id>/history` | List archived revisions of a memory and of texts merged into or replaced by it, newest first (`id`, optional `limit` 1..500, default 50) |
+| `memory_downrank` | Write-gated | `POST /memories/<id>/downrank` | Record a domain-scoped downrank penalty (`id`, `domain`, optional `weight` in `(0, 1)`, optional `reason`; requires `HOLT_MCP_ALLOW_WRITE=1` or `-allow-write`) |
 
 ## API
 
@@ -278,7 +282,7 @@ curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&li
 | `rrf_k` | Optional positive integer overriding `HOLT_RRF_K` (default 60) |
 | `recency_half_life_days` | Optional non-negative float overriding `HOLT_RECENCY_HALF_LIFE_DAYS` (0 disables) |
 
-Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback, scored with Reciprocal Rank Fusion (`sum(1 / (k + rank))`) and optional exponential recency decay (`exp(-ln(2) * age_days / half_life_days)` blended at 50% when `half_life_days > 0`). Records with extracted entities include a deduplicated `mentions` JSON array (`omitempty`), indexed in FTS5 for entity-aware search. Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
+Returns `mode: "hybrid"` when Ollama embeddings are active and `mode: "fts5_only"` on fallback, scored with Reciprocal Rank Fusion (`sum(1 / (k + rank))`) and optional exponential recency decay (`exp(-ln(2) * age_days / half_life_days)` blended at 50% when `half_life_days > 0`). Responses always include `status` (`"ok"` or `"conflict"`). When a returned memory holds claims superseded by a newer or explicit-transition memory in the same `(bucket, scope, slot_key)`, that result includes `stale_claims` (`slot`, `value`, `current_value`, `superseded_by`), plus `superseded: true` and `superseded_by` when all claims on the memory are superseded. When returned memories hold unresolved conflicting claims on the same slot, the response sets `status: "conflict"` and includes `conflicts` (`slot`, `values: [{value, memory_id}]`). Records with extracted entities include a deduplicated `mentions` JSON array (`omitempty`), indexed in FTS5 for entity-aware search. Every returned record increments `access_count`, updates `last_accessed_at`, and appends a `search` row to `access_log`.
 
 ### Two-phase recall
 
@@ -304,6 +308,15 @@ curl -s -X POST http://127.0.0.1:8790/memories/batch \
 ```
 
 Both endpoints increment `access_count`, update `last_accessed_at`, and append `get` events to `access_log`.
+
+### Memory revision history
+
+```bash
+curl -s "http://127.0.0.1:8790/memories/<id>/history?limit=50" \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+Returns archived revisions for `<id>` (newest first, optional `limit` 1..500, default 50) as `{"memory_id": "...", "count": N, "revisions": [...]}`. Returns `404` if the memory does not exist and has no archived revisions.
 
 ### Delete a memory
 
@@ -466,9 +479,12 @@ internal/
   distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
   envutil/envutil.go      Canonical-first env lookup and once-per-startup deprecation warnings
+  extract/                Deterministic write-time claim, entity, slot, value, and intent extraction
   feedback/feedback.go    Zero-PII diagnostic reports and pre-filled GitHub issue URL builder
-  mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
+  mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (7 tools)
   store/sqlite.go         Pure-Go SQLite store, WAL pragmas, migrations, passive dedup, CRUD
+  store/claims.go         Slot reconciliation, stale_claims, and conflict detection
+  store/revisions.go      Revision archiving on overwrite/merge and revision history queries
   store/mentions.go       Deterministic entity mention extraction (proper nouns, @handles, org/repo)
   store/search.go         RRF hybrid BM25 + cosine search, recency weighting, FTS5 sanitizer, index
   store/analytics.go      access_log telemetry and top candidate aggregation
