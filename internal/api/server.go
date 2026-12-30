@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0ttr-hq/holt/internal/store"
 	holtsync "github.com/0ttr-hq/holt/internal/sync"
@@ -26,10 +27,11 @@ const MaxBodyBytes int64 = 2 * 1024 * 1024
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	webhookURL     string
-	webhookClient  *http.Client
-	telemetryFn    func(event string)
-	writeRateLimit WriteRateLimitConfig
+	webhookURL      string
+	webhookClient   *http.Client
+	telemetryFn     func(event string)
+	writeRateLimit  WriteRateLimitConfig
+	throttleStatsFn func() ThrottleMetrics
 }
 
 // WithWriteRateLimit configures per-profile sliding-window hourly write quotas
@@ -66,13 +68,16 @@ func WithTelemetry(fn func(event string)) Option {
 
 // Server implements Holt's HTTP API.
 type Server struct {
-	store       *store.Store
-	syncMgr     *holtsync.Manager
-	authToken   string
-	logger      *slog.Logger
-	webhooks    *webhookDispatcher
-	telemetryFn func(event string)
-	limiter     *WriteLimiter
+	store           *store.Store
+	syncMgr         *holtsync.Manager
+	authToken       string
+	logger          *slog.Logger
+	webhooks        *webhookDispatcher
+	telemetryFn     func(event string)
+	limiter         *WriteLimiter
+	latency         *latencyTracker
+	throttles       *throttleTracker
+	throttleStatsFn func() ThrottleMetrics
 }
 
 // NewServer creates a new HTTP API handler backed by st and authToken.
@@ -87,13 +92,16 @@ func NewServer(st *store.Store, authToken string, logger *slog.Logger, opts ...O
 		}
 	}
 	return &Server{
-		store:       st,
-		syncMgr:     holtsync.NewManager(st),
-		authToken:   authToken,
-		logger:      logger,
-		webhooks:    newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
-		telemetryFn: cfg.telemetryFn,
-		limiter:     NewWriteLimiter(cfg.writeRateLimit),
+		store:           st,
+		syncMgr:         holtsync.NewManager(st),
+		authToken:       authToken,
+		logger:          logger,
+		webhooks:        newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
+		telemetryFn:     cfg.telemetryFn,
+		limiter:         NewWriteLimiter(cfg.writeRateLimit),
+		latency:         newLatencyTracker(defaultLatencyBufferCapacity),
+		throttles:       newThrottleTracker(),
+		throttleStatsFn: cfg.throttleStatsFn,
 	}
 }
 
@@ -194,6 +202,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleAnalytics(w, r)
+		return
+
+	case "/metrics":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleMetrics(w, r)
 		return
 
 	case "/sync/status":
@@ -473,6 +492,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 				"limit", rl.Limit,
 				"retry_after_seconds", rl.RetryAfterSeconds,
 			)
+			s.RecordThrottledWrite(rl.Profile, rl.Reason)
 			s.recordTelemetry(telemetry.EventAPIMemoryThrottled)
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error":               "write rate limit exceeded",
@@ -650,6 +670,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	res, err := s.store.Search(r.Context(), store.SearchParams{
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
@@ -666,10 +687,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Domain:              q.Get("domain"),
 		DownrankWeight:      downrankWeight,
 	})
+	elapsed := time.Since(start)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.latency.Record(elapsed)
 	s.recordTelemetry(telemetry.EventAPIMemorySearch)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -702,6 +725,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	res, err := s.store.Index(r.Context(), store.IndexParams{
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
@@ -718,10 +742,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Domain:              q.Get("domain"),
 		DownrankWeight:      downrankWeight,
 	})
+	elapsed := time.Since(start)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.latency.Record(elapsed)
 	s.recordTelemetry(telemetry.EventAPIMemoryIndex)
 	writeJSON(w, http.StatusOK, res)
 }
