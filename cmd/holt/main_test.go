@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -206,4 +207,402 @@ func TestServeAcceptsDedupAndProvenanceFlags(t *testing.T) {
 	if envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", true) {
 		t.Fatalf("expected false for HOLT_REQUIRE_PROVENANCE=0")
 	}
+}
+
+var allHoltAndLegacyEnvVars = []string{
+	"HOLT_HOST", "MEMORY_SERVICE_HOST",
+	"HOLT_PORT", "MEMORY_SERVICE_PORT",
+	"HOLT_DB", "MEMORY_SERVICE_DB",
+	"HOLT_EMBED_URL", "OLLAMA_EMBED_URL",
+	"HOLT_EMBED_MODEL", "OLLAMA_EMBED_MODEL",
+	"HOLT_EMBED_TIMEOUT", "OLLAMA_EMBED_TIMEOUT",
+	"HOLT_TOKEN", "MEMORY_SERVICE_TOKEN",
+	"HOLT_TOKEN_FILE", "MEMORY_SERVICE_TOKEN_FILE",
+	"HOLT_WEBHOOK_URL", "MEMORY_SERVICE_WEBHOOK_URL",
+	"HOLT_OLLAMA_URL", "OLLAMA_URL",
+	"HOLT_URL", "MEMORY_SERVICE_URL",
+	"HOLT_MCP_ALLOW_WRITE", "MEMORY_MCP_ALLOW_WRITE",
+	"HOLT_MCP_HARNESS", "HOLT_CALLER", "MEMORY_MCP_HARNESS",
+}
+
+func clearAllEnvVars(t *testing.T) {
+	t.Helper()
+	for _, k := range allHoltAndLegacyEnvVars {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("os.Unsetenv(%q): %v", k, err)
+		}
+	}
+}
+
+func deprecationWarningLines(stderr string) []string {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, `msg="deprecated environment variable read"`) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func assertDeprecationPairs(t *testing.T, stderr string, wantPairs [][2]string) {
+	t.Helper()
+	lines := deprecationWarningLines(stderr)
+	if len(lines) != len(wantPairs) {
+		t.Fatalf("expected %d deprecation warnings, got %d:\n%s", len(wantPairs), len(lines), stderr)
+	}
+	for _, pair := range wantPairs {
+		wantLegacy := "legacy_var=" + pair[0]
+		wantReplacement := "replacement_var=" + pair[1]
+		count := 0
+		for _, line := range lines {
+			var hasWarn, hasLegacy, hasReplacement bool
+			for _, field := range strings.Fields(line) {
+				switch field {
+				case "level=WARN":
+					hasWarn = true
+				case wantLegacy:
+					hasLegacy = true
+				case wantReplacement:
+					hasReplacement = true
+				}
+			}
+			if hasWarn && hasLegacy && hasReplacement {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected exactly 1 WARN for %s -> %s, got %d in:\n%s", pair[0], pair[1], count, stderr)
+		}
+	}
+}
+
+func TestServeDeprecationTelemetry(t *testing.T) {
+	t.Run("legacy vars warn once each without logging values", func(t *testing.T) {
+		clearAllEnvVars(t)
+		const (
+			secretToken   = "sentinel-serve-secret-token-a1b2c3"
+			secretWebhook = "https://user:pass-sentinel@hooks.example.test/secret"
+		)
+		t.Setenv("MEMORY_SERVICE_HOST", "127.0.0.2")
+		t.Setenv("MEMORY_SERVICE_PORT", "9876")
+		t.Setenv("MEMORY_SERVICE_DB", "/tmp/legacy-serve-db-path.db")
+		t.Setenv("OLLAMA_EMBED_URL", "")
+		t.Setenv("OLLAMA_EMBED_MODEL", "legacy-embed-model-x")
+		t.Setenv("OLLAMA_EMBED_TIMEOUT", "7.5")
+		t.Setenv("MEMORY_SERVICE_TOKEN", secretToken)
+		t.Setenv("MEMORY_SERVICE_WEBHOOK_URL", secretWebhook)
+
+		// Pass --db "" so store.Open fails cleanly after flags + resolveToken run.
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"serve", "--db", "", "--token", ""}, strings.NewReader(""), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit=%d want 1; stderr=%s", code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout, got %q", stdout.String())
+		}
+
+		assertDeprecationPairs(t, stderr.String(), [][2]string{
+			{"MEMORY_SERVICE_HOST", "HOLT_HOST"},
+			{"MEMORY_SERVICE_PORT", "HOLT_PORT"},
+			{"MEMORY_SERVICE_DB", "HOLT_DB"},
+			{"OLLAMA_EMBED_URL", "HOLT_EMBED_URL"},
+			{"OLLAMA_EMBED_MODEL", "HOLT_EMBED_MODEL"},
+			{"OLLAMA_EMBED_TIMEOUT", "HOLT_EMBED_TIMEOUT"},
+			{"MEMORY_SERVICE_TOKEN", "HOLT_TOKEN"},
+			{"MEMORY_SERVICE_WEBHOOK_URL", "HOLT_WEBHOOK_URL"},
+		})
+
+		for _, forbidden := range []string{
+			secretToken,
+			secretWebhook,
+			"127.0.0.2",
+			"9876",
+			"/tmp/legacy-serve-db-path.db",
+			"legacy-embed-model-x",
+			"7.5",
+		} {
+			if strings.Contains(stderr.String(), forbidden) {
+				t.Fatalf("stderr leaked legacy env value %q:\n%s", forbidden, stderr.String())
+			}
+		}
+	})
+
+	t.Run("legacy token file warns once without logging path or content", func(t *testing.T) {
+		clearAllEnvVars(t)
+		const secretContent = "sentinel-file-token-content-z9y8x7"
+		tokPath := filepath.Join(t.TempDir(), "sentinel-secret-file.tok")
+		if err := os.WriteFile(tokPath, []byte(secretContent+"\n"), 0o600); err != nil {
+			t.Fatalf("write token file: %v", err)
+		}
+		t.Setenv("MEMORY_SERVICE_TOKEN_FILE", tokPath)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"serve", "--db", ""}, strings.NewReader(""), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit=%d want 1; stderr=%s", code, stderr.String())
+		}
+
+		assertDeprecationPairs(t, stderr.String(), [][2]string{
+			{"MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE"},
+		})
+		if strings.Contains(stderr.String(), tokPath) || strings.Contains(stderr.String(), secretContent) {
+			t.Fatalf("stderr leaked token file path or content:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("help flag suppresses deprecation warnings", func(t *testing.T) {
+		clearAllEnvVars(t)
+		t.Setenv("MEMORY_SERVICE_HOST", "127.0.0.2")
+		t.Setenv("MEMORY_SERVICE_TOKEN", "sentinel-help-token")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"serve", "--help"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if got := deprecationWarningLines(stderr.String()); len(got) != 0 {
+			t.Fatalf("expected 0 deprecation warnings on --help, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("canonical HOLT_* vars emit zero deprecation warnings", func(t *testing.T) {
+		clearAllEnvVars(t)
+		tokPath := filepath.Join(t.TempDir(), "canonical.tok")
+		if err := os.WriteFile(tokPath, []byte("canonical-file-token\n"), 0o600); err != nil {
+			t.Fatalf("write token file: %v", err)
+		}
+		t.Setenv("HOLT_HOST", "127.0.0.1")
+		t.Setenv("HOLT_PORT", "8791")
+		t.Setenv("HOLT_DB", ":memory:")
+		t.Setenv("HOLT_EMBED_URL", "")
+		t.Setenv("HOLT_EMBED_MODEL", "nomic-embed-text")
+		t.Setenv("HOLT_EMBED_TIMEOUT", "5.0")
+		t.Setenv("HOLT_TOKEN_FILE", tokPath)
+		t.Setenv("HOLT_WEBHOOK_URL", "https://hooks.example.test/ok")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"serve", "--db", ""}, strings.NewReader(""), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit=%d want 1; stderr=%s", code, stderr.String())
+		}
+		if got := deprecationWarningLines(stderr.String()); len(got) != 0 {
+			t.Fatalf("expected 0 deprecation warnings with HOLT_* vars, got:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestDistillDeprecationTelemetry(t *testing.T) {
+	seedDB := func(t *testing.T) string {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "distill-env.db")
+		st, err := store.Open(dbPath, nil)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+		return dbPath
+	}
+
+	t.Run("legacy vars warn once each on stderr with clean JSON stdout", func(t *testing.T) {
+		clearAllEnvVars(t)
+		dbPath := seedDB(t)
+		const secretToken = "sentinel-distill-secret-token-7788"
+
+		t.Setenv("OLLAMA_URL", "")
+		t.Setenv("MEMORY_SERVICE_DB", dbPath)
+		t.Setenv("MEMORY_SERVICE_TOKEN", secretToken)
+		t.Setenv("OLLAMA_EMBED_MODEL", "legacy-distill-embed-model")
+		t.Setenv("OLLAMA_EMBED_TIMEOUT", "8.5")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"distill", "--dry-run", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+
+		var sum distill.Summary
+		if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+			t.Fatalf("stdout must be clean JSON: %v; stdout=%q", err, stdout.String())
+		}
+
+		assertDeprecationPairs(t, stderr.String(), [][2]string{
+			{"OLLAMA_URL", "HOLT_OLLAMA_URL"},
+			{"OLLAMA_EMBED_MODEL", "HOLT_EMBED_MODEL"},
+			{"MEMORY_SERVICE_DB", "HOLT_DB"},
+			{"MEMORY_SERVICE_TOKEN", "HOLT_TOKEN"},
+			{"OLLAMA_EMBED_TIMEOUT", "HOLT_EMBED_TIMEOUT"},
+		})
+		for _, forbidden := range []string{secretToken, dbPath, "legacy-distill-embed-model", "8.5"} {
+			if strings.Contains(stderr.String(), forbidden) {
+				t.Fatalf("stderr leaked legacy env value %q:\n%s", forbidden, stderr.String())
+			}
+		}
+	})
+
+	t.Run("legacy token file warns once in distill without leaking values", func(t *testing.T) {
+		clearAllEnvVars(t)
+		dbPath := seedDB(t)
+		const secretContent = "sentinel-distill-file-token-4455"
+		tokPath := filepath.Join(t.TempDir(), "distill-secret.tok")
+		if err := os.WriteFile(tokPath, []byte(secretContent+"\n"), 0o600); err != nil {
+			t.Fatalf("write token file: %v", err)
+		}
+		t.Setenv("HOLT_OLLAMA_URL", "")
+		t.Setenv("HOLT_DB", dbPath)
+		t.Setenv("MEMORY_SERVICE_TOKEN_FILE", tokPath)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"distill", "--dry-run", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		var sum distill.Summary
+		if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+			t.Fatalf("stdout must be clean JSON: %v; stdout=%q", err, stdout.String())
+		}
+		assertDeprecationPairs(t, stderr.String(), [][2]string{
+			{"MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE"},
+		})
+		if strings.Contains(stderr.String(), tokPath) || strings.Contains(stderr.String(), secretContent) {
+			t.Fatalf("stderr leaked token file path or content:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("help flag suppresses deprecation warnings", func(t *testing.T) {
+		clearAllEnvVars(t)
+		t.Setenv("OLLAMA_URL", "http://127.0.0.1:11434")
+		t.Setenv("MEMORY_SERVICE_TOKEN", "sentinel-help-distill")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"distill", "--help"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if got := deprecationWarningLines(stderr.String()); len(got) != 0 {
+			t.Fatalf("expected 0 deprecation warnings on --help, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("canonical HOLT_* vars emit zero warnings", func(t *testing.T) {
+		clearAllEnvVars(t)
+		dbPath := seedDB(t)
+		t.Setenv("HOLT_OLLAMA_URL", "")
+		t.Setenv("HOLT_DB", dbPath)
+		t.Setenv("HOLT_TOKEN", "canonical-distill-token")
+		t.Setenv("HOLT_EMBED_MODEL", "nomic-embed-text")
+		t.Setenv("HOLT_EMBED_TIMEOUT", "5.0")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"distill", "--dry-run", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		var sum distill.Summary
+		if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+			t.Fatalf("stdout must be clean JSON: %v; stdout=%q", err, stdout.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("expected empty stderr with HOLT_* vars, got:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestMCPDeprecationTelemetry(t *testing.T) {
+	rpcInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+	}, "\n") + "\n"
+
+	verifyJSONRPC := func(t *testing.T, stdout string) {
+		t.Helper()
+		lines := strings.Split(strings.TrimSpace(stdout), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 JSON-RPC responses on stdout, got %d: %q", len(lines), stdout)
+		}
+		for i, line := range lines {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(line), &obj); err != nil {
+				t.Fatalf("stdout line %d is not valid JSON-RPC: %v; line=%q", i, err, line)
+			}
+			if obj["jsonrpc"] != "2.0" {
+				t.Fatalf("stdout line %d missing jsonrpc=2.0: %+v", i, obj)
+			}
+		}
+	}
+
+	t.Run("legacy vars warn once each on stderr with pure JSON-RPC stdout", func(t *testing.T) {
+		clearAllEnvVars(t)
+		const (
+			secretToken   = "sentinel-mcp-secret-token-3344"
+			secretURL     = "http://127.0.0.1:9123/secret-path"
+			secretFile    = "/tmp/sentinel-mcp-token-file.tok"
+			secretHarness = "sentinel-legacy-harness"
+		)
+		t.Setenv("MEMORY_SERVICE_URL", secretURL)
+		t.Setenv("MEMORY_SERVICE_TOKEN", secretToken)
+		t.Setenv("MEMORY_SERVICE_TOKEN_FILE", secretFile)
+		t.Setenv("MEMORY_MCP_ALLOW_WRITE", "1")
+		t.Setenv("MEMORY_MCP_HARNESS", secretHarness)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"mcp"}, strings.NewReader(rpcInput), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+
+		verifyJSONRPC(t, stdout.String())
+
+		assertDeprecationPairs(t, stderr.String(), [][2]string{
+			{"MEMORY_SERVICE_URL", "HOLT_URL"},
+			{"MEMORY_SERVICE_TOKEN", "HOLT_TOKEN"},
+			{"MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE"},
+			{"MEMORY_MCP_ALLOW_WRITE", "HOLT_MCP_ALLOW_WRITE"},
+			{"MEMORY_MCP_HARNESS", "HOLT_MCP_HARNESS"},
+		})
+		for _, forbidden := range []string{secretToken, secretURL, secretFile, secretHarness} {
+			if strings.Contains(stderr.String(), forbidden) {
+				t.Fatalf("stderr leaked legacy env value %q:\n%s", forbidden, stderr.String())
+			}
+		}
+	})
+
+	t.Run("help flag suppresses deprecation warnings", func(t *testing.T) {
+		clearAllEnvVars(t)
+		t.Setenv("MEMORY_SERVICE_URL", "http://127.0.0.1:9123")
+		t.Setenv("MEMORY_SERVICE_TOKEN", "sentinel-help-mcp")
+		t.Setenv("MEMORY_MCP_ALLOW_WRITE", "1")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"mcp", "--help"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if got := deprecationWarningLines(stderr.String()); len(got) != 0 {
+			t.Fatalf("expected 0 deprecation warnings on --help, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("canonical HOLT_* vars emit zero warnings", func(t *testing.T) {
+		clearAllEnvVars(t)
+		t.Setenv("HOLT_URL", "http://127.0.0.1:8790")
+		t.Setenv("HOLT_TOKEN", "canonical-mcp-token")
+		t.Setenv("HOLT_TOKEN_FILE", "/tmp/canonical-mcp.tok")
+		t.Setenv("HOLT_MCP_ALLOW_WRITE", "1")
+		t.Setenv("HOLT_MCP_HARNESS", "canonical-harness")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"mcp"}, strings.NewReader(rpcInput), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+
+		verifyJSONRPC(t, stdout.String())
+		if stderr.Len() != 0 {
+			t.Fatalf("expected empty stderr with HOLT_* vars, got:\n%s", stderr.String())
+		}
+	})
 }

@@ -72,27 +72,29 @@ curl -s http://127.0.0.1:8790/healthz
 
 ## Configuration
 
+Canonical `HOLT_*` environment variables always take precedence over deprecated legacy aliases (`MEMORY_SERVICE_*`, `MEMORY_MCP_*`, `OLLAMA_*`). When a legacy alias is read at startup, Holt logs a single structured `WARN` entry to `stderr` per legacy variable name without logging any environment variable values.
+
 ### HTTP server (`holt serve`)
 
 CLI flags override environment variables:
 
-| Flag | Environment variable | Default |
+| Flag | Environment variable (deprecated alias) | Default |
 | --- | --- | --- |
-| `--host` | `MEMORY_SERVICE_HOST` | `127.0.0.1` |
-| `--port` | `MEMORY_SERVICE_PORT` | `8790` |
-| `--db` | `MEMORY_SERVICE_DB` | `~/.memory-service/memory.db` |
-| `--ollama-url` | `OLLAMA_EMBED_URL` | `http://127.0.0.1:11434/api/embed` |
-| `--embed-model` | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` |
-| `--embed-timeout` | `OLLAMA_EMBED_TIMEOUT` | `5.0` |
-| `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
-| `--webhook-url` | `MEMORY_SERVICE_WEBHOOK_URL` | *(unset, disables webhooks)* |
+| `--host` | `HOLT_HOST` (`MEMORY_SERVICE_HOST`) | `127.0.0.1` |
+| `--port` | `HOLT_PORT` (`MEMORY_SERVICE_PORT`) | `8790` |
+| `--db` | `HOLT_DB` (`MEMORY_SERVICE_DB`) | `~/.memory-service/memory.db` |
+| `--ollama-url` | `HOLT_EMBED_URL` (`OLLAMA_EMBED_URL`) | `http://127.0.0.1:11434/api/embed` |
+| `--embed-model` | `HOLT_EMBED_MODEL` (`OLLAMA_EMBED_MODEL`) | `nomic-embed-text` |
+| `--embed-timeout` | `HOLT_EMBED_TIMEOUT` (`OLLAMA_EMBED_TIMEOUT`) | `5.0` |
+| `--token` | `HOLT_TOKEN` (`MEMORY_SERVICE_TOKEN`) | *(or `HOLT_TOKEN_FILE` / `MEMORY_SERVICE_TOKEN_FILE`)* |
+| `--webhook-url` | `HOLT_WEBHOOK_URL` (`MEMORY_SERVICE_WEBHOOK_URL`) | *(unset, disables webhooks)* |
 | `--rrf-k` | `HOLT_RRF_K` | `60` |
 | `--recency-half-life-days` | `HOLT_RECENCY_HALF_LIFE_DAYS` | `0` *(disabled)* |
 | `--dedup-threshold` | `HOLT_DEDUP_THRESHOLD` | `0.92` *(`0` disables)* |
 | `--dedup-mode` | `HOLT_DEDUP_MODE` | `merge` *(`merge` or `link`)* |
 | `--require-provenance` | `HOLT_REQUIRE_PROVENANCE` | `false` *(`1` or `true` enables)* |
 
-Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
+Pass `--ollama-url ""` or set `HOLT_EMBED_URL=""` (or deprecated `OLLAMA_EMBED_URL=""`) to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
 
 When `--webhook-url` is set, Holt asynchronously POSTs a JSON event on every memory `create`, `update`, and `delete`:
 
@@ -108,13 +110,15 @@ Run nightly memory consolidation against a Holt SQLite database:
 ./holt distill --db ~/.memory-service/memory.db --ollama-url http://127.0.0.1:11434 --model qwen3.5:9b --dry-run
 ```
 
-| Flag | Environment variable | Default |
+| Flag | Environment variable (deprecated alias) | Default |
 | --- | --- | --- |
-| `--ollama-url` | `OLLAMA_URL` | `http://127.0.0.1:11434` |
+| `--ollama-url` | `HOLT_OLLAMA_URL` (`OLLAMA_URL`) | `http://127.0.0.1:11434` |
 | `--model` | `HOLT_DISTILL_MODEL` | `qwen3.5:9b` |
+| `--embed-model` | `HOLT_EMBED_MODEL` (`OLLAMA_EMBED_MODEL`) | `nomic-embed-text` |
+| `--embed-timeout` | `HOLT_EMBED_TIMEOUT` (`OLLAMA_EMBED_TIMEOUT`) | `5.0` |
 | `--dry-run` | *(none)* | `false` |
-| `--db` | `MEMORY_SERVICE_DB` | `~/.memory-service/memory.db` |
-| `--token` | `MEMORY_SERVICE_TOKEN` | *(or `MEMORY_SERVICE_TOKEN_FILE`)* |
+| `--db` | `HOLT_DB` (`MEMORY_SERVICE_DB`) | `~/.memory-service/memory.db` |
+| `--token` | `HOLT_TOKEN` (`MEMORY_SERVICE_TOKEN`) | *(or `HOLT_TOKEN_FILE` / `MEMORY_SERVICE_TOKEN_FILE`)* |
 | `--format` / `--json` | *(none)* | `text` |
 | `--dedup-threshold` | *(none)* | `0.85` |
 | `--stale-days` | *(none)* | `30` |
@@ -130,20 +134,20 @@ Add Holt to any MCP-compatible client configuration:
   "command": "/usr/local/bin/holt",
   "args": ["mcp"],
   "env": {
-    "MEMORY_SERVICE_URL": "http://127.0.0.1:8790",
-    "MEMORY_SERVICE_TOKEN_FILE": "~/.memory-service/token",
-    "MEMORY_MCP_HARNESS": "mcp"
+    "HOLT_URL": "http://127.0.0.1:8790",
+    "HOLT_TOKEN_FILE": "~/.memory-service/token",
+    "HOLT_MCP_HARNESS": "mcp"
   }
 }
 ```
 
-| Flag | Environment variable (fallback) | Default |
+| Flag | Environment variable (deprecated alias) | Default |
 | --- | --- | --- |
-| `-url` | `MEMORY_SERVICE_URL` (`HOLT_URL`) | `http://127.0.0.1:8790` |
-| `-token` | `MEMORY_SERVICE_TOKEN` (`HOLT_TOKEN`) | *(unset)* |
-| `-token-file` | `MEMORY_SERVICE_TOKEN_FILE` (`HOLT_TOKEN_FILE`) | *(unset)* |
-| `-allow-write` | `MEMORY_MCP_ALLOW_WRITE` (`"1"` enables) | `false` |
-| `-harness` | `MEMORY_MCP_HARNESS` (`HOLT_CALLER`) | `mcp` |
+| `-url` | `HOLT_URL` (`MEMORY_SERVICE_URL`) | `http://127.0.0.1:8790` |
+| `-token` | `HOLT_TOKEN` (`MEMORY_SERVICE_TOKEN`) | *(unset)* |
+| `-token-file` | `HOLT_TOKEN_FILE` (`MEMORY_SERVICE_TOKEN_FILE`) | *(unset)* |
+| `-allow-write` | `HOLT_MCP_ALLOW_WRITE` (`MEMORY_MCP_ALLOW_WRITE`; `"1"` or `"true"` enables) | `false` |
+| `-harness` | `HOLT_MCP_HARNESS` or `HOLT_CALLER` (`MEMORY_MCP_HARNESS`) | `mcp` |
 
 Every request sends `X-Holt-Caller: <harness>` and `memory_add` stamps `source_harness` with the same value.
 
@@ -155,7 +159,7 @@ Exposed MCP tools:
 | `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `limit` 1..100) |
 | `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `tag`, `limit` 1..200, `offset`) |
 | `memory_fetch` | Read-only | `POST /memories/batch` | Two-phase recall phase 2: fetch full records by `ids` |
-| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`MEMORY_MCP_ALLOW_WRITE=1` or `-allow-write` required). Requires `bucket`, `title`, `content`, `source_ref`, and `author_profile`; accepts optional `verified_at` (RFC3339, defaults to current UTC time), `dedup_threshold` (`0`..`1`), and `dedup_mode` (`merge` or `link`) |
+| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`HOLT_MCP_ALLOW_WRITE=1` or `-allow-write` required). Requires `bucket`, `title`, `content`, `source_ref`, and `author_profile`; accepts optional `verified_at` (RFC3339, defaults to current UTC time), `dedup_threshold` (`0`..`1`), and `dedup_mode` (`merge` or `link`) |
 
 ## API
 
@@ -319,6 +323,7 @@ internal/
   api/webhook.go          Asynchronous create/update/delete webhook dispatcher
   distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
+  envutil/envutil.go      Canonical-first env lookup and once-per-startup deprecation warnings
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
   store/sqlite.go         Pure-Go SQLite store, WAL pragmas, migrations, passive dedup, CRUD
   store/mentions.go       Deterministic entity mention extraction (proper nouns, @handles, org/repo)

@@ -21,6 +21,7 @@ import (
 	"github.com/0ttr-hq/holt/internal/api"
 	"github.com/0ttr-hq/holt/internal/distill"
 	"github.com/0ttr-hq/holt/internal/embed"
+	"github.com/0ttr-hq/holt/internal/envutil"
 	"github.com/0ttr-hq/holt/internal/mcp"
 	"github.com/0ttr-hq/holt/internal/store"
 )
@@ -87,17 +88,20 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	return fallback
 }
 
-func resolveToken(flagToken string) (string, error) {
+func resolveToken(flagToken string, env *envutil.Reader) (string, error) {
 	if tok := strings.TrimSpace(flagToken); tok != "" {
 		return tok, nil
 	}
-	if tok := strings.TrimSpace(os.Getenv("MEMORY_SERVICE_TOKEN")); tok != "" {
+	if env == nil {
+		env = envutil.NewReader(nil)
+	}
+	if tok := env.NonBlank("HOLT_TOKEN", "MEMORY_SERVICE_TOKEN", ""); tok != "" {
 		return tok, nil
 	}
-	if tokenFile := strings.TrimSpace(os.Getenv("MEMORY_SERVICE_TOKEN_FILE")); tokenFile != "" {
+	if tokenFile := env.NonBlank("HOLT_TOKEN_FILE", "MEMORY_SERVICE_TOKEN_FILE", ""); tokenFile != "" {
 		raw, err := os.ReadFile(mcp.ExpandHome(tokenFile))
 		if err != nil {
-			return "", fmt.Errorf("read MEMORY_SERVICE_TOKEN_FILE: %w", err)
+			return "", fmt.Errorf("read token file: %w", err)
 		}
 		return strings.TrimSpace(string(raw)), nil
 	}
@@ -141,6 +145,7 @@ func runServe(args []string, stderr io.Writer) int {
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
+	env := envutil.NewBufferedReader()
 
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -150,14 +155,14 @@ func runServe(args []string, stderr io.Writer) int {
 		defaultDedupMode = store.DefaultDedupMode
 	}
 
-	host := fs.String("host", envOrDefault("MEMORY_SERVICE_HOST", defaultHost), "Bind host")
-	port := fs.Int("port", envIntOrDefault("MEMORY_SERVICE_PORT", defaultPort), "Bind port")
-	dbPath := fs.String("db", envOrDefault("MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path or :memory:")
-	ollamaURL := fs.String("ollama-url", envOrDefault("OLLAMA_EMBED_URL", embed.DefaultOllamaURL), "Ollama embed endpoint URL (empty disables embeddings)")
-	embedModel := fs.String("embed-model", envOrDefault("OLLAMA_EMBED_MODEL", embed.DefaultEmbedModel), "Ollama embedding model name")
-	embedTimeout := fs.Float64("embed-timeout", envFloatOrDefault("OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama request timeout in seconds")
-	tokenFlag := fs.String("token", os.Getenv("MEMORY_SERVICE_TOKEN"), "Bearer auth token")
-	webhookURL := fs.String("webhook-url", envOrDefault("MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
+	host := fs.String("host", env.NonBlank("HOLT_HOST", "MEMORY_SERVICE_HOST", defaultHost), "Bind host")
+	port := fs.Int("port", env.Int("HOLT_PORT", "MEMORY_SERVICE_PORT", defaultPort), "Bind port")
+	dbPath := fs.String("db", env.NonBlank("HOLT_DB", "MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path or :memory:")
+	ollamaURL := fs.String("ollama-url", env.String("HOLT_EMBED_URL", "OLLAMA_EMBED_URL", embed.DefaultOllamaURL), "Ollama embed endpoint URL (empty disables embeddings)")
+	embedModel := fs.String("embed-model", env.NonBlank("HOLT_EMBED_MODEL", "OLLAMA_EMBED_MODEL", embed.DefaultEmbedModel), "Ollama embedding model name")
+	embedTimeout := fs.Float64("embed-timeout", env.Float64("HOLT_EMBED_TIMEOUT", "OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama request timeout in seconds")
+	tokenFlag := fs.String("token", env.NonBlank("HOLT_TOKEN", "MEMORY_SERVICE_TOKEN", ""), "Bearer auth token")
+	webhookURL := fs.String("webhook-url", env.NonBlank("HOLT_WEBHOOK_URL", "MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
 	rrfK := fs.Int("rrf-k", envIntOrDefault("HOLT_RRF_K", store.DefaultRRFK), "Reciprocal Rank Fusion smoothing constant k (must be > 0)")
 	recencyHalfLifeDays := fs.Float64("recency-half-life-days", envFloatOrDefault("HOLT_RECENCY_HALF_LIFE_DAYS", store.DefaultRecencyHalfLifeDays), "Temporal recency decay half-life in days (0 disables)")
 	dedupThreshold := fs.Float64("dedup-threshold", envFloatOrDefault("HOLT_DEDUP_THRESHOLD", store.DefaultDedupThreshold), "Cosine similarity threshold for passive deduplication on write (0 disables, range 0..1)")
@@ -170,6 +175,7 @@ func runServe(args []string, stderr io.Writer) int {
 		}
 		return 2
 	}
+	env.Flush(logger)
 
 	if *rrfK <= 0 {
 		fmt.Fprintln(stderr, "holt serve error: --rrf-k / HOLT_RRF_K must be a positive integer")
@@ -189,7 +195,7 @@ func runServe(args []string, stderr io.Writer) int {
 		return 2
 	}
 
-	token, err := resolveToken(*tokenFlag)
+	token, err := resolveToken(*tokenFlag, env)
 	if err != nil {
 		logger.Error("failed to resolve auth token", "err", err)
 		return 1
@@ -278,7 +284,11 @@ func runServe(args []string, stderr io.Writer) int {
 }
 
 func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	envCfg := mcp.ConfigFromEnv()
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	env := envutil.NewBufferedReader()
+	envCfg := mcp.ConfigFromEnvWithReader(env)
 
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -295,6 +305,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	env.Flush(logger)
 
 	cfg := mcp.Config{
 		BaseURL:    *baseURL,
@@ -316,15 +327,20 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runDistill(args []string, stdout, stderr io.Writer) int {
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	env := envutil.NewBufferedReader()
+
 	fs := flag.NewFlagSet("distill", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	ollamaURL := fs.String("ollama-url", envOrDefault("OLLAMA_URL", distill.DefaultOllamaBaseURL), "Ollama base URL (empty disables LLM consolidation and re-embedding)")
+	ollamaURL := fs.String("ollama-url", env.String("HOLT_OLLAMA_URL", "OLLAMA_URL", distill.DefaultOllamaBaseURL), "Ollama base URL (empty disables LLM consolidation and re-embedding)")
 	model := fs.String("model", envOrDefault("HOLT_DISTILL_MODEL", distill.DefaultModel), "Ollama LLM model name")
-	embedModel := fs.String("embed-model", envOrDefault("OLLAMA_EMBED_MODEL", embed.DefaultEmbedModel), "Ollama embedding model name")
+	embedModel := fs.String("embed-model", env.NonBlank("HOLT_EMBED_MODEL", "OLLAMA_EMBED_MODEL", embed.DefaultEmbedModel), "Ollama embedding model name")
 	dryRun := fs.Bool("dry-run", false, "Preview consolidation changes without modifying the database")
-	dbPath := fs.String("db", envOrDefault("MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path or :memory:")
-	tokenFlag := fs.String("token", os.Getenv("MEMORY_SERVICE_TOKEN"), "Bearer auth token")
+	dbPath := fs.String("db", env.NonBlank("HOLT_DB", "MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path or :memory:")
+	tokenFlag := fs.String("token", env.NonBlank("HOLT_TOKEN", "MEMORY_SERVICE_TOKEN", ""), "Bearer auth token")
 	format := fs.String("format", "text", "Output format: text or json")
 	jsonOut := fs.Bool("json", false, "Output summary as JSON (shorthand for --format json)")
 	bucket := fs.String("bucket", "", "Optional bucket filter (personal or team)")
@@ -334,7 +350,7 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 	pruneThreshold := fs.Float64("prune-threshold", distill.DefaultPruneThreshold, "Minimum relevance score to keep a memory (0 disables pruning)")
 	archiveInactiveDays := fs.Int("archive-inactive-days", store.DefaultArchiveInactiveDays, "Days of inactivity before soft-archiving memories (<0 disables archival)")
 	llmTimeout := fs.Float64("llm-timeout", distill.DefaultLLMTimeout.Seconds(), "Ollama LLM request timeout in seconds")
-	embedTimeout := fs.Float64("embed-timeout", envFloatOrDefault("OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama embed timeout in seconds")
+	embedTimeout := fs.Float64("embed-timeout", env.Float64("HOLT_EMBED_TIMEOUT", "OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama embed timeout in seconds")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -342,6 +358,7 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	env.Flush(logger)
 
 	outFormat := strings.ToLower(strings.TrimSpace(*format))
 	if *jsonOut {
@@ -358,7 +375,7 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if _, err := resolveToken(*tokenFlag); err != nil {
+	if _, err := resolveToken(*tokenFlag, env); err != nil {
 		fmt.Fprintf(stderr, "holt distill error: failed to resolve token: %v\n", err)
 		return 1
 	}

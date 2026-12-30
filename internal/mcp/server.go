@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -16,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/0ttr-hq/holt/internal/envutil"
 )
 
 const (
@@ -53,23 +56,30 @@ type Config struct {
 
 // ConfigFromEnv builds a Config from environment variables with defaults.
 func ConfigFromEnv() Config {
-	return Config{
-		BaseURL:    firstNonBlankEnv("MEMORY_SERVICE_URL", "HOLT_URL", DefaultURL),
-		Token:      firstNonBlankEnv("MEMORY_SERVICE_TOKEN", "HOLT_TOKEN", ""),
-		TokenFile:  firstNonBlankEnv("MEMORY_SERVICE_TOKEN_FILE", "HOLT_TOKEN_FILE", ""),
-		AllowWrite: strings.TrimSpace(os.Getenv("MEMORY_MCP_ALLOW_WRITE")) == "1",
-		Harness:    firstNonBlankEnv("MEMORY_MCP_HARNESS", "HOLT_CALLER", DefaultHarness),
-	}
+	return ConfigFromEnvWithReader(nil)
 }
 
-func firstNonBlankEnv(primary, fallback, def string) string {
-	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
-		return v
+// ConfigFromEnvWithLogger builds a Config from environment variables with
+// defaults, emitting a once-per-call structured warning via logger for each
+// deprecated legacy variable read.
+func ConfigFromEnvWithLogger(logger *slog.Logger) Config {
+	return ConfigFromEnvWithReader(envutil.NewReader(logger))
+}
+
+// ConfigFromEnvWithReader builds a Config from environment variables using the
+// provided envutil.Reader for canonical-first resolution and deprecation
+// telemetry.
+func ConfigFromEnvWithReader(r *envutil.Reader) Config {
+	if r == nil {
+		r = envutil.NewReader(nil)
 	}
-	if v := strings.TrimSpace(os.Getenv(fallback)); v != "" {
-		return v
+	return Config{
+		BaseURL:    r.NonBlank("HOLT_URL", "MEMORY_SERVICE_URL", DefaultURL),
+		Token:      r.NonBlank("HOLT_TOKEN", "MEMORY_SERVICE_TOKEN", ""),
+		TokenFile:  r.NonBlank("HOLT_TOKEN_FILE", "MEMORY_SERVICE_TOKEN_FILE", ""),
+		AllowWrite: r.Bool("HOLT_MCP_ALLOW_WRITE", "MEMORY_MCP_ALLOW_WRITE", false),
+		Harness:    r.FirstNonBlank([]string{"HOLT_MCP_HARNESS", "HOLT_CALLER"}, "MEMORY_MCP_HARNESS", DefaultHarness),
 	}
-	return def
 }
 
 // ExpandHome expands a leading ~ or ~/ using os.UserHomeDir.
@@ -263,7 +273,7 @@ func Tools() []Tool {
 		{
 			Name: "memory_add",
 			Description: "Store or update a memory. Disabled unless the server runs with " +
-				"MEMORY_MCP_ALLOW_WRITE=1 or -allow-write.",
+				"HOLT_MCP_ALLOW_WRITE=1 or -allow-write.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -752,7 +762,7 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	if !s.cfg.AllowWrite {
 		return nil, newToolError(
-			"memory_add is disabled: this server is read-only (set MEMORY_MCP_ALLOW_WRITE=1 or pass -allow-write to enable)",
+			"memory_add is disabled: this server is read-only (set HOLT_MCP_ALLOW_WRITE=1 or pass -allow-write to enable)",
 		), nil
 	}
 	bucket := strings.TrimSpace(args.Bucket)
@@ -887,7 +897,7 @@ func (s *Server) resolveToken() (string, error) {
 		}
 		return tok, nil
 	}
-	return "", newToolError("MEMORY_SERVICE_TOKEN or MEMORY_SERVICE_TOKEN_FILE is not set")
+	return "", newToolError("HOLT_TOKEN or HOLT_TOKEN_FILE is not set")
 }
 
 func (s *Server) httpCall(ctx context.Context, method, path string, body any) (any, error) {
