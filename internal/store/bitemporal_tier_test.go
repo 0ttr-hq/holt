@@ -64,8 +64,8 @@ func TestSchemaV6MigrationAddsBiTemporalAndTierColumns(t *testing.T) {
 		t.Fatalf("Open migrated db: %v", err)
 	}
 
-	if st.SchemaVersion() != 6 || SchemaVersion != 6 {
-		t.Fatalf("expected SchemaVersion=6, got %d", st.SchemaVersion())
+	if st.SchemaVersion() != SchemaVersion || SchemaVersion < 6 {
+		t.Fatalf("expected SchemaVersion>=6 matching constant, got %d (const %d)", st.SchemaVersion(), SchemaVersion)
 	}
 
 	mem, err := st.GetMemory(ctx, "v5-row", "test", WithNoTrack(true))

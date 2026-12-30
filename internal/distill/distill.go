@@ -354,19 +354,19 @@ func (d *Distiller) Run(ctx context.Context) (Summary, error) {
 	sum.Scanned = len(memories)
 
 	// Stage 1: Near-duplicate clustering and merging (cosine > DedupThreshold).
-	memories, err = d.mergeNearDuplicates(ctx, memories, &sum)
+	memories, err = d.mergeNearDuplicates(ctx, memories, now, &sum)
 	if err != nil {
 		return sum, err
 	}
 
 	// Stage 2: LLM consolidation (topic merges, contradictions, rewrites, insights).
 	if d.llm != nil && len(memories) > 0 {
-		memories, err = d.consolidateTopicsAndContradictions(ctx, memories, &sum)
+		memories, err = d.consolidateTopicsAndContradictions(ctx, memories, now, &sum)
 		if err != nil {
 			return sum, err
 		}
 
-		memories, err = d.rewriteVerboseMemories(ctx, memories, &sum)
+		memories, err = d.rewriteVerboseMemories(ctx, memories, now, &sum)
 		if err != nil {
 			return sum, err
 		}
@@ -460,9 +460,11 @@ func FindNearDuplicateClusters(memories []store.MemoryWithEmbedding, threshold f
 func (d *Distiller) mergeNearDuplicates(
 	ctx context.Context,
 	memories []store.MemoryWithEmbedding,
+	now time.Time,
 	sum *Summary,
 ) ([]store.MemoryWithEmbedding, error) {
-	clusters := FindNearDuplicateClusters(memories, d.cfg.DedupThreshold)
+	mutable := filterMutableMemories(memories, now)
+	clusters := FindNearDuplicateClusters(mutable, d.cfg.DedupThreshold)
 	if len(clusters) == 0 {
 		return memories, nil
 	}
@@ -617,9 +619,10 @@ type topicConsolidationResponse struct {
 func (d *Distiller) consolidateTopicsAndContradictions(
 	ctx context.Context,
 	memories []store.MemoryWithEmbedding,
+	now time.Time,
 	sum *Summary,
 ) ([]store.MemoryWithEmbedding, error) {
-	byScope := groupByScope(memories)
+	byScope := groupByScope(filterMutableMemories(memories, now))
 	keys := sortedScopeKeys(byScope)
 
 	removed := make(map[string]bool)
@@ -839,10 +842,14 @@ type rewriteResponse struct {
 func (d *Distiller) rewriteVerboseMemories(
 	ctx context.Context,
 	memories []store.MemoryWithEmbedding,
+	now time.Time,
 	sum *Summary,
 ) ([]store.MemoryWithEmbedding, error) {
 	var verbose []store.MemoryWithEmbedding
 	for _, m := range memories {
+		if m.IsProtectedAt(now) {
+			continue
+		}
 		if len(m.Content) >= d.cfg.VerboseMinChars {
 			verbose = append(verbose, m)
 		}
@@ -1159,6 +1166,9 @@ func (d *Distiller) decayStaleMemories(
 
 	for i := range out {
 		m := &out[i]
+		if m.IsProtectedAt(now) {
+			continue
+		}
 		if m.AccessCount <= 0 {
 			continue
 		}
@@ -1202,6 +1212,9 @@ func (d *Distiller) pruneLowRelevance(
 	}
 	surviving := make([]store.MemoryWithEmbedding, 0, len(memories))
 	for _, m := range memories {
+		if m.IsProtectedAt(now) {
+			continue
+		}
 		score := RelevanceScore(m.Memory, now, d.cfg.StaleDays)
 		if score >= d.cfg.PruneThreshold {
 			surviving = append(surviving, m)
@@ -1326,6 +1339,17 @@ func dedupStrings(in []string) []string {
 		}
 		seen[trimmed] = struct{}{}
 		out = append(out, trimmed)
+	}
+	return out
+}
+
+func filterMutableMemories(memories []store.MemoryWithEmbedding, now time.Time) []store.MemoryWithEmbedding {
+	out := make([]store.MemoryWithEmbedding, 0, len(memories))
+	for _, m := range memories {
+		if m.IsProtectedAt(now) {
+			continue
+		}
+		out = append(out, m)
 	}
 	return out
 }

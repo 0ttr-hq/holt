@@ -25,7 +25,7 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 6
+	SchemaVersion = 7
 
 	// TierWorldFact is the durable memory tier (no automatic decay by default).
 	TierWorldFact = "world-fact"
@@ -42,6 +42,12 @@ const (
 	// DefaultArchiveInactiveDays is the default inactivity window in days before
 	// memories are soft-archived.
 	DefaultArchiveInactiveDays = 90
+
+	// DefaultCorrectionLockDays is the default protection window for recently corrected memories.
+	DefaultCorrectionLockDays = 7
+
+	// DefaultCorrectionLockDuration is the default duration of a correction lock.
+	DefaultCorrectionLockDuration = DefaultCorrectionLockDays * 24 * time.Hour
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
@@ -66,8 +72,8 @@ const (
 	// DefaultRecencyHalfLifeDays disables temporal recency weighting by default.
 	DefaultRecencyHalfLifeDays = 0.0
 
-	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions, source_ref, author_profile, verified_at, related_id, tier, valid_at, invalid_at, archived_at"
-	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions, m.source_ref, m.author_profile, m.verified_at, m.related_id, m.tier, m.valid_at, m.invalid_at, m.archived_at"
+	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions, source_ref, author_profile, verified_at, related_id, tier, valid_at, invalid_at, archived_at, pinned, locked_until"
+	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions, m.source_ref, m.author_profile, m.verified_at, m.related_id, m.tier, m.valid_at, m.invalid_at, m.archived_at, m.pinned, m.locked_until"
 )
 
 func envPositiveInt(key string, fallback int) int {
@@ -144,6 +150,72 @@ func validateDedupThreshold(threshold float64) error {
 // ErrNotFound indicates a requested memory does not exist.
 var ErrNotFound = errors.New("memory not found")
 
+// ErrProtected indicates an operation was rejected because the memory is pinned
+// or has an active correction lock.
+var ErrProtected = errors.New("memory is protected")
+
+// ProtectedError describes why a mutation or deletion was blocked by record protection.
+type ProtectedError struct {
+	MemoryID    string
+	Pinned      bool
+	LockedUntil string
+	Message     string
+}
+
+func (e *ProtectedError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrProtected.Error()
+}
+
+func (e *ProtectedError) Unwrap() error {
+	return ErrProtected
+}
+
+func newProtectedError(id string, pinned bool, lockedUntil *string, now time.Time) *ProtectedError {
+	var activeLock string
+	if lockedUntil != nil && isLockActiveAt(*lockedUntil, now) {
+		activeLock = strings.TrimSpace(*lockedUntil)
+	}
+	var msg string
+	switch {
+	case pinned && activeLock != "":
+		msg = fmt.Sprintf("memory %q is pinned and locked until %s; pass force to override", id, activeLock)
+	case pinned:
+		msg = fmt.Sprintf("memory %q is pinned; pass force to override", id)
+	case activeLock != "":
+		msg = fmt.Sprintf("memory %q is locked until %s; pass force to override", id, activeLock)
+	default:
+		msg = ErrProtected.Error()
+	}
+	return &ProtectedError{
+		MemoryID:    id,
+		Pinned:      pinned,
+		LockedUntil: activeLock,
+		Message:     msg,
+	}
+}
+
+func isLockActiveAt(lockedUntil string, now time.Time) bool {
+	trimmed := strings.TrimSpace(lockedUntil)
+	if trimmed == "" {
+		return false
+	}
+	t, err := parseRFC3339(trimmed)
+	if err != nil {
+		return false
+	}
+	return t.After(now.UTC())
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // ValidationError indicates invalid caller-supplied input.
 type ValidationError struct {
 	Message string
@@ -195,6 +267,16 @@ func normalizeExpiresAt(raw string) (string, error) {
 	return normalizeTimestamp(raw, "expires_at")
 }
 
+func normalizeLockedUntil(raw string) (string, error) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+	return "", validationErr("locked_until must be an RFC3339 timestamp")
+}
+
 func generateID() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -227,6 +309,21 @@ type Memory struct {
 	UpdatedAt       string   `json:"updated_at"`
 	ExpiresAt       *string  `json:"expires_at"`
 	Mentions        []string `json:"mentions,omitempty"`
+	Pinned          bool     `json:"pinned,omitempty"`
+	LockedUntil     *string  `json:"locked_until,omitempty"`
+}
+
+// IsLockedAt reports whether m has an active correction lock strictly after now.
+func (m Memory) IsLockedAt(now time.Time) bool {
+	if m.LockedUntil == nil {
+		return false
+	}
+	return isLockActiveAt(*m.LockedUntil, now)
+}
+
+// IsProtectedAt reports whether m is pinned or actively locked at time now.
+func (m Memory) IsProtectedAt(now time.Time) bool {
+	return m.Pinned || m.IsLockedAt(now)
 }
 
 // MemoryWithEmbedding pairs a stored Memory with its parsed embedding vector.
@@ -254,6 +351,10 @@ type UpsertInput struct {
 	SupersedesID   string
 	DedupThreshold *float64
 	DedupMode      string
+	Pinned         *bool
+	LockedUntil    *string
+	CorrectionLock bool
+	Force          bool
 }
 
 // UpsertResult is returned by POST /memories.
@@ -281,6 +382,8 @@ type UpsertResult struct {
 	UpdatedAt       string   `json:"updated_at"`
 	ExpiresAt       *string  `json:"expires_at"`
 	Mentions        []string `json:"mentions,omitempty"`
+	Pinned          bool     `json:"pinned,omitempty"`
+	LockedUntil     *string  `json:"locked_until,omitempty"`
 }
 
 // ArchiveResult is returned by ArchiveInactive and POST /memories/archive.
@@ -324,6 +427,31 @@ func resolveReadOptions(opts []ReadOption) readOptions {
 	return cfg
 }
 
+// DeleteOption configures optional behavior on delete operations such as
+// DeleteMemory and DeleteMemoryReturning.
+type DeleteOption func(*deleteOptions)
+
+type deleteOptions struct {
+	force bool
+}
+
+// WithForce overrides pinned and active correction lock protection for a delete operation.
+func WithForce(force bool) DeleteOption {
+	return func(o *deleteOptions) {
+		o.force = force
+	}
+}
+
+func resolveDeleteOptions(opts []DeleteOption) deleteOptions {
+	var cfg deleteOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
 type bucketScope struct {
 	bucket string
 	scope  string
@@ -343,6 +471,8 @@ type cachedEmbedding struct {
 	archivedAt     string
 	accessCount    int
 	lastAccessedAt string
+	pinned         bool
+	lockedUntil    string
 }
 
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
@@ -456,7 +586,9 @@ func (s *Store) initSchema() error {
 			tier TEXT NOT NULL DEFAULT 'world-fact',
 			valid_at TEXT,
 			invalid_at TEXT,
-			archived_at TEXT
+			archived_at TEXT,
+			pinned INTEGER NOT NULL DEFAULT 0,
+			locked_until TEXT
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_bucket_scope ON memories(bucket, scope)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at DESC)`,
@@ -590,6 +722,14 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 		{
 			column: "archived_at",
 			stmt:   "ALTER TABLE memories ADD COLUMN archived_at TEXT",
+		},
+		{
+			column: "pinned",
+			stmt:   "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+		},
+		{
+			column: "locked_until",
+			stmt:   "ALTER TABLE memories ADD COLUMN locked_until TEXT",
 		},
 	}
 
@@ -918,7 +1058,8 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, bucket, scope, tags_json, tier, created_at, updated_at, expires_at,
-		        valid_at, invalid_at, archived_at, access_count, last_accessed_at, embedding_json
+		        valid_at, invalid_at, archived_at, access_count, last_accessed_at,
+		        pinned, locked_until, embedding_json
 		 FROM memories WHERE embedding_json IS NOT NULL`,
 	)
 	if err != nil {
@@ -944,11 +1085,14 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 			archivedAt     sql.NullString
 			accessCount    int
 			lastAccessedAt sql.NullString
+			pinnedInt      int
+			lockedUntil    sql.NullString
 			embJSON        sql.NullString
 		)
 		if err := rows.Scan(
 			&id, &bucket, &scope, &tagsJSON, &tier, &createdAt, &updatedAt, &expiresAt,
-			&validAt, &invalidAt, &archivedAt, &accessCount, &lastAccessedAt, &embJSON,
+			&validAt, &invalidAt, &archivedAt, &accessCount, &lastAccessedAt,
+			&pinnedInt, &lockedUntil, &embJSON,
 		); err != nil {
 			return fmt.Errorf("scan vector cache row: %w", err)
 		}
@@ -984,6 +1128,8 @@ func (s *Store) ensureVectorCacheLocked(ctx context.Context) error {
 			archivedAt:     nullStrValue(archivedAt),
 			accessCount:    accessCount,
 			lastAccessedAt: nullStrValue(lastAccessedAt),
+			pinned:         pinnedInt != 0,
+			lockedUntil:    nullStrValue(lockedUntil),
 		}
 		byID[id] = bs
 	}
@@ -1020,6 +1166,8 @@ func (s *Store) putVectorCacheLocked(
 	expiresAt, validAt, invalidAt, archivedAt *string,
 	accessCount int,
 	lastAccessedAt *string,
+	pinned bool,
+	lockedUntil *string,
 ) {
 	if !s.vecCacheLoaded {
 		return
@@ -1062,6 +1210,8 @@ func (s *Store) putVectorCacheLocked(
 		archivedAt:     ptrStrValue(archivedAt),
 		accessCount:    accessCount,
 		lastAccessedAt: ptrStrValue(lastAccessedAt),
+		pinned:         pinned,
+		lockedUntil:    ptrStrValue(lockedUntil),
 	}
 	s.vecCacheByID[id] = bs
 }
@@ -1198,10 +1348,11 @@ func (s *Store) deleteVectorCacheLocked(id string) {
 	}
 }
 
-func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope string, vec []float64, threshold float64, now string) (string, float64, error) {
+func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope string, vec []float64, threshold float64, nowTime time.Time) (string, float64, error) {
 	if threshold <= 0 || len(vec) == 0 {
 		return "", 0, nil
 	}
+	now := nowTime.UTC().Format(time.RFC3339)
 	queryNorm := vector.Norm(vec)
 	if queryNorm <= 0 {
 		return "", 0, nil
@@ -1227,6 +1378,9 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 			continue
 		}
 		if entry.archivedAt != "" {
+			continue
+		}
+		if entry.pinned || isLockActiveAt(entry.lockedUntil, nowTime) {
 			continue
 		}
 		sim := vector.CosineSimilarityWithNorms(vec, queryNorm, entry.vec, entry.norm)
@@ -1453,10 +1607,26 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	}
 
+	var (
+		reqLockedUntilProvided bool
+		reqLockedUntilValue    string
+	)
+	if in.LockedUntil != nil {
+		reqLockedUntilProvided = true
+		if trimmed := strings.TrimSpace(*in.LockedUntil); trimmed != "" {
+			normalized, err := normalizeLockedUntil(trimmed)
+			if err != nil {
+				return UpsertResult{}, false, err
+			}
+			reqLockedUntilValue = normalized
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := s.now().UTC().Format(time.RFC3339)
+	nowTime := s.now().UTC()
+	now := nowTime.Format(time.RFC3339)
 
 	effectiveThreshold := s.dedupThreshold
 	if hasDedupThresholdOverride {
@@ -1488,7 +1658,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		linkedRelatedID string
 	)
 	if memID == "" && supersedesID == "" && len(embedVec) > 0 && effectiveThreshold > 0 {
-		if matchID, matchSim, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, embedVec, effectiveThreshold, now); err == nil && matchID != "" {
+		if matchID, matchSim, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, embedVec, effectiveThreshold, nowTime); err == nil && matchID != "" {
 			deduped = true
 			dedupSim = round6(matchSim)
 			if effectiveMode == DedupModeLink {
@@ -1531,13 +1701,15 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		existingValidAt        sql.NullString
 		existingInvalidAt      sql.NullString
 		existingArchivedAt     sql.NullString
+		existingPinnedInt      int
+		existingLockedUntil    sql.NullString
 		created                bool
 	)
 	err = tx.QueryRowContext(
 		ctx,
 		`SELECT title, content, tags_json, source_harness, embedding_json, created_at, occurrence_count,
 		        access_count, last_accessed_at, source_ref, author_profile, verified_at, related_id,
-		        tier, valid_at, invalid_at, archived_at
+		        tier, valid_at, invalid_at, archived_at, pinned, locked_until
 		 FROM memories WHERE id = ?`,
 		memID,
 	).Scan(
@@ -1558,6 +1730,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		&existingValidAt,
 		&existingInvalidAt,
 		&existingArchivedAt,
+		&existingPinnedInt,
+		&existingLockedUntil,
 	)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -1568,6 +1742,51 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	case err != nil:
 		return UpsertResult{}, false, fmt.Errorf("query existing memory: %w", err)
+	}
+
+	existingPinned := existingPinnedInt != 0
+	var existingLockedPtr *string
+	if existingLockedUntil.Valid && existingLockedUntil.String != "" {
+		val := existingLockedUntil.String
+		existingLockedPtr = &val
+	}
+
+	if !created {
+		existingProtected := existingPinned || (existingLockedPtr != nil && isLockActiveAt(*existingLockedPtr, nowTime))
+		if existingProtected && !in.Force {
+			return UpsertResult{}, false, newProtectedError(memID, existingPinned, existingLockedPtr, nowTime)
+		}
+	}
+
+	finalPinned := false
+	if !created {
+		finalPinned = existingPinned
+	}
+	if in.Pinned != nil {
+		finalPinned = *in.Pinned
+	}
+
+	var (
+		finalLockedUntilSQL sql.NullString
+		finalLockedUntilOut *string
+	)
+	switch {
+	case reqLockedUntilValue != "":
+		finalLockedUntilSQL = sql.NullString{String: reqLockedUntilValue, Valid: true}
+		val := reqLockedUntilValue
+		finalLockedUntilOut = &val
+	case in.CorrectionLock:
+		lockTS := nowTime.Add(DefaultCorrectionLockDuration).Format(time.RFC3339)
+		finalLockedUntilSQL = sql.NullString{String: lockTS, Valid: true}
+		finalLockedUntilOut = &lockTS
+	case reqLockedUntilProvided:
+		// Explicit empty string clears locked_until to NULL.
+		finalLockedUntilSQL = sql.NullString{}
+		finalLockedUntilOut = nil
+	case !created && existingLockedPtr != nil:
+		finalLockedUntilSQL = sql.NullString{String: *existingLockedPtr, Valid: true}
+		val := *existingLockedPtr
+		finalLockedUntilOut = &val
 	}
 
 	finalTitle := titleClean
@@ -1805,12 +2024,14 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				source_harness, embedding_json, occurrence_count,
 				access_count, last_accessed_at, created_at, updated_at, expires_at, mentions,
 				source_ref, author_profile, verified_at, related_id,
-				tier, valid_at, invalid_at, archived_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+				tier, valid_at, invalid_at, archived_at,
+				pinned, locked_until
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
 			memID, in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
 			finalHarness, finalEmbJSON, createdAt, now, expiresAtSQL, mentionsJSON,
 			finalSourceRef, finalAuthorProfile, verifiedAtSQL, finalRelatedID,
 			finalTier, validAtSQL, invalidAtSQL,
+			boolToInt(finalPinned), finalLockedUntilSQL,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -1835,12 +2056,15 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				related_id = ?,
 				tier = ?,
 				valid_at = ?,
-				invalid_at = ?
+				invalid_at = ?,
+				pinned = ?,
+				locked_until = ?
 			WHERE id = ?`,
 			in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
 			finalHarness, finalEmbJSON, now, expiresAtSQL, mentionsJSON,
 			finalSourceRef, finalAuthorProfile, verifiedAtSQL, finalRelatedID,
-			finalTier, validAtSQL, invalidAtSQL, memID,
+			finalTier, validAtSQL, invalidAtSQL,
+			boolToInt(finalPinned), finalLockedUntilSQL, memID,
 		)
 	}
 	if err != nil {
@@ -1870,6 +2094,7 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		memID, in.Bucket, scopeClean, finalVec, finalTags,
 		finalTier, createdAt, now, expiresAtOut, validAtOut, invalidAtOut, archivedAtOut,
 		finalAccessCount, finalLastAccessedAt,
+		finalPinned, finalLockedUntilOut,
 	)
 	if supersedesID != "" {
 		s.updateVectorCacheInvalidAtLocked(supersedesID, supersededInvalidAt)
@@ -1899,6 +2124,8 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		UpdatedAt:       now,
 		ExpiresAt:       expiresAtOut,
 		Mentions:        finalMentions,
+		Pinned:          finalPinned,
+		LockedUntil:     finalLockedUntilOut,
 	}, created, nil
 }
 
@@ -2238,20 +2465,23 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 }
 
 // DeleteMemory deletes a memory from both memories and memories_fts.
-func (s *Store) DeleteMemory(ctx context.Context, id string) (bool, error) {
-	_, deleted, err := s.DeleteMemoryReturning(ctx, id)
+func (s *Store) DeleteMemory(ctx context.Context, id string, opts ...DeleteOption) (bool, error) {
+	_, deleted, err := s.DeleteMemoryReturning(ctx, id, opts...)
 	return deleted, err
 }
 
 // DeleteMemoryReturning deletes a memory and returns its metadata before deletion.
-func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, bool, error) {
+func (s *Store) DeleteMemoryReturning(ctx context.Context, id string, opts ...DeleteOption) (Memory, bool, error) {
 	memID := strings.TrimSpace(id)
 	if memID == "" {
 		return Memory{}, false, nil
 	}
+	cfg := resolveDeleteOptions(opts)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	nowTime := s.now().UTC()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -2270,6 +2500,10 @@ func (s *Store) DeleteMemoryReturning(ctx context.Context, id string) (Memory, b
 	}
 	if err != nil {
 		return Memory{}, false, fmt.Errorf("query memory before delete: %w", err)
+	}
+
+	if mem.IsProtectedAt(nowTime) && !cfg.force {
+		return Memory{}, false, newProtectedError(mem.ID, mem.Pinned, mem.LockedUntil, nowTime)
 	}
 
 	if _, err := tx.ExecContext(ctx, "DELETE FROM memories WHERE id = ?", memID); err != nil {
@@ -2326,6 +2560,8 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 			validAt        sql.NullString
 			invalidAt      sql.NullString
 			archivedAt     sql.NullString
+			pinnedInt      int
+			lockedUntil    sql.NullString
 			embJSON        sql.NullString
 		)
 		if err := rows.Scan(
@@ -2333,7 +2569,8 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 			&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
 			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON,
 			&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID,
-			&m.Tier, &validAt, &invalidAt, &archivedAt, &embJSON,
+			&m.Tier, &validAt, &invalidAt, &archivedAt,
+			&pinnedInt, &lockedUntil, &embJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan memory with embedding: %w", err)
 		}
@@ -2342,6 +2579,7 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 		}
 		m.Tags = decodeTags(tagsJSON)
 		m.Mentions = decodeMentions(mentionsJSON.String)
+		m.Pinned = pinnedInt != 0
 		if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 			val := lastAccessedAt.String
 			m.LastAccessedAt = &val
@@ -2369,6 +2607,10 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 		if archivedAt.Valid && archivedAt.String != "" {
 			val := archivedAt.String
 			m.ArchivedAt = &val
+		}
+		if lockedUntil.Valid && lockedUntil.String != "" {
+			val := lockedUntil.String
+			m.LockedUntil = &val
 		}
 		var vec []float64
 		if embJSON.Valid && embJSON.String != "" {
@@ -2459,7 +2701,8 @@ func (s *Store) UpdateMemoryConsolidated(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := s.now().UTC().Format(time.RFC3339)
+	nowTime := s.now().UTC()
+	now := nowTime.Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -2478,6 +2721,9 @@ func (s *Store) UpdateMemoryConsolidated(
 	}
 	if err != nil {
 		return Memory{}, fmt.Errorf("query memory for consolidation: %w", err)
+	}
+	if mem.IsProtectedAt(nowTime) {
+		return Memory{}, newProtectedError(mem.ID, mem.Pinned, mem.LockedUntil, nowTime)
 	}
 
 	if hasNewEmb {
@@ -2544,6 +2790,7 @@ func (s *Store) UpdateMemoryConsolidated(
 			memID, mem.Bucket, mem.Scope, newVec, tagsClean,
 			mem.Tier, mem.CreatedAt, now, mem.ExpiresAt, mem.ValidAt, mem.InvalidAt, mem.ArchivedAt,
 			accessCount, updatedLastAcc,
+			mem.Pinned, mem.LockedUntil,
 		)
 	} else {
 		s.updateVectorCacheMetaLocked(
@@ -2606,9 +2853,13 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Get IDs of expired memories for FTS cleanup
+	// Get IDs of expired, unprotected memories for FTS cleanup.
 	rows, err := tx.QueryContext(ctx,
-		"SELECT id FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?", now)
+		`SELECT id FROM memories
+		 WHERE expires_at IS NOT NULL AND expires_at <= ?
+		   AND pinned = 0 AND (locked_until IS NULL OR locked_until = '' OR locked_until <= ?)`,
+		now, now,
+	)
 	if err != nil {
 		return 0, fmt.Errorf("query expired memories: %w", err)
 	}
@@ -2632,7 +2883,7 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 
-	// Delete FTS entries, access logs, and memories
+	// Delete FTS entries, access logs, and memories.
 	for _, id := range ids {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE memory_id = ?", id); err != nil {
 			return 0, fmt.Errorf("delete expired fts: %w", err)
@@ -2643,7 +2894,11 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 	}
 
 	res, err := tx.ExecContext(ctx,
-		"DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?", now)
+		`DELETE FROM memories
+		 WHERE expires_at IS NOT NULL AND expires_at <= ?
+		   AND pinned = 0 AND (locked_until IS NULL OR locked_until = '' OR locked_until <= ?)`,
+		now, now,
+	)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired memories: %w", err)
 	}
@@ -2704,6 +2959,8 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		validAt        sql.NullString
 		invalidAt      sql.NullString
 		archivedAt     sql.NullString
+		pinnedInt      int
+		lockedUntil    sql.NullString
 	)
 	err := scanner.Scan(
 		&m.ID,
@@ -2728,6 +2985,8 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&validAt,
 		&invalidAt,
 		&archivedAt,
+		&pinnedInt,
+		&lockedUntil,
 	)
 	if err != nil {
 		return Memory{}, err
@@ -2737,6 +2996,7 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	}
 	m.Tags = decodeTags(tagsJSON)
 	m.Mentions = decodeMentions(mentionsJSON.String)
+	m.Pinned = pinnedInt != 0
 	if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 		val := lastAccessedAt.String
 		m.LastAccessedAt = &val
@@ -2764,6 +3024,10 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	if archivedAt.Valid && archivedAt.String != "" {
 		val := archivedAt.String
 		m.ArchivedAt = &val
+	}
+	if lockedUntil.Valid && lockedUntil.String != "" {
+		val := lockedUntil.String
+		m.LockedUntil = &val
 	}
 	return m, nil
 }
