@@ -22,13 +22,14 @@ import (
 	"github.com/0ttr-hq/holt/internal/telemetry"
 )
 
+// ServerVersion is reported in initialize serverInfo. Overridden at link time via -ldflags.
+var ServerVersion = "1.0.0"
+
 const (
 	// ProtocolVersion is the MCP protocol version negotiated during initialize.
 	ProtocolVersion = "2024-11-05"
 	// ServerName is reported in initialize serverInfo.
 	ServerName = "holt"
-	// ServerVersion is reported in initialize serverInfo.
-	ServerVersion = "1.0.0"
 	// DefaultURL is the default Holt HTTP server address.
 	DefaultURL = "http://127.0.0.1:8790"
 	// DefaultHarness is the default X-Holt-Caller and source_harness value.
