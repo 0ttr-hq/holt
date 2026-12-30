@@ -1,8 +1,11 @@
-.PHONY: check lint test smoke bench
+.PHONY: check lint test smoke site bench
 
 SHELL := /usr/bin/env bash
 
 check: lint test smoke
+
+site:
+	CGO_ENABLED=0 go run ./cmd/holt-site -out site/dist
 
 lint:
 	@set -euo pipefail; \

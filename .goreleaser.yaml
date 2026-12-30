@@ -1,0 +1,57 @@
+version: 2
+
+project_name: holt
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: holt
+    main: ./cmd/holt
+    binary: holt
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.Version={{.Version}} -X github.com/0ttr-hq/holt/internal/mcp.ServerVersion={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+brews:
+  - name: holt
+    repository:
+      owner: 0ttr-hq
+      name: homebrew-tap
+      branch: main
+      token: '{{ if index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}{{ end }}'
+    directory: Formula
+    commit_author:
+      name: 0ttr
+      email: hello@0ttr.com
+    commit_msg_template: "Brew formula update for {{ .ProjectName }} version {{ .Tag }}"
+    homepage: "https://holt.0ttr.com"
+    description: "Single static Go binary for durable shared memory across AI agents"
+    license: "MIT"
+    install: |
+      bin.install "holt"
+    test: |
+      assert_match "holt #{version}", shell_output("#{bin}/holt version")
