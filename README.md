@@ -513,7 +513,7 @@ internal/
 
 ## Pricing and Self-Hosted TCO
 
-- [Holt OSS vs. Holt Cloud Pricing and TCO](docs/pricing.md): side-by-side feature and usage-cap tables for Holt OSS, Holt Cloud Free ($0/month), Personal ($5/month), and Team ($25/month for 5 seats, +$5/additional seat), plus verified VPS cost baselines. The static page source lives at [`site/pricing/index.html`](site/pricing/index.html).
+- [Holt OSS vs. Holt Cloud Pricing and TCO](docs/pricing.md): side-by-side feature and usage-cap tables for Holt OSS, Holt Cloud Free ($0/month), Pro ($5/month), and Team ($25/month flat), plus verified VPS cost baselines. The static page source lives at [`site/pricing/index.html`](site/pricing/index.html).
 
 ## Brand Assets
 
