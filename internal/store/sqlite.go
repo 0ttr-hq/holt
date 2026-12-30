@@ -25,7 +25,7 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 7
+	SchemaVersion = 8
 
 	// TierWorldFact is the durable memory tier (no automatic decay by default).
 	TierWorldFact = "world-fact"
@@ -71,6 +71,10 @@ const (
 
 	// DefaultRecencyHalfLifeDays disables temporal recency weighting by default.
 	DefaultRecencyHalfLifeDays = 0.0
+
+	// DefaultDownrankWeight is the default multiplicative score penalty per
+	// downrank for a domain-scoped query (must be strictly between 0 and 1).
+	DefaultDownrankWeight = 0.25
 
 	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions, source_ref, author_profile, verified_at, related_id, tier, valid_at, invalid_at, archived_at, pinned, locked_until"
 	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions, m.source_ref, m.author_profile, m.verified_at, m.related_id, m.tier, m.valid_at, m.invalid_at, m.archived_at, m.pinned, m.locked_until"
@@ -485,6 +489,7 @@ type Store struct {
 	requireProvenance   bool
 	rrfK                int
 	recencyHalfLifeDays float64
+	downrankWeight      float64
 	now                 func() time.Time
 	vecCache            map[bucketScope]map[string]cachedEmbedding
 	vecCacheByID        map[string]bucketScope
@@ -530,6 +535,7 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 		requireProvenance:   envBool("HOLT_REQUIRE_PROVENANCE"),
 		rrfK:                envPositiveInt("HOLT_RRF_K", DefaultRRFK),
 		recencyHalfLifeDays: envNonNegativeFloat("HOLT_RECENCY_HALF_LIFE_DAYS", DefaultRecencyHalfLifeDays),
+		downrankWeight:      envDownrankWeight("HOLT_DOWNRANK_WEIGHT", DefaultDownrankWeight),
 		now:                 func() time.Time { return time.Now().UTC() },
 		vecCache:            make(map[bucketScope]map[string]cachedEmbedding),
 		vecCacheByID:        make(map[string]bucketScope),
@@ -610,6 +616,19 @@ func (s *Store) initSchema() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_access_log_memory_id ON access_log(memory_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_access_log_accessed_at ON access_log(accessed_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS memory_downranks (
+			memory_id TEXT NOT NULL,
+			domain_tag TEXT NOT NULL,
+			count INTEGER NOT NULL DEFAULT 1,
+			weight REAL,
+			reason TEXT NOT NULL DEFAULT '',
+			caller TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (memory_id, domain_tag),
+			FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_downranks_domain_tag ON memory_downranks(domain_tag)`,
 	}
 
 	for _, stmt := range ddl {
@@ -1012,6 +1031,25 @@ func (s *Store) RecencyHalfLifeDays() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.recencyHalfLifeDays
+}
+
+// SetDownrankWeight configures the default score multiplier applied per downrank
+// on domain-scoped queries. Values outside (0, 1) or non-finite reset to DefaultDownrankWeight.
+func (s *Store) SetDownrankWeight(weight float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := validateDownrankWeight(weight); err != nil {
+		s.downrankWeight = DefaultDownrankWeight
+		return
+	}
+	s.downrankWeight = weight
+}
+
+// DownrankWeight returns the configured store-level downrank weight multiplier.
+func (s *Store) DownrankWeight() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.downrankWeight
 }
 
 // SetNowFunc overrides the store clock for deterministic testing.

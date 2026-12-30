@@ -169,6 +169,16 @@ func Tools() []Tool {
 		"type":        "boolean",
 		"description": "Include archived memories in results",
 	}
+	domainProp := map[string]any{
+		"type":        "string",
+		"description": "Optional domain context tag (e.g. domain:ops) for applying domain-scoped downrank penalties",
+	}
+	downrankWeightProp := map[string]any{
+		"type":             "number",
+		"exclusiveMinimum": 0,
+		"exclusiveMaximum": 1,
+		"description":      "Optional multiplicative downrank penalty in (0, 1) overriding stored and server defaults",
+	}
 	return []Tool{
 		{
 			Name:        "memory_search",
@@ -202,6 +212,8 @@ func Tools() []Tool {
 						"minimum":     0,
 						"description": "Optional recency decay half-life in days (0 disables recency weighting)",
 					},
+					"domain":          domainProp,
+					"downrank_weight": downrankWeightProp,
 				},
 				"required": []string{"query"},
 			},
@@ -254,6 +266,8 @@ func Tools() []Tool {
 						"minimum": 0,
 						"default": 0,
 					},
+					"domain":          domainProp,
+					"downrank_weight": downrankWeightProp,
 				},
 			},
 		},
@@ -358,6 +372,35 @@ func Tools() []Tool {
 					},
 				},
 				"required": []string{"bucket", "title", "content", "source_ref", "author_profile"},
+			},
+		},
+		{
+			Name: "memory_downrank",
+			Description: "Record a domain-scoped downrank penalty for a memory so it ranks lower in future queries for that domain. " +
+				"Disabled unless the server runs with HOLT_MCP_ALLOW_WRITE=1 or -allow-write.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "Memory ID to downrank",
+					},
+					"domain": map[string]any{
+						"type":        "string",
+						"description": "Domain tag such as domain:ops",
+					},
+					"weight": map[string]any{
+						"type":             "number",
+						"exclusiveMinimum": 0,
+						"exclusiveMaximum": 1,
+						"description":      "Optional multiplicative downrank penalty in (0, 1) stored on this downrank record",
+					},
+					"reason": map[string]any{
+						"type":        "string",
+						"description": "Optional reason explaining why the memory was unhelpful in this domain",
+					},
+				},
+				"required": []string{"id", "domain"},
 			},
 		},
 	}
@@ -549,6 +592,8 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		payload, err, rpcErr = s.callMemoryFetch(ctx, rawArgs)
 	case "memory_add":
 		payload, err, rpcErr = s.callMemoryAdd(ctx, rawArgs)
+	case "memory_downrank":
+		payload, err, rpcErr = s.callMemoryDownrank(ctx, rawArgs)
 	default:
 		return errorResponse(id, codeInvalidParams, "unknown tool: "+params.Name)
 	}
@@ -592,6 +637,8 @@ type searchArgs struct {
 	Limit               *int     `json:"limit"`
 	RRFK                *int     `json:"rrf_k"`
 	RecencyHalfLifeDays *float64 `json:"recency_half_life_days"`
+	Domain              string   `json:"domain"`
+	DownrankWeight      *float64 `json:"downrank_weight"`
 }
 
 func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -642,6 +689,16 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 		}
 		q.Set("recency_half_life_days", strconv.FormatFloat(*args.RecencyHalfLifeDays, 'f', -1, 64))
 	}
+	if dom := strings.TrimSpace(args.Domain); dom != "" {
+		q.Set("domain", dom)
+	}
+	if args.DownrankWeight != nil {
+		w := *args.DownrankWeight
+		if w <= 0 || w >= 1 || math.IsNaN(w) || math.IsInf(w, 0) {
+			return nil, newToolError("downrank_weight must be strictly between 0 and 1"), nil
+		}
+		q.Set("downrank_weight", strconv.FormatFloat(w, 'f', -1, 64))
+	}
 	res, err := s.httpCall(ctx, http.MethodGet, "/memories/search?"+q.Encode(), nil)
 	return res, err, nil
 }
@@ -678,16 +735,18 @@ func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, 
 }
 
 type indexArgs struct {
-	Query           string `json:"query"`
-	Bucket          string `json:"bucket"`
-	Scope           string `json:"scope"`
-	Tier            string `json:"tier"`
-	AsOf            string `json:"as_of"`
-	IncludeInvalid  bool   `json:"include_invalid"`
-	IncludeArchived bool   `json:"include_archived"`
-	Tag             string `json:"tag"`
-	Limit           *int   `json:"limit"`
-	Offset          *int   `json:"offset"`
+	Query           string   `json:"query"`
+	Bucket          string   `json:"bucket"`
+	Scope           string   `json:"scope"`
+	Tier            string   `json:"tier"`
+	AsOf            string   `json:"as_of"`
+	IncludeInvalid  bool     `json:"include_invalid"`
+	IncludeArchived bool     `json:"include_archived"`
+	Tag             string   `json:"tag"`
+	Limit           *int     `json:"limit"`
+	Offset          *int     `json:"offset"`
+	Domain          string   `json:"domain"`
+	DownrankWeight  *float64 `json:"downrank_weight"`
 }
 
 func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -735,6 +794,16 @@ func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any,
 	}
 	if tg := strings.TrimSpace(args.Tag); tg != "" {
 		q.Set("tag", tg)
+	}
+	if dom := strings.TrimSpace(args.Domain); dom != "" {
+		q.Set("domain", dom)
+	}
+	if args.DownrankWeight != nil {
+		w := *args.DownrankWeight
+		if w <= 0 || w >= 1 || math.IsNaN(w) || math.IsInf(w, 0) {
+			return nil, newToolError("downrank_weight must be strictly between 0 and 1"), nil
+		}
+		q.Set("downrank_weight", strconv.FormatFloat(w, 'f', -1, 64))
 	}
 	res, err := s.httpCall(ctx, http.MethodGet, "/memories/index?"+q.Encode(), nil)
 	return res, err, nil
@@ -917,6 +986,48 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		body["force"] = true
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
+	return res, err, nil
+}
+
+type downrankArgs struct {
+	ID     string   `json:"id"`
+	Domain string   `json:"domain"`
+	Weight *float64 `json:"weight"`
+	Reason string   `json:"reason"`
+}
+
+func (s *Server) callMemoryDownrank(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
+	var args downrankArgs
+	if rpcErr := decodeToolArgs(raw, &args); rpcErr != nil {
+		return nil, nil, rpcErr
+	}
+	if !s.cfg.AllowWrite {
+		return nil, newToolError(
+			"memory_downrank is disabled: this server is read-only (set HOLT_MCP_ALLOW_WRITE=1 or pass -allow-write to enable)",
+		), nil
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return nil, newToolError("id is required"), nil
+	}
+	domain := strings.TrimSpace(args.Domain)
+	if domain == "" {
+		return nil, newToolError("domain is required"), nil
+	}
+	body := map[string]any{
+		"domain": domain,
+	}
+	if args.Weight != nil {
+		w := *args.Weight
+		if w <= 0 || w >= 1 || math.IsNaN(w) || math.IsInf(w, 0) {
+			return nil, newToolError("weight must be strictly between 0 and 1"), nil
+		}
+		body["weight"] = w
+	}
+	if reason := strings.TrimSpace(args.Reason); reason != "" {
+		body["reason"] = reason
+	}
+	res, err := s.httpCall(ctx, http.MethodPost, "/memories/"+url.PathEscape(id)+"/downrank", body)
 	return res, err, nil
 }
 

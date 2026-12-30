@@ -216,6 +216,7 @@ func runServe(args []string, stderr io.Writer) int {
 	webhookURL := fs.String("webhook-url", env.NonBlank("HOLT_WEBHOOK_URL", "MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
 	rrfK := fs.Int("rrf-k", envIntOrDefault("HOLT_RRF_K", store.DefaultRRFK), "Reciprocal Rank Fusion smoothing constant k (must be > 0)")
 	recencyHalfLifeDays := fs.Float64("recency-half-life-days", envFloatOrDefault("HOLT_RECENCY_HALF_LIFE_DAYS", store.DefaultRecencyHalfLifeDays), "Temporal recency decay half-life in days (0 disables)")
+	downrankWeight := fs.Float64("downrank-weight", envFloatOrDefault("HOLT_DOWNRANK_WEIGHT", store.DefaultDownrankWeight), "Domain-scoped downrank score multiplier per signal (must be strictly between 0 and 1)")
 	dedupThreshold := fs.Float64("dedup-threshold", envFloatOrDefault("HOLT_DEDUP_THRESHOLD", store.DefaultDedupThreshold), "Cosine similarity threshold for passive deduplication on write (0 disables, range 0..1)")
 	dedupMode := fs.String("dedup-mode", defaultDedupMode, "Passive deduplication mode on write: merge or link")
 	requireProvenance := fs.Bool("require-provenance", envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", false), "Require source_ref and author_profile provenance metadata on writes")
@@ -240,6 +241,10 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	if *recencyHalfLifeDays < 0 || math.IsNaN(*recencyHalfLifeDays) || math.IsInf(*recencyHalfLifeDays, 0) {
 		fmt.Fprintln(stderr, "holt serve error: --recency-half-life-days / HOLT_RECENCY_HALF_LIFE_DAYS must be a non-negative number")
+		return 2
+	}
+	if *downrankWeight <= 0 || *downrankWeight >= 1 || math.IsNaN(*downrankWeight) || math.IsInf(*downrankWeight, 0) {
+		fmt.Fprintln(stderr, "holt serve error: --downrank-weight / HOLT_DOWNRANK_WEIGHT must be a finite number strictly between 0 and 1")
 		return 2
 	}
 	if *dedupThreshold < 0 || *dedupThreshold > 1 || math.IsNaN(*dedupThreshold) || math.IsInf(*dedupThreshold, 0) {
@@ -289,6 +294,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	st.SetRRFK(*rrfK)
 	st.SetRecencyHalfLifeDays(*recencyHalfLifeDays)
+	st.SetDownrankWeight(*downrankWeight)
 	st.SetDedupThreshold(*dedupThreshold)
 	st.SetDedupMode(normalizedDedupMode)
 	st.SetRequireProvenance(*requireProvenance)
@@ -332,6 +338,7 @@ func runServe(args []string, stderr io.Writer) int {
 			"webhook", strings.TrimSpace(*webhookURL) != "",
 			"rrf_k", *rrfK,
 			"recency_half_life_days", *recencyHalfLifeDays,
+			"downrank_weight", *downrankWeight,
 			"dedup_threshold", *dedupThreshold,
 			"dedup_mode", normalizedDedupMode,
 			"require_provenance", *requireProvenance,
@@ -391,7 +398,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	baseURL := fs.String("url", envCfg.BaseURL, "Holt HTTP service URL")
 	token := fs.String("token", envCfg.Token, "Bearer auth token")
 	tokenFile := fs.String("token-file", envCfg.TokenFile, "Path to file containing bearer auth token")
-	allowWrite := fs.Bool("allow-write", envCfg.AllowWrite, "Enable memory_add write tool")
+	allowWrite := fs.Bool("allow-write", envCfg.AllowWrite, "Enable memory_add and memory_downrank write tools")
 	harness := fs.String("harness", envCfg.Harness, "Caller name sent in X-Holt-Caller and source_harness")
 	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
 	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
