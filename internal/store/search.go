@@ -145,6 +145,8 @@ type SearchParams struct {
 	Query               string
 	Bucket              string
 	Scope               string
+	Profile             string
+	AllScopes           bool
 	Tier                string
 	AsOf                string
 	IncludeInvalid      bool
@@ -198,6 +200,8 @@ type IndexParams struct {
 	Query               string
 	Bucket              string
 	Scope               string
+	Profile             string
+	AllScopes           bool
 	Tier                string
 	AsOf                string
 	IncludeInvalid      bool
@@ -268,14 +272,84 @@ func buildWhereClause(bucket, scope string) (string, []any) {
 	return " AND " + strings.Join(clauses, " AND "), params
 }
 
+const profileScopePrefix = "profile:"
+
+func normalizeProfileScope(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, profileScopePrefix) {
+		name := strings.TrimSpace(strings.TrimPrefix(lower, profileScopePrefix))
+		if name == "" {
+			return "", validationErr("profile must specify a non-empty name")
+		}
+		return profileScopePrefix + name, nil
+	}
+	return profileScopePrefix + lower, nil
+}
+
+func parseScopeFilter(raw string) ([]string, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	if trimmed == "*" {
+		return nil, true, nil
+	}
+	if !strings.Contains(trimmed, ",") {
+		return []string{trimmed}, false, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]struct{}, len(parts))
+	scopes := make([]string, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return nil, false, validationErr("scope list must not contain empty elements")
+		}
+		if item == "*" {
+			return nil, false, validationErr("scope '*' cannot be combined with other scopes")
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		scopes = append(scopes, item)
+	}
+	return scopes, false, nil
+}
+
 type searchFilter struct {
 	bucket          string
-	scope           string
+	scopes          []string
+	profileScope    string
+	allScopes       bool
 	tier            string
 	asOf            string
 	now             string
 	includeInvalid  bool
 	includeArchived bool
+}
+
+func (f searchFilter) matchesScope(scope string) bool {
+	if f.allScopes {
+		return true
+	}
+	if len(f.scopes) > 0 {
+		for _, allowed := range f.scopes {
+			if scope == allowed {
+				return true
+			}
+		}
+		return false
+	}
+	if f.profileScope != "" {
+		lower := strings.ToLower(scope)
+		return lower == f.profileScope || !strings.HasPrefix(lower, profileScopePrefix)
+	}
+	return true
 }
 
 func (f searchFilter) sqlWhere(includeBucketScope bool) (string, []any) {
@@ -287,9 +361,22 @@ func (f searchFilter) sqlWhere(includeBucketScope bool) (string, []any) {
 			clauses = append(clauses, "m.bucket = ?")
 			params = append(params, f.bucket)
 		}
-		if f.scope != "" {
-			clauses = append(clauses, "m.scope = ?")
-			params = append(params, f.scope)
+		if !f.allScopes {
+			switch {
+			case len(f.scopes) == 1:
+				clauses = append(clauses, "m.scope = ?")
+				params = append(params, f.scopes[0])
+			case len(f.scopes) > 1:
+				placeholders := strings.Repeat("?,", len(f.scopes))
+				placeholders = placeholders[:len(placeholders)-1]
+				clauses = append(clauses, "m.scope IN ("+placeholders+")")
+				for _, sc := range f.scopes {
+					params = append(params, sc)
+				}
+			case f.profileScope != "":
+				clauses = append(clauses, "(LOWER(m.scope) = ? OR LOWER(m.scope) NOT LIKE 'profile:%')")
+				params = append(params, f.profileScope)
+			}
 		}
 	}
 	if f.tier != "" {
@@ -418,7 +505,15 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			return SearchResponse{}, err
 		}
 	}
-	scope := strings.TrimSpace(p.Scope)
+	scopes, scopeAll, err := parseScopeFilter(p.Scope)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	profileScope, err := normalizeProfileScope(p.Profile)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	allScopes := p.AllScopes || scopeAll
 	limit := p.Limit
 	if limit < 1 {
 		limit = 1
@@ -432,7 +527,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		now := s.now().UTC().Format(time.RFC3339)
 		flt := searchFilter{
 			bucket:          bucket,
-			scope:           scope,
+			scopes:          scopes,
+			profileScope:    profileScope,
+			allScopes:       allScopes,
 			tier:            tier,
 			asOf:            asOf,
 			now:             now,
@@ -514,7 +611,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		ctx, qClean,
 		searchFilter{
 			bucket:          bucket,
-			scope:           scope,
+			scopes:          scopes,
+			profileScope:    profileScope,
+			allScopes:       allScopes,
 			tier:            tier,
 			asOf:            asOf,
 			includeInvalid:  p.IncludeInvalid,
@@ -607,7 +706,15 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			return IndexResponse{}, err
 		}
 	}
-	scope := strings.TrimSpace(p.Scope)
+	scopes, scopeAll, err := parseScopeFilter(p.Scope)
+	if err != nil {
+		return IndexResponse{}, err
+	}
+	profileScope, err := normalizeProfileScope(p.Profile)
+	if err != nil {
+		return IndexResponse{}, err
+	}
+	allScopes := p.AllScopes || scopeAll
 	tag := strings.TrimSpace(p.Tag)
 	if effectiveDomain == "" && strings.HasPrefix(tag, domainTagPrefix) {
 		if norm, err := normalizeDomainTag(tag); err == nil {
@@ -631,7 +738,9 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 		now := s.now().UTC().Format(time.RFC3339)
 		flt := searchFilter{
 			bucket:          bucket,
-			scope:           scope,
+			scopes:          scopes,
+			profileScope:    profileScope,
+			allScopes:       allScopes,
 			tier:            tier,
 			asOf:            asOf,
 			now:             now,
@@ -712,7 +821,9 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 		ctx, qClean,
 		searchFilter{
 			bucket:          bucket,
-			scope:           scope,
+			scopes:          scopes,
+			profileScope:    profileScope,
+			allScopes:       allScopes,
 			tier:            tier,
 			asOf:            asOf,
 			includeInvalid:  p.IncludeInvalid,
@@ -1030,14 +1141,14 @@ func (s *Store) rankMemories(
 			}
 		}
 
-		if flt.bucket != "" && flt.scope != "" {
-			scanEntries(s.vecCache[bucketScope{bucket: flt.bucket, scope: flt.scope}])
+		if flt.bucket != "" && !flt.allScopes && len(flt.scopes) == 1 {
+			scanEntries(s.vecCache[bucketScope{bucket: flt.bucket, scope: flt.scopes[0]}])
 		} else {
 			for bs, entries := range s.vecCache {
 				if flt.bucket != "" && bs.bucket != flt.bucket {
 					continue
 				}
-				if flt.scope != "" && bs.scope != flt.scope {
+				if !flt.matchesScope(bs.scope) {
 					continue
 				}
 				scanEntries(entries)

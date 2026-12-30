@@ -33,7 +33,7 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 - **Provenance metadata**: tracks `source_ref`, `author_profile`, and `verified_at` on stored memories, enforced on MCP `memory_add` writes and optionally on HTTP writes via `--require-provenance` / `HOLT_REQUIRE_PROVENANCE`.
 - **Nightly distillation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics, condense verbose entries, resolve contradictions (keeping newer), and synthesize cross-cutting insights, plus decays stale access scores and prunes low-relevance memories.
 - **Event webhooks (`--webhook-url`)**: POSTs JSON events (`create`, `update`, `delete`) asynchronously on memory mutations.
-- **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
+- **Two-bucket & namespace isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering (`team`, `profile:<name>`, comma-separated scopes, or `*` for all scopes) and profile-scoped default isolation (`profile` / `X-Holt-Profile`, `all_scopes` / `X-Holt-All-Scopes`).
 - **Two-phase recall**: lets agents scan lightweight summaries through `GET /memories/index` before fetching full records by ID through `GET /memories/<id>` or `POST /memories/batch`.
 - **Access analytics**: tracks `occurrence_count`, `access_count`, `last_accessed_at`, and an `access_log` table exposed via `GET /analytics`.
 - **WAL and snapshot sync**: runs SQLite in WAL mode with `GET /sync/status`, `GET /sync/snapshot` (`VACUUM INTO`), and `POST /sync/checkpoint`.
@@ -158,18 +158,19 @@ Add Holt to any MCP-compatible client configuration:
 | `-token-file` | `HOLT_TOKEN_FILE` (`MEMORY_SERVICE_TOKEN_FILE`) | *(unset)* |
 | `-allow-write` | `HOLT_MCP_ALLOW_WRITE` (`MEMORY_MCP_ALLOW_WRITE`; `"1"` or `"true"` enables) | `false` |
 | `-harness` | `HOLT_MCP_HARNESS` or `HOLT_CALLER` (`MEMORY_MCP_HARNESS`) | `mcp` |
+| `-profile` | `HOLT_PROFILE` or `HOLT_MCP_PROFILE` | *(unset; sends `X-Holt-Profile` for namespace isolation)* |
 | `--telemetry` | `HOLT_TELEMETRY` | `false` *(opt-in, local-only; overridden by `DO_NOT_TRACK=1`)* |
 | `--telemetry-file` | `HOLT_TELEMETRY_FILE` | `~/.holt/telemetry.json` |
 
-Every request sends `X-Holt-Caller: <harness>` and `memory_add` stamps `source_harness` with the same value.
+Every request sends `X-Holt-Caller: <harness>` (and `X-Holt-Profile: <profile>` when configured) and `memory_add` stamps `source_harness` with the harness value.
 
 Exposed MCP tools:
 
 | Tool | Access | Endpoint | Description |
 | --- | --- | --- | --- |
-| `memory_search` | Read-only | `GET /memories/search` | Hybrid FTS5 + vector search (`query`, `bucket`, `scope`, `limit` 1..100) |
-| `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `limit` 1..100) |
-| `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `tag`, `limit` 1..200, `offset`) |
+| `memory_search` | Read-only | `GET /memories/search` | Hybrid FTS5 + vector search (`query`, `bucket`, `scope`, `profile`, `all_scopes`, `limit` 1..100) |
+| `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `profile`, `all_scopes`, `limit` 1..100) |
+| `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `profile`, `all_scopes`, `tag`, `limit` 1..200, `offset`) |
 | `memory_fetch` | Read-only | `POST /memories/batch` | Two-phase recall phase 2: fetch full records by `ids` |
 | `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`HOLT_MCP_ALLOW_WRITE=1` or `-allow-write` required). Requires `bucket`, `title`, `content`, `source_ref`, and `author_profile`; accepts optional `verified_at` (RFC3339, defaults to current UTC time), `dedup_threshold` (`0`..`1`), and `dedup_mode` (`merge` or `link`) |
 
@@ -223,7 +224,9 @@ curl -s "http://127.0.0.1:8790/memories/search?q=deploy+checklist&bucket=team&li
 | --- | --- |
 | `q` | Search text (empty returns most recent items with `mode: "recent"`) |
 | `bucket` | Optional `personal` or `team` filter |
-| `scope` | Optional scope filter |
+| `scope` | Optional exact scope (`team`, `profile:<name>`), comma-separated scope list (`team,profile:curator`), or `*` for all namespaces |
+| `profile` | Optional profile name (`curator` or `profile:curator`; also resolved from `X-Holt-Profile` or `X-Holt-Caller: profile:<name>`) to query shared non-profile scopes plus `profile:<name>` by default |
+| `all_scopes` | Optional boolean (`true`/`1`, or header `X-Holt-All-Scopes: 1`) returning all namespaces including other `profile:*` buckets even when `profile` is set |
 | `limit` | Optional integer clamped to 1..100, default 10 |
 | `rrf_k` | Optional positive integer overriding `HOLT_RRF_K` (default 60) |
 | `recency_half_life_days` | Optional non-negative float overriding `HOLT_RECENCY_HALF_LIFE_DAYS` (0 disables) |
@@ -239,7 +242,7 @@ curl -s "http://127.0.0.1:8790/memories/index?bucket=team&scope=backend&tag=ops&
   -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
 ```
 
-Query parameters: `q`, `bucket`, `scope`, `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (400-rune collapsed preview), `source_harness`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
+Query parameters: `q`, `bucket`, `scope` (exact, comma-separated, or `*`), `profile` (or `X-Holt-Profile` / `X-Holt-Caller: profile:<name>`), `all_scopes` (or `X-Holt-All-Scopes: 1`), `tag` (exact tag match), `limit` (default 50, clamped 1..200), and `offset` (default 0). Each item includes `id`, `bucket`, `scope`, `title`, `tags`, `summary` (400-rune collapsed preview), `source_harness`, `occurrence_count`, `access_count`, `updated_at`, and `score` when `q` is non-empty.
 
 Phase 2 loads full content for one memory or a batch of up to 100 IDs:
 

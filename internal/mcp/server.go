@@ -52,6 +52,7 @@ type Config struct {
 	TokenFile  string
 	AllowWrite bool
 	Harness    string
+	Profile    string
 	HTTPClient *http.Client
 	Telemetry  func(event string)
 }
@@ -81,6 +82,7 @@ func ConfigFromEnvWithReader(r *envutil.Reader) Config {
 		TokenFile:  r.NonBlank("HOLT_TOKEN_FILE", "MEMORY_SERVICE_TOKEN_FILE", ""),
 		AllowWrite: r.Bool("HOLT_MCP_ALLOW_WRITE", "MEMORY_MCP_ALLOW_WRITE", false),
 		Harness:    r.FirstNonBlank([]string{"HOLT_MCP_HARNESS", "HOLT_CALLER"}, "MEMORY_MCP_HARNESS", DefaultHarness),
+		Profile:    r.FirstNonBlank([]string{"HOLT_PROFILE", "HOLT_MCP_PROFILE"}, "", ""),
 	}
 }
 
@@ -150,7 +152,15 @@ func Tools() []Tool {
 	}
 	scopeProp := map[string]any{
 		"type":        "string",
-		"description": "Scope such as global, myproject, backend",
+		"description": "Scope filter such as team, global, profile:<name>, comma-separated scopes (e.g. team,profile:curator), or * for all scopes",
+	}
+	profileProp := map[string]any{
+		"type":        "string",
+		"description": "Optional agent profile for namespace isolation (e.g. curator or profile:curator); includes team/shared non-profile scopes plus profile:<name>",
+	}
+	allScopesProp := map[string]any{
+		"type":        "boolean",
+		"description": "Return memories across all namespaces including other profile:* buckets (admin/curation override)",
 	}
 	tierProp := map[string]any{
 		"type":        "string",
@@ -192,6 +202,8 @@ func Tools() []Tool {
 					},
 					"bucket":           bucketProp,
 					"scope":            scopeProp,
+					"profile":          profileProp,
+					"all_scopes":       allScopesProp,
 					"tier":             tierProp,
 					"as_of":            asOfProp,
 					"include_invalid":  includeInvalidProp,
@@ -224,8 +236,10 @@ func Tools() []Tool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"bucket": bucketProp,
-					"scope":  scopeProp,
+					"bucket":     bucketProp,
+					"scope":      scopeProp,
+					"profile":    profileProp,
+					"all_scopes": allScopesProp,
 					"limit": map[string]any{
 						"type":    "integer",
 						"minimum": 1,
@@ -247,6 +261,8 @@ func Tools() []Tool {
 					},
 					"bucket":           bucketProp,
 					"scope":            scopeProp,
+					"profile":          profileProp,
+					"all_scopes":       allScopesProp,
 					"tier":             tierProp,
 					"as_of":            asOfProp,
 					"include_invalid":  includeInvalidProp,
@@ -297,7 +313,7 @@ func Tools() []Tool {
 					"scope": map[string]any{
 						"type":        "string",
 						"default":     "global",
-						"description": "Scope such as global, myproject, backend",
+						"description": "Scope such as global, team, profile:<name>, myproject, backend",
 					},
 					"tier": tierProp,
 					"title": map[string]any{
@@ -630,6 +646,8 @@ type searchArgs struct {
 	Query               string   `json:"query"`
 	Bucket              string   `json:"bucket"`
 	Scope               string   `json:"scope"`
+	Profile             string   `json:"profile"`
+	AllScopes           bool     `json:"all_scopes"`
 	Tier                string   `json:"tier"`
 	AsOf                string   `json:"as_of"`
 	IncludeInvalid      bool     `json:"include_invalid"`
@@ -664,6 +682,12 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
+	}
+	if p := strings.TrimSpace(args.Profile); p != "" {
+		q.Set("profile", p)
+	}
+	if args.AllScopes {
+		q.Set("all_scopes", "true")
 	}
 	if tier := strings.TrimSpace(args.Tier); tier != "" {
 		q.Set("tier", tier)
@@ -704,9 +728,11 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 }
 
 type listArgs struct {
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Limit  *int   `json:"limit"`
+	Bucket    string `json:"bucket"`
+	Scope     string `json:"scope"`
+	Profile   string `json:"profile"`
+	AllScopes bool   `json:"all_scopes"`
+	Limit     *int   `json:"limit"`
 }
 
 func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -730,6 +756,12 @@ func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, 
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
 	}
+	if p := strings.TrimSpace(args.Profile); p != "" {
+		q.Set("profile", p)
+	}
+	if args.AllScopes {
+		q.Set("all_scopes", "true")
+	}
 	res, err := s.httpCall(ctx, http.MethodGet, "/memories/search?"+q.Encode(), nil)
 	return res, err, nil
 }
@@ -738,6 +770,8 @@ type indexArgs struct {
 	Query           string   `json:"query"`
 	Bucket          string   `json:"bucket"`
 	Scope           string   `json:"scope"`
+	Profile         string   `json:"profile"`
+	AllScopes       bool     `json:"all_scopes"`
 	Tier            string   `json:"tier"`
 	AsOf            string   `json:"as_of"`
 	IncludeInvalid  bool     `json:"include_invalid"`
@@ -779,6 +813,12 @@ func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any,
 	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
+	}
+	if p := strings.TrimSpace(args.Profile); p != "" {
+		q.Set("profile", p)
+	}
+	if args.AllScopes {
+		q.Set("all_scopes", "true")
 	}
 	if tier := strings.TrimSpace(args.Tier); tier != "" {
 		q.Set("tier", tier)
@@ -1070,6 +1110,9 @@ func (s *Server) httpCall(ctx context.Context, method, path string, body any) (a
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Holt-Caller", s.cfg.Harness)
+	if profile := strings.TrimSpace(s.cfg.Profile); profile != "" {
+		req.Header.Set("X-Holt-Profile", profile)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

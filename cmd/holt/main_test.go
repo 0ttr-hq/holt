@@ -952,3 +952,44 @@ func TestServeWriteRateLimitFlagsAndEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPProfileFlagAndEnv(t *testing.T) {
+	var gotProfileHeader string
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotProfileHeader = r.Header.Get("X-Holt-Profile")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"query":   "",
+			"mode":    "recent",
+			"count":   0,
+			"results": []any{},
+		})
+	}))
+	defer mockAPI.Close()
+
+	callList := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_list","arguments":{}}}` + "\n"
+
+	// HOLT_PROFILE env sets default X-Holt-Profile when -profile flag is omitted.
+	t.Setenv("HOLT_PROFILE", "curator")
+	t.Setenv("HOLT_MCP_PROFILE", "")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"mcp", "-url", mockAPI.URL, "-token", "tok"}, strings.NewReader(callList), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("holt mcp with HOLT_PROFILE exit=%d want 0; stderr=%s", code, stderr.String())
+	}
+	if gotProfileHeader != "curator" {
+		t.Fatalf("X-Holt-Profile=%q, want %q", gotProfileHeader, "curator")
+	}
+
+	// -profile CLI flag overrides HOLT_PROFILE env var.
+	stdout.Reset()
+	stderr.Reset()
+	gotProfileHeader = ""
+	code = run([]string{"mcp", "-url", mockAPI.URL, "-token", "tok", "-profile", "profile:operator"}, strings.NewReader(callList), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("holt mcp -profile exit=%d want 0; stderr=%s", code, stderr.String())
+	}
+	if gotProfileHeader != "profile:operator" {
+		t.Fatalf("X-Holt-Profile=%q, want %q", gotProfileHeader, "profile:operator")
+	}
+}
