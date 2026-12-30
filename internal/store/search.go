@@ -114,6 +114,10 @@ type SearchResult struct {
 	Tags          []string `json:"tags"`
 	Mentions      []string `json:"mentions,omitempty"`
 	SourceHarness string   `json:"source_harness"`
+	SourceRef     string   `json:"source_ref,omitempty"`
+	AuthorProfile string   `json:"author_profile,omitempty"`
+	VerifiedAt    *string  `json:"verified_at,omitempty"`
+	RelatedID     *string  `json:"related_id,omitempty"`
 	CreatedAt     string   `json:"created_at"`
 	UpdatedAt     string   `json:"updated_at"`
 	Score         float64  `json:"score"`
@@ -269,6 +273,10 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 				Tags:          m.Tags,
 				Mentions:      m.Mentions,
 				SourceHarness: m.SourceHarness,
+				SourceRef:     m.SourceRef,
+				AuthorProfile: m.AuthorProfile,
+				VerifiedAt:    m.VerifiedAt,
+				RelatedID:     m.RelatedID,
 				CreatedAt:     m.CreatedAt,
 				UpdatedAt:     m.UpdatedAt,
 				Score:         0,
@@ -308,6 +316,10 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			Tags:          m.Tags,
 			Mentions:      m.Mentions,
 			SourceHarness: m.SourceHarness,
+			SourceRef:     m.SourceRef,
+			AuthorProfile: m.AuthorProfile,
+			VerifiedAt:    m.VerifiedAt,
+			RelatedID:     m.RelatedID,
 			CreatedAt:     m.CreatedAt,
 			UpdatedAt:     m.UpdatedAt,
 			Score:         round6(entry.combined),
@@ -580,12 +592,15 @@ func (s *Store) rankMemories(
 				lastAccessedAt sql.NullString
 				expiresAt      sql.NullString
 				mentionsJSON   sql.NullString
+				verifiedAt     sql.NullString
+				relatedID      sql.NullString
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON, &bm25Rank,
+				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON,
+				&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
 				return "", 0, nil, fmt.Errorf("scan fts5 row: %w", err)
@@ -599,6 +614,14 @@ func (s *Store) rankMemories(
 			if expiresAt.Valid && expiresAt.String != "" {
 				val := expiresAt.String
 				m.ExpiresAt = &val
+			}
+			if verifiedAt.Valid && verifiedAt.String != "" {
+				val := verifiedAt.String
+				m.VerifiedAt = &val
+			}
+			if relatedID.Valid && relatedID.String != "" {
+				val := relatedID.String
+				m.RelatedID = &val
 			}
 			if !hasExactTag(m.Tags, tag) {
 				continue

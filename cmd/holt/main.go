@@ -72,6 +72,21 @@ func envFloatOrDefault(key string, fallback float64) float64 {
 	return f
 }
 
+func envBoolOrDefault(key string, fallback bool) bool {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "1" || strings.EqualFold(trimmed, "true") {
+		return true
+	}
+	if trimmed == "0" || strings.EqualFold(trimmed, "false") {
+		return false
+	}
+	return fallback
+}
+
 func resolveToken(flagToken string) (string, error) {
 	if tok := strings.TrimSpace(flagToken); tok != "" {
 		return tok, nil
@@ -130,6 +145,11 @@ func runServe(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
+	defaultDedupMode := strings.TrimSpace(os.Getenv("HOLT_DEDUP_MODE"))
+	if defaultDedupMode == "" {
+		defaultDedupMode = store.DefaultDedupMode
+	}
+
 	host := fs.String("host", envOrDefault("MEMORY_SERVICE_HOST", defaultHost), "Bind host")
 	port := fs.Int("port", envIntOrDefault("MEMORY_SERVICE_PORT", defaultPort), "Bind port")
 	dbPath := fs.String("db", envOrDefault("MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path or :memory:")
@@ -140,6 +160,9 @@ func runServe(args []string, stderr io.Writer) int {
 	webhookURL := fs.String("webhook-url", envOrDefault("MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
 	rrfK := fs.Int("rrf-k", envIntOrDefault("HOLT_RRF_K", store.DefaultRRFK), "Reciprocal Rank Fusion smoothing constant k (must be > 0)")
 	recencyHalfLifeDays := fs.Float64("recency-half-life-days", envFloatOrDefault("HOLT_RECENCY_HALF_LIFE_DAYS", store.DefaultRecencyHalfLifeDays), "Temporal recency decay half-life in days (0 disables)")
+	dedupThreshold := fs.Float64("dedup-threshold", envFloatOrDefault("HOLT_DEDUP_THRESHOLD", store.DefaultDedupThreshold), "Cosine similarity threshold for passive deduplication on write (0 disables, range 0..1)")
+	dedupMode := fs.String("dedup-mode", defaultDedupMode, "Passive deduplication mode on write: merge or link")
+	requireProvenance := fs.Bool("require-provenance", envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", false), "Require source_ref and author_profile provenance metadata on writes")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -154,6 +177,15 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	if *recencyHalfLifeDays < 0 || math.IsNaN(*recencyHalfLifeDays) || math.IsInf(*recencyHalfLifeDays, 0) {
 		fmt.Fprintln(stderr, "holt serve error: --recency-half-life-days / HOLT_RECENCY_HALF_LIFE_DAYS must be a non-negative number")
+		return 2
+	}
+	if *dedupThreshold < 0 || *dedupThreshold > 1 || math.IsNaN(*dedupThreshold) || math.IsInf(*dedupThreshold, 0) {
+		fmt.Fprintln(stderr, "holt serve error: --dedup-threshold / HOLT_DEDUP_THRESHOLD must be a finite number between 0 and 1")
+		return 2
+	}
+	normalizedDedupMode := strings.ToLower(strings.TrimSpace(*dedupMode))
+	if normalizedDedupMode != store.DedupModeMerge && normalizedDedupMode != store.DedupModeLink {
+		fmt.Fprintln(stderr, "holt serve error: --dedup-mode / HOLT_DEDUP_MODE must be 'merge' or 'link'")
 		return 2
 	}
 
@@ -177,6 +209,9 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	st.SetRRFK(*rrfK)
 	st.SetRecencyHalfLifeDays(*recencyHalfLifeDays)
+	st.SetDedupThreshold(*dedupThreshold)
+	st.SetDedupMode(normalizedDedupMode)
+	st.SetRequireProvenance(*requireProvenance)
 
 	handler := api.NewServer(st, token, logger, api.WithWebhookURL(*webhookURL))
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -201,6 +236,9 @@ func runServe(args []string, stderr io.Writer) int {
 			"webhook", strings.TrimSpace(*webhookURL) != "",
 			"rrf_k", *rrfK,
 			"recency_half_life_days", *recencyHalfLifeDays,
+			"dedup_threshold", *dedupThreshold,
+			"dedup_mode", normalizedDedupMode,
+			"require_provenance", *requireProvenance,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

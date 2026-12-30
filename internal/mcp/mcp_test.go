@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,10 +15,19 @@ import (
 	"time"
 
 	"github.com/0ttr-hq/holt/internal/api"
+	"github.com/0ttr-hq/holt/internal/embed"
 	"github.com/0ttr-hq/holt/internal/store"
 )
 
 const testToken = "test-mcp-token-98765"
+
+type mockEmbedder struct {
+	fn func(ctx context.Context, text string) ([]float64, error)
+}
+
+func (m mockEmbedder) Embed(ctx context.Context, text string) ([]float64, error) {
+	return m.fn(ctx, text)
+}
 
 type mcpTestEnv struct {
 	t      *testing.T
@@ -27,8 +37,13 @@ type mcpTestEnv struct {
 
 func newMCPTestEnv(t *testing.T) *mcpTestEnv {
 	t.Helper()
+	return newMCPTestEnvWithEmbedder(t, nil)
+}
 
-	st, err := store.Open(":memory:", nil)
+func newMCPTestEnvWithEmbedder(t *testing.T, emb embed.Embedder) *mcpTestEnv {
+	t.Helper()
+
+	st, err := store.Open(":memory:", emb)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -477,11 +492,13 @@ func TestMemoryAddWriteGatingAndUpsert(t *testing.T) {
 		c.Harness = "cursor-mcp"
 	})
 	added := env.callTool(rwSrv, "memory_add", map[string]any{
-		"id":      "custom-1",
-		"bucket":  "team",
-		"title":   "Runbook",
-		"content": "Restart carefully.",
-		"tags":    []string{"ops"},
+		"id":             "custom-1",
+		"bucket":         "team",
+		"title":          "Runbook",
+		"content":        "Restart carefully.",
+		"tags":           []string{"ops"},
+		"source_ref":     "docs/runbook.md",
+		"author_profile": "alice",
 	})
 	if isToolError(added) {
 		t.Fatalf("memory_add failed: %s", resultText(t, added))
@@ -496,12 +513,14 @@ func TestMemoryAddWriteGatingAndUpsert(t *testing.T) {
 
 	// Upsert same id increments occurrence_count.
 	updatedRes := env.callTool(rwSrv, "memory_add", map[string]any{
-		"id":      "custom-1",
-		"bucket":  "team",
-		"scope":   "ops",
-		"title":   "Runbook v2",
-		"content": "Restart gracefully.",
-		"tags":    []string{"ops", "v2"},
+		"id":             "custom-1",
+		"bucket":         "team",
+		"scope":          "ops",
+		"title":          "Runbook v2",
+		"content":        "Restart gracefully.",
+		"tags":           []string{"ops", "v2"},
+		"source_ref":     "docs/runbook.md",
+		"author_profile": "alice",
 	})
 	if isToolError(updatedRes) {
 		t.Fatalf("memory_add update failed: %s", resultText(t, updatedRes))
@@ -591,9 +610,11 @@ func TestServeLoopAndLargePayload(t *testing.T) {
 		"params": map[string]any{
 			"name": "memory_add",
 			"arguments": map[string]any{
-				"bucket":  "team",
-				"title":   "Large record",
-				"content": largeContent,
+				"bucket":         "team",
+				"title":          "Large record",
+				"content":        largeContent,
+				"source_ref":     "docs/large.md",
+				"author_profile": "tester",
 			},
 		},
 	})
@@ -682,11 +703,13 @@ func TestMemoryAddWithTTL(t *testing.T) {
 	const ttlSeconds = 3600
 	before := time.Now().UTC().Truncate(time.Second)
 	res := env.callTool(srv, "memory_add", map[string]any{
-		"bucket":      "team",
-		"scope":       "ops",
-		"title":       "Short-lived alert",
-		"content":     "Maintenance window active.",
-		"ttl_seconds": ttlSeconds,
+		"bucket":         "team",
+		"scope":          "ops",
+		"title":          "Short-lived alert",
+		"content":        "Maintenance window active.",
+		"ttl_seconds":    ttlSeconds,
+		"source_ref":     "alerts/maint-1",
+		"author_profile": "ops-bot",
 	})
 	after := time.Now().UTC().Add(time.Second)
 
@@ -767,5 +790,292 @@ func TestMemorySearchRRFRRecencyAndMentions(t *testing.T) {
 	}
 	if !isToolError(env.callTool(srv, "memory_search", map[string]any{"query": "holt", "recency_half_life_days": -1})) {
 		t.Fatalf("expected isError for recency_half_life_days=-1")
+	}
+}
+
+func TestMemoryAddProvenanceValidationAndFetch(t *testing.T) {
+	env := newMCPTestEnv(t)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	// Verify schema exposes provenance and dedup properties and required fields.
+	var addTool *Tool
+	for _, tool := range Tools() {
+		if tool.Name == "memory_add" {
+			tCopy := tool
+			addTool = &tCopy
+			break
+		}
+	}
+	if addTool == nil {
+		t.Fatalf("memory_add tool missing")
+	}
+	props := addTool.InputSchema["properties"].(map[string]any)
+	for _, key := range []string{"source_ref", "author_profile", "verified_at", "dedup_threshold", "dedup_mode"} {
+		if _, ok := props[key]; !ok {
+			t.Fatalf("expected %q in memory_add schema properties", key)
+		}
+	}
+	reqFields := addTool.InputSchema["required"].([]string)
+	reqSet := make(map[string]bool, len(reqFields))
+	for _, f := range reqFields {
+		reqSet[f] = true
+	}
+	for _, want := range []string{"bucket", "title", "content", "source_ref", "author_profile"} {
+		if !reqSet[want] {
+			t.Fatalf("expected %q in memory_add required fields, got %v", want, reqFields)
+		}
+	}
+
+	// Missing source_ref -> isError.
+	missingRef := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"title":          "No ref",
+		"content":        "Missing source_ref.",
+		"author_profile": "alice",
+	})
+	if !isToolError(missingRef) || !strings.Contains(resultText(t, missingRef), "source_ref") {
+		t.Fatalf("expected source_ref error, got %+v", missingRef)
+	}
+
+	// Missing author_profile -> isError.
+	missingAuthor := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":     "team",
+		"title":      "No author",
+		"content":    "Missing author_profile.",
+		"source_ref": "docs/spec.md",
+	})
+	if !isToolError(missingAuthor) || !strings.Contains(resultText(t, missingAuthor), "author_profile") {
+		t.Fatalf("expected author_profile error, got %+v", missingAuthor)
+	}
+
+	// Invalid verified_at -> isError.
+	badVerified := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"title":          "Bad verified",
+		"content":        "Invalid timestamp.",
+		"source_ref":     "docs/spec.md",
+		"author_profile": "alice",
+		"verified_at":    "not-a-timestamp",
+	})
+	if !isToolError(badVerified) || !strings.Contains(resultText(t, badVerified), "verified_at") {
+		t.Fatalf("expected verified_at error, got %+v", badVerified)
+	}
+
+	// Explicit verified_at (with non-UTC offset) normalizes to UTC RFC3339 and returns on memory_fetch.
+	explicitRes := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"scope":          "docs",
+		"title":          "Explicit provenance",
+		"content":        "Stored with explicit verified_at.",
+		"source_ref":     "docs/spec.md#v1",
+		"author_profile": "alice",
+		"verified_at":    "2026-02-20T15:00:00.500+02:00",
+	})
+	if isToolError(explicitRes) {
+		t.Fatalf("explicit memory_add failed: %s", resultText(t, explicitRes))
+	}
+	var explicitPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, explicitRes)), &explicitPayload); err != nil {
+		t.Fatalf("decode explicitPayload: %v", err)
+	}
+	explicitID := explicitPayload["id"].(string)
+
+	// Omitted verified_at defaults to current UTC RFC3339.
+	before := time.Now().UTC().Truncate(time.Second)
+	defaultRes := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"scope":          "docs",
+		"title":          "Default verified_at",
+		"content":        "Stored with auto-populated verified_at.",
+		"source_ref":     "ticket/42",
+		"author_profile": "bob",
+	})
+	after := time.Now().UTC().Add(time.Second)
+	if isToolError(defaultRes) {
+		t.Fatalf("default memory_add failed: %s", resultText(t, defaultRes))
+	}
+	var defaultPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, defaultRes)), &defaultPayload); err != nil {
+		t.Fatalf("decode defaultPayload: %v", err)
+	}
+	defaultID := defaultPayload["id"].(string)
+
+	// memory_fetch returns all three provenance fields for both records.
+	fetchRes := env.callTool(srv, "memory_fetch", map[string]any{
+		"ids": []string{explicitID, defaultID},
+	})
+	if isToolError(fetchRes) {
+		t.Fatalf("memory_fetch failed: %s", resultText(t, fetchRes))
+	}
+	var fetchPayload map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, fetchRes)), &fetchPayload); err != nil {
+		t.Fatalf("decode fetchPayload: %v", err)
+	}
+	mems := fetchPayload["memories"].([]any)
+	if len(mems) != 2 {
+		t.Fatalf("expected 2 fetched memories, got %d", len(mems))
+	}
+
+	m0 := mems[0].(map[string]any)
+	if m0["source_ref"] != "docs/spec.md#v1" || m0["author_profile"] != "alice" || m0["verified_at"] != "2026-02-20T13:00:00Z" {
+		t.Fatalf("unexpected explicit provenance on memory_fetch: %+v", m0)
+	}
+
+	m1 := mems[1].(map[string]any)
+	if m1["source_ref"] != "ticket/42" || m1["author_profile"] != "bob" {
+		t.Fatalf("unexpected default provenance on memory_fetch: %+v", m1)
+	}
+	parsedVerified, err := time.Parse(time.RFC3339, m1["verified_at"].(string))
+	if err != nil {
+		t.Fatalf("parse default verified_at: %v", err)
+	}
+	if parsedVerified.Before(before) || parsedVerified.After(after) {
+		t.Fatalf("default verified_at %s outside [%s, %s]", parsedVerified, before, after)
+	}
+}
+
+func TestMemoryAddDedupMergeLinkAndThreshold(t *testing.T) {
+	vectors := map[string][]float64{
+		"Primary note":        {1.0, 0.0, 0.0},
+		"Near duplicate":      {0.96, math.Sqrt(1 - 0.96*0.96), 0.0},
+		"Link duplicate":      {0.98, math.Sqrt(1 - 0.98*0.98), 0.0},
+		"Custom thresh match": {0.82, math.Sqrt(1 - 0.82*0.82), 0.0},
+		"Distinct topic":      {0.0, 0.0, 1.0},
+	}
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		for prefix, vec := range vectors {
+			if strings.HasPrefix(text, prefix) {
+				return vec, nil
+			}
+		}
+		return []float64{0.0, 0.0, 1.0}, nil
+	}}
+
+	env := newMCPTestEnvWithEmbedder(t, emb)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	// 1. Seed primary memory.
+	r1 := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "Primary note",
+		"content":        "Server uses SQLite WAL mode.",
+		"source_ref":     "docs/db.md",
+		"author_profile": "alice",
+	})
+	if isToolError(r1) {
+		t.Fatalf("seed primary failed: %s", resultText(t, r1))
+	}
+	var p1 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, r1)), &p1); err != nil {
+		t.Fatalf("decode p1: %v", err)
+	}
+	primaryID := p1["id"].(string)
+
+	// 2. Near-duplicate merges into primary by default (cosine 0.96 > 0.92).
+	r2 := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "Near duplicate",
+		"content":        "Server uses SQLite WAL mode with busy_timeout.",
+		"source_ref":     "docs/db.md",
+		"author_profile": "bob",
+	})
+	if isToolError(r2) {
+		t.Fatalf("near duplicate merge failed: %s", resultText(t, r2))
+	}
+	var p2 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, r2)), &p2); err != nil {
+		t.Fatalf("decode p2: %v", err)
+	}
+	if p2["id"] != primaryID || p2["deduplicated"] != true || p2["occurrence_count"] != float64(2) {
+		t.Fatalf("expected merge into %q, got %+v", primaryID, p2)
+	}
+
+	// 3. Link mode creates a new memory with related_id pointing to primary.
+	r3 := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "Link duplicate",
+		"content":        "SQLite WAL concurrency configuration.",
+		"source_ref":     "docs/ops.md",
+		"author_profile": "carol",
+		"dedup_mode":     "link",
+	})
+	if isToolError(r3) {
+		t.Fatalf("link duplicate failed: %s", resultText(t, r3))
+	}
+	var p3 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, r3)), &p3); err != nil {
+		t.Fatalf("decode p3: %v", err)
+	}
+	if p3["id"] == primaryID || p3["deduplicated"] != true || p3["related_id"] != primaryID {
+		t.Fatalf("expected new linked record referencing %q, got %+v", primaryID, p3)
+	}
+
+	// 4. Custom lower dedup_threshold (0.80) matches cosine=0.82.
+	r4 := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":          "team",
+		"scope":           "backend",
+		"title":           "Custom thresh match",
+		"content":         "Lower threshold catches moderately similar memory.",
+		"source_ref":      "docs/tuning.md",
+		"author_profile":  "dave",
+		"dedup_threshold": 0.80,
+		"dedup_mode":      "link",
+	})
+	if isToolError(r4) {
+		t.Fatalf("custom threshold failed: %s", resultText(t, r4))
+	}
+	var p4 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, r4)), &p4); err != nil {
+		t.Fatalf("decode p4: %v", err)
+	}
+	if p4["deduplicated"] != true || p4["related_id"] == nil {
+		t.Fatalf("expected custom dedup_threshold=0.80 to trigger link, got %+v", p4)
+	}
+
+	// 5. Distinct vector below threshold creates an independent memory.
+	r5 := env.callTool(srv, "memory_add", map[string]any{
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "Distinct topic",
+		"content":        "Completely orthogonal topic.",
+		"source_ref":     "docs/other.md",
+		"author_profile": "eve",
+	})
+	if isToolError(r5) {
+		t.Fatalf("distinct topic failed: %s", resultText(t, r5))
+	}
+	var p5 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, r5)), &p5); err != nil {
+		t.Fatalf("decode p5: %v", err)
+	}
+	if p5["deduplicated"] == true || p5["related_id"] != nil {
+		t.Fatalf("expected distinct record without dedup, got %+v", p5)
+	}
+
+	// 6. Invalid dedup_threshold and dedup_mode return tool errors.
+	if !isToolError(env.callTool(srv, "memory_add", map[string]any{
+		"bucket": "team", "title": "Bad th", "content": "C",
+		"source_ref": "s", "author_profile": "a", "dedup_threshold": 1.2,
+	})) {
+		t.Fatalf("expected isError for dedup_threshold=1.2")
+	}
+	if !isToolError(env.callTool(srv, "memory_add", map[string]any{
+		"bucket": "team", "title": "Bad th neg", "content": "C",
+		"source_ref": "s", "author_profile": "a", "dedup_threshold": -0.5,
+	})) {
+		t.Fatalf("expected isError for dedup_threshold=-0.5")
+	}
+	if !isToolError(env.callTool(srv, "memory_add", map[string]any{
+		"bucket": "team", "title": "Bad mode", "content": "C",
+		"source_ref": "s", "author_profile": "a", "dedup_mode": "invalid",
+	})) {
+		t.Fatalf("expected isError for dedup_mode=invalid")
 	}
 }

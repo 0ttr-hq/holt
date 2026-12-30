@@ -267,8 +267,31 @@ func Tools() []Tool {
 						"minimum":     1,
 						"description": "Optional TTL in seconds; sets expires_at relative to now",
 					},
+					"source_ref": map[string]any{
+						"type":        "string",
+						"description": "Originating source reference (e.g. URL, file path, commit, ticket, or conversation ID)",
+					},
+					"author_profile": map[string]any{
+						"type":        "string",
+						"description": "Author or agent profile identifier",
+					},
+					"verified_at": map[string]any{
+						"type":        "string",
+						"description": "Optional RFC3339 verification timestamp (defaults to current UTC time)",
+					},
+					"dedup_threshold": map[string]any{
+						"type":        "number",
+						"minimum":     0,
+						"maximum":     1,
+						"description": "Optional cosine similarity threshold for deduplication (0 disables)",
+					},
+					"dedup_mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"merge", "link"},
+						"description": "Optional deduplication mode: merge into existing memory or link via related_id",
+					},
 				},
-				"required": []string{"bucket", "title", "content"},
+				"required": []string{"bucket", "title", "content", "source_ref", "author_profile"},
 			},
 		},
 	}
@@ -634,13 +657,18 @@ func (s *Server) callMemoryFetch(ctx context.Context, raw json.RawMessage) (any,
 }
 
 type addArgs struct {
-	Bucket     string   `json:"bucket"`
-	Scope      string   `json:"scope"`
-	Title      string   `json:"title"`
-	Content    string   `json:"content"`
-	Tags       []string `json:"tags"`
-	ID         string   `json:"id"`
-	TTLSeconds *int     `json:"ttl_seconds"`
+	Bucket         string   `json:"bucket"`
+	Scope          string   `json:"scope"`
+	Title          string   `json:"title"`
+	Content        string   `json:"content"`
+	Tags           []string `json:"tags"`
+	ID             string   `json:"id"`
+	TTLSeconds     *int     `json:"ttl_seconds"`
+	SourceRef      string   `json:"source_ref"`
+	AuthorProfile  string   `json:"author_profile"`
+	VerifiedAt     string   `json:"verified_at"`
+	DedupThreshold *float64 `json:"dedup_threshold"`
+	DedupMode      string   `json:"dedup_mode"`
 }
 
 func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -665,6 +693,37 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	if content == "" {
 		return nil, newToolError("content is required"), nil
 	}
+	sourceRef := strings.TrimSpace(args.SourceRef)
+	if sourceRef == "" {
+		return nil, newToolError("source_ref is required"), nil
+	}
+	authorProfile := strings.TrimSpace(args.AuthorProfile)
+	if authorProfile == "" {
+		return nil, newToolError("author_profile is required"), nil
+	}
+	verifiedAt := strings.TrimSpace(args.VerifiedAt)
+	if verifiedAt == "" {
+		verifiedAt = time.Now().UTC().Format(time.RFC3339)
+	} else {
+		var parsed time.Time
+		var err error
+		if parsed, err = time.Parse(time.RFC3339, verifiedAt); err != nil {
+			if parsed, err = time.Parse(time.RFC3339Nano, verifiedAt); err != nil {
+				return nil, newToolError("verified_at must be an RFC3339 timestamp"), nil
+			}
+		}
+		verifiedAt = parsed.UTC().Format(time.RFC3339)
+	}
+	if args.DedupThreshold != nil {
+		th := *args.DedupThreshold
+		if th < 0 || th > 1 || math.IsNaN(th) || math.IsInf(th, 0) {
+			return nil, newToolError("dedup_threshold must be between 0 and 1"), nil
+		}
+	}
+	dedupMode := strings.ToLower(strings.TrimSpace(args.DedupMode))
+	if dedupMode != "" && dedupMode != "merge" && dedupMode != "link" {
+		return nil, newToolError("dedup_mode must be 'merge' or 'link'"), nil
+	}
 	scope := strings.TrimSpace(args.Scope)
 	if scope == "" {
 		scope = "global"
@@ -680,6 +739,9 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		"content":        content,
 		"tags":           tags,
 		"source_harness": s.cfg.Harness,
+		"source_ref":     sourceRef,
+		"author_profile": authorProfile,
+		"verified_at":    verifiedAt,
 	}
 	if id := strings.TrimSpace(args.ID); id != "" {
 		body["id"] = id
@@ -687,6 +749,12 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	if args.TTLSeconds != nil && *args.TTLSeconds > 0 {
 		ea := time.Now().UTC().Add(time.Duration(*args.TTLSeconds) * time.Second).Format(time.RFC3339)
 		body["expires_at"] = ea
+	}
+	if args.DedupThreshold != nil {
+		body["dedup_threshold"] = *args.DedupThreshold
+	}
+	if dedupMode != "" {
+		body["dedup_mode"] = dedupMode
 	}
 	res, err := s.httpCall(ctx, http.MethodPost, "/memories", body)
 	return res, err, nil

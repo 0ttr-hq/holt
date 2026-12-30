@@ -29,7 +29,8 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 
 - **Single static binary**: compiles with `CGO_ENABLED=0` and zero CGo dependencies using `modernc.org/sqlite` (BSD-3-Clause) and the Go standard library.
 - **Built-in MCP server (`holt mcp`)**: pure-Go newline-delimited JSON-RPC 2.0 stdio transport exposing `memory_search`, `memory_list`, `memory_index`, `memory_fetch`, and write-gated `memory_add`.
-- **Hybrid search, RRF, recency & mentions**: combines BM25 full-text ranking and cosine-similarity vector search with Reciprocal Rank Fusion (`1 / (k + rank)`, default `k = 60`), falling back to BM25-only when Ollama is unavailable. Optional exponential recency weighting (`HOLT_RECENCY_HALF_LIFE_DAYS`, disabled by default) boosts fresher memories when relevance is comparable, and deterministic `mentions` extraction (proper nouns, `@handles`, `org/repo` identifiers, capitalized multi-word names) is indexed in FTS5 and returned as `mentions` (`omitempty`). Inline passive deduplication merges new writes whose cosine similarity exceeds `0.92` into the existing memory and increments `occurrence_count`.
+- **Hybrid search, RRF, recency & mentions**: combines BM25 full-text ranking and cosine-similarity vector search with Reciprocal Rank Fusion (`1 / (k + rank)`, default `k = 60`), falling back to BM25-only when Ollama is unavailable. Optional exponential recency weighting (`HOLT_RECENCY_HALF_LIFE_DAYS`, disabled by default) boosts fresher memories when relevance is comparable, and deterministic `mentions` extraction (proper nouns, `@handles`, `org/repo` identifiers, capitalized multi-word names) is indexed in FTS5 and returned as `mentions` (`omitempty`). Inline passive deduplication compares new writes against existing embeddings above a configurable cosine threshold (default `0.92`) in either `merge` mode (updating the existing memory and incrementing `occurrence_count`) or `link` mode (creating a linked memory with `related_id`).
+- **Provenance metadata**: tracks `source_ref`, `author_profile`, and `verified_at` on stored memories, enforced on MCP `memory_add` writes and optionally on HTTP writes via `--require-provenance` / `HOLT_REQUIRE_PROVENANCE`.
 - **Nightly distillation (`holt distill`)**: consolidates near-duplicates (`cosine > 0.85`), uses Ollama LLMs (default `qwen3.5:9b`) to merge fragmented topics, condense verbose entries, resolve contradictions (keeping newer), and synthesize cross-cutting insights, plus decays stale access scores and prunes low-relevance memories.
 - **Event webhooks (`--webhook-url`)**: POSTs JSON events (`create`, `update`, `delete`) asynchronously on memory mutations.
 - **Two-bucket isolation**: keeps `personal` memories separate from `team` memories, with optional `scope` filtering such as `global`, `myproject`, `backend`, and `docs`.
@@ -87,6 +88,9 @@ CLI flags override environment variables:
 | `--webhook-url` | `MEMORY_SERVICE_WEBHOOK_URL` | *(unset, disables webhooks)* |
 | `--rrf-k` | `HOLT_RRF_K` | `60` |
 | `--recency-half-life-days` | `HOLT_RECENCY_HALF_LIFE_DAYS` | `0` *(disabled)* |
+| `--dedup-threshold` | `HOLT_DEDUP_THRESHOLD` | `0.92` *(`0` disables)* |
+| `--dedup-mode` | `HOLT_DEDUP_MODE` | `merge` *(`merge` or `link`)* |
+| `--require-provenance` | `HOLT_REQUIRE_PROVENANCE` | `false` *(`1` or `true` enables)* |
 
 Pass `--ollama-url ""` or set `OLLAMA_EMBED_URL=""` to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
 
@@ -151,7 +155,7 @@ Exposed MCP tools:
 | `memory_list` | Read-only | `GET /memories/search?q=` | Recent memories (`bucket`, `scope`, `limit` 1..100) |
 | `memory_index` | Read-only | `GET /memories/index` | Two-phase recall phase 1: lightweight summaries (`query`, `bucket`, `scope`, `tag`, `limit` 1..200, `offset`) |
 | `memory_fetch` | Read-only | `POST /memories/batch` | Two-phase recall phase 2: fetch full records by `ids` |
-| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`MEMORY_MCP_ALLOW_WRITE=1` or `-allow-write` required) |
+| `memory_add` | Write-gated | `POST /memories` | Create or upsert a memory (`MEMORY_MCP_ALLOW_WRITE=1` or `-allow-write` required). Requires `bucket`, `title`, `content`, `source_ref`, and `author_profile`; accepts optional `verified_at` (RFC3339, defaults to current UTC time), `dedup_threshold` (`0`..`1`), and `dedup_mode` (`merge` or `link`) |
 
 ## API
 
@@ -176,11 +180,21 @@ curl -s -X POST http://127.0.0.1:8790/memories \
     "title": "Deploy checklist",
     "content": "Run migrations before restarting the app server.",
     "tags": ["deploy", "ops"],
-    "source_harness": "cli"
+    "source_harness": "cli",
+    "source_ref": "docs/runbook.md#deploy",
+    "author_profile": "ops-engineer",
+    "verified_at": "2026-01-01T00:00:00Z",
+    "dedup_threshold": 0.92,
+    "dedup_mode": "merge"
   }'
 ```
 
 Omit `id` to generate a 32-character lowercase hex ID (`201 Created`). Supply an existing `id` to update in place, preserve `created_at` and `access_count`, and increment `occurrence_count` (`200 OK`).
+
+Provenance and deduplication fields:
+
+- `source_ref`, `author_profile`, and `verified_at` (RFC3339, defaults to current UTC time on create) record provenance metadata and are returned on `GET /memories/<id>`, `POST /memories/batch`, `GET /memories/search`, and MCP `memory_fetch`. When `--require-provenance` / `HOLT_REQUIRE_PROVENANCE` is enabled, `source_ref` and `author_profile` are mandatory on HTTP writes (they are always required on MCP `memory_add`).
+- `dedup_threshold` (`0`..`1`, where `0` disables dedup for that write) and `dedup_mode` (`merge` or `link`) override server defaults per write. When cosine similarity exceeds the threshold, `merge` updates the matched memory and returns `deduplicated: true` with `dedup_similarity`, while `link` creates a new memory with `related_id` pointing to the matched record (`deduplicated: true`, `dedup_similarity`, `related_id`).
 
 ### Search memories
 

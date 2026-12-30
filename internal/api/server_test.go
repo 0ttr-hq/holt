@@ -782,3 +782,141 @@ func TestSearchAndIndexRRFRRecencyAndMentionsHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestProvenanceAndDedupOptionsHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+
+	// Create memory with provenance fields.
+	verifiedAt := "2026-03-15T10:00:00Z"
+	status, first, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket":         "team",
+		"scope":          "backend",
+		"title":          "SQLite setup",
+		"content":        "Use SQLite WAL mode for database storage.",
+		"tags":           []string{"sqlite"},
+		"source_ref":     "docs/db.md",
+		"author_profile": "alice",
+		"verified_at":    verifiedAt,
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("create first status=%d body=%+v", status, first)
+	}
+	if first["source_ref"] != "docs/db.md" || first["author_profile"] != "alice" || first["verified_at"] != verifiedAt {
+		t.Fatalf("unexpected provenance on create: %+v", first)
+	}
+	firstID := first["id"].(string)
+
+	// Near-duplicate write with dedup_mode=link creates linked record.
+	status, linked, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket":          "team",
+		"scope":           "backend",
+		"title":           "SQLite WAL note",
+		"content":         "SQLite database storage uses WAL mode.",
+		"source_ref":      "docs/ops.md",
+		"author_profile":  "bob",
+		"dedup_threshold": 0.90,
+		"dedup_mode":      "link",
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("create linked status=%d body=%+v", status, linked)
+	}
+	if linked["deduplicated"] != true || linked["related_id"] != firstID {
+		t.Fatalf("expected linked dedup referencing %q, got %+v", firstID, linked)
+	}
+	if sim, ok := linked["dedup_similarity"].(float64); !ok || sim <= 0.90 {
+		t.Fatalf("expected dedup_similarity > 0.90, got %+v", linked["dedup_similarity"])
+	}
+	linkedID := linked["id"].(string)
+
+	// Verify GET /memories/<id>, POST /memories/batch, and GET /memories/search return provenance & related_id.
+	status, got, _ := env.doJSON(http.MethodGet, "/memories/"+linkedID, nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("GET linked status=%d", status)
+	}
+	if got["source_ref"] != "docs/ops.md" || got["author_profile"] != "bob" || got["related_id"] != firstID || got["verified_at"] == nil {
+		t.Fatalf("unexpected GET provenance/related_id: %+v", got)
+	}
+
+	status, batch, _ := env.doJSON(http.MethodPost, "/memories/batch", map[string]any{
+		"ids": []string{firstID, linkedID},
+	}, testToken, true)
+	if status != http.StatusOK || batch["count"] != float64(2) {
+		t.Fatalf("batch get failed: %d %+v", status, batch)
+	}
+	mems := batch["memories"].([]any)
+	m0 := mems[0].(map[string]any)
+	m1 := mems[1].(map[string]any)
+	if m0["source_ref"] != "docs/db.md" || m0["author_profile"] != "alice" || m0["verified_at"] != verifiedAt {
+		t.Fatalf("unexpected batch[0] provenance: %+v", m0)
+	}
+	if m1["source_ref"] != "docs/ops.md" || m1["author_profile"] != "bob" || m1["related_id"] != firstID {
+		t.Fatalf("unexpected batch[1] provenance: %+v", m1)
+	}
+
+	status, searchRes, _ := env.doJSON(http.MethodGet, "/memories/search?q=SQLite&bucket=team&scope=backend", nil, testToken, true)
+	if status != http.StatusOK || searchRes["count"] != float64(2) {
+		t.Fatalf("search failed: %d %+v", status, searchRes)
+	}
+	foundLinked := false
+	for _, rawItem := range searchRes["results"].([]any) {
+		item := rawItem.(map[string]any)
+		if item["id"] == linkedID {
+			foundLinked = true
+			if item["source_ref"] != "docs/ops.md" || item["author_profile"] != "bob" || item["related_id"] != firstID {
+				t.Fatalf("unexpected search provenance/related_id: %+v", item)
+			}
+		}
+	}
+	if !foundLinked {
+		t.Fatalf("linked record not found in search results: %+v", searchRes)
+	}
+
+	// 400 Bad Request for invalid verified_at, dedup_threshold, dedup_mode.
+	badPayloads := []map[string]any{
+		{
+			"bucket": "team", "title": "Bad ts", "content": "C",
+			"verified_at": "not-a-timestamp",
+		},
+		{
+			"bucket": "team", "title": "Bad thresh high", "content": "C",
+			"dedup_threshold": 1.5,
+		},
+		{
+			"bucket": "team", "title": "Bad thresh low", "content": "C",
+			"dedup_threshold": -0.1,
+		},
+		{
+			"bucket": "team", "title": "Bad mode", "content": "C",
+			"dedup_mode": "overwrite",
+		},
+	}
+	for _, payload := range badPayloads {
+		st, _, _ := env.doJSON(http.MethodPost, "/memories", payload, testToken, true)
+		if st != http.StatusBadRequest {
+			t.Fatalf("expected 400 for payload %+v, got %d", payload, st)
+		}
+	}
+
+	// 400 Bad Request when RequireProvenance is enabled and provenance is missing.
+	env.store.SetRequireProvenance(true)
+	st, errBody, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "title": "No prov", "content": "Missing provenance.",
+	}, testToken, true)
+	if st != http.StatusBadRequest || !strings.Contains(errBody["error"].(string), "source_ref") {
+		t.Fatalf("expected 400 missing source_ref, got %d %+v", st, errBody)
+	}
+	st, errBody, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "title": "No author", "content": "Missing author.",
+		"source_ref": "docs/x.md",
+	}, testToken, true)
+	if st != http.StatusBadRequest || !strings.Contains(errBody["error"].(string), "author_profile") {
+		t.Fatalf("expected 400 missing author_profile, got %d %+v", st, errBody)
+	}
+	st, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket": "team", "title": "Has prov", "content": "Complete provenance.",
+		"source_ref": "docs/x.md", "author_profile": "alice",
+	}, testToken, true)
+	if st != http.StatusCreated {
+		t.Fatalf("expected 201 with full provenance, got %d", st)
+	}
+}

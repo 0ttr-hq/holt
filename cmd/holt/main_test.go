@@ -160,6 +160,11 @@ func TestServeRejectsInvalidRetrievalFlags(t *testing.T) {
 		{"serve", "--rrf-k", "0"},
 		{"serve", "--rrf-k", "-3"},
 		{"serve", "--recency-half-life-days", "-1"},
+		{"serve", "--dedup-threshold", "-0.1"},
+		{"serve", "--dedup-threshold", "1.1"},
+		{"serve", "--dedup-threshold", "NaN"},
+		{"serve", "--dedup-threshold", "Inf"},
+		{"serve", "--dedup-mode", "replace"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -170,5 +175,35 @@ func TestServeRejectsInvalidRetrievalFlags(t *testing.T) {
 		if stderr.Len() == 0 {
 			t.Fatalf("run(%v) expected error message on stderr", args)
 		}
+	}
+}
+
+func TestServeAcceptsDedupAndProvenanceFlags(t *testing.T) {
+	// Pass an empty --db so store.Open fails cleanly with exit 1 after all flags
+	// and validations pass (invalid flags would exit 2).
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"serve",
+		"--db", "",
+		"--dedup-threshold", "0.85",
+		"--dedup-mode", "link",
+		"--require-provenance",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 (store open failure after valid flags), got %d; stderr=%s", code, stderr.String())
+	}
+
+	// Verify HOLT_REQUIRE_PROVENANCE env helper parsing.
+	t.Setenv("HOLT_REQUIRE_PROVENANCE", "1")
+	if !envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", false) {
+		t.Fatalf("expected true for HOLT_REQUIRE_PROVENANCE=1")
+	}
+	t.Setenv("HOLT_REQUIRE_PROVENANCE", "TRUE")
+	if !envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", false) {
+		t.Fatalf("expected true for HOLT_REQUIRE_PROVENANCE=TRUE")
+	}
+	t.Setenv("HOLT_REQUIRE_PROVENANCE", "0")
+	if envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", true) {
+		t.Fatalf("expected false for HOLT_REQUIRE_PROVENANCE=0")
 	}
 }
