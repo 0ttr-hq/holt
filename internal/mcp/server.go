@@ -251,7 +251,7 @@ func Tools() []Tool {
 		},
 		{
 			Name:        "memory_index",
-			Description: "List lightweight memory summaries (two-phase recall, phase 1). Read-only.",
+			Description: "List lightweight single-line memory summaries ('<id> | <YYYY-MM-DD> | <domain_tag> | <distilled_title>', <=180 chars) for two-phase recall (phase 1). Read-only.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

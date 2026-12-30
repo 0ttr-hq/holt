@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -356,8 +357,22 @@ func TestTwoPhaseIndexBatchAndAnalytics(t *testing.T) {
 	if idx.Items[0].AccessCount != 0 || idx.Items[0].OccurrenceCount != 3 {
 		t.Fatalf("unexpected counts on index item: %+v", idx.Items[0])
 	}
-	if !strings.HasSuffix(idx.Items[0].Summary, "...") || idx.Items[0].Score != nil {
-		t.Fatalf("expected truncated summary and nil score: %+v", idx.Items[0])
+	if idx.Items[0].Score != nil {
+		t.Fatalf("expected nil score on recent index item: %+v", idx.Items[0])
+	}
+	summary := idx.Items[0].Summary
+	if utf8.RuneCountInString(summary) > IndexSummaryMaxRunes {
+		t.Fatalf("expected summary <= %d runes, got %d: %q", IndexSummaryMaxRunes, utf8.RuneCountInString(summary), summary)
+	}
+	if strings.ContainsAny(summary, "\n\r\t") {
+		t.Fatalf("expected single-line summary, got %q", summary)
+	}
+	parts := strings.Split(summary, " | ")
+	if len(parts) != 4 || parts[0] != "m1" || parts[2] != "domain:backend" || parts[3] != "API gateway" {
+		t.Fatalf("unexpected standardized index summary: %q", summary)
+	}
+	if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(parts[1]) {
+		t.Fatalf("unexpected date field in index summary: %q", parts[1])
 	}
 
 	// Phase 2: get single + batch.
@@ -1376,4 +1391,252 @@ func TestDedupMergePreservesAndUpdatesProvenance(t *testing.T) {
 	if mergedUpdate.SourceRef != "docs/config-v2.md" || mergedUpdate.AuthorProfile != "bob" || mergedUpdate.VerifiedAt == nil || *mergedUpdate.VerifiedAt != newVerified {
 		t.Fatalf("expected incoming provenance to update record, got %+v", mergedUpdate)
 	}
+}
+
+func TestFormatIndexSummary(t *testing.T) {
+	dateRE := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	domainRE := regexp.MustCompile(`^domain:[^\s|]+$`)
+
+	assertInvariants := func(t *testing.T, summary string) []string {
+		t.Helper()
+		if utf8.RuneCountInString(summary) > IndexSummaryMaxRunes {
+			t.Fatalf("summary exceeds %d runes (%d): %q", IndexSummaryMaxRunes, utf8.RuneCountInString(summary), summary)
+		}
+		if !utf8.ValidString(summary) {
+			t.Fatalf("summary is not valid UTF-8: %q", summary)
+		}
+		if strings.ContainsAny(summary, "\n\r\t") {
+			t.Fatalf("summary contains control whitespace: %q", summary)
+		}
+		parts := strings.Split(summary, " | ")
+		if len(parts) != 4 {
+			t.Fatalf("expected 4 ' | ' fields, got %d (%v) in %q", len(parts), parts, summary)
+		}
+		for i, p := range parts {
+			if p == "" {
+				t.Fatalf("field %d is empty in %q", i, summary)
+			}
+			if strings.Contains(p, "|") {
+				t.Fatalf("field %d contains pipe in %q", i, summary)
+			}
+		}
+		if !dateRE.MatchString(parts[1]) {
+			t.Fatalf("date field %q does not match YYYY-MM-DD in %q", parts[1], summary)
+		}
+		if !domainRE.MatchString(parts[2]) {
+			t.Fatalf("domain field %q does not match ^domain:[^\\s|]+$ in %q", parts[2], summary)
+		}
+		return parts
+	}
+
+	t.Run("standard explicit domain tag and UTC date", func(t *testing.T) {
+		got := FormatIndexSummary(Memory{
+			ID:        "rec-42",
+			Bucket:    "team",
+			Scope:     "backend",
+			Title:     "SQLite WAL concurrency notes",
+			Content:   "Detailed body text ignored when title is present.",
+			Tags:      []string{"sqlite", "domain:ops", "wal"},
+			UpdatedAt: "2026-03-15T23:30:00-05:00",
+			CreatedAt: "2025-01-01T00:00:00Z",
+		})
+		want := "rec-42 | 2026-03-16 | domain:ops | SQLite WAL concurrency notes"
+		if got != want {
+			t.Fatalf("FormatIndexSummary() = %q, want %q", got, want)
+		}
+		assertInvariants(t, got)
+	})
+
+	t.Run("multiple domain tags picks first valid deterministically", func(t *testing.T) {
+		got := FormatIndexSummary(Memory{
+			ID:        "rec-multi",
+			Bucket:    "team",
+			Scope:     "infra",
+			Title:     "Deploy runbook",
+			Tags:      []string{"domain:", "domain:bad|pipe", "domain:has space", "domain:platform", "domain:ops"},
+			UpdatedAt: "2026-04-10T12:00:00.123456789Z",
+		})
+		parts := assertInvariants(t, got)
+		if parts[2] != "domain:platform" {
+			t.Fatalf("domain = %q, want domain:platform", parts[2])
+		}
+		if parts[1] != "2026-04-10" {
+			t.Fatalf("date = %q, want 2026-04-10", parts[1])
+		}
+	})
+
+	t.Run("domain fallback order scope then bucket then general", func(t *testing.T) {
+		fromScope := FormatIndexSummary(Memory{
+			ID:        "d-scope",
+			Bucket:    "team",
+			Scope:     " Backend | API \t v2 ",
+			Title:     "Scope fallback",
+			UpdatedAt: "2026-05-01",
+		})
+		pScope := assertInvariants(t, fromScope)
+		if pScope[2] != "domain:backend-api-v2" {
+			t.Fatalf("scope domain = %q, want domain:backend-api-v2", pScope[2])
+		}
+		if pScope[1] != "2026-05-01" {
+			t.Fatalf("leading date = %q, want 2026-05-01", pScope[1])
+		}
+
+		fromBucket := FormatIndexSummary(Memory{
+			ID:        "d-bucket",
+			Bucket:    "Team | Core",
+			Scope:     "  |  ",
+			Title:     "Bucket fallback",
+			UpdatedAt: "invalid-date",
+			CreatedAt: "2025-11-20T08:00:00Z",
+		})
+		pBucket := assertInvariants(t, fromBucket)
+		if pBucket[2] != "domain:team-core" {
+			t.Fatalf("bucket domain = %q, want domain:team-core", pBucket[2])
+		}
+		if pBucket[1] != "2025-11-20" {
+			t.Fatalf("created_at fallback date = %q, want 2025-11-20", pBucket[1])
+		}
+
+		fromGeneral := FormatIndexSummary(Memory{
+			ID:        "",
+			Bucket:    "  ",
+			Scope:     "",
+			Title:     "General fallback",
+			UpdatedAt: "2026-02-30",
+			CreatedAt: "not-a-date",
+		})
+		pGeneral := assertInvariants(t, fromGeneral)
+		if pGeneral[0] != "unknown" {
+			t.Fatalf("empty ID fallback = %q, want unknown", pGeneral[0])
+		}
+		if pGeneral[1] != "0000-00-00" {
+			t.Fatalf("invalid date fallback = %q, want 0000-00-00", pGeneral[1])
+		}
+		if pGeneral[2] != "domain:general" {
+			t.Fatalf("general domain = %q, want domain:general", pGeneral[2])
+		}
+	})
+
+	t.Run("title fallback to content and Untitled", func(t *testing.T) {
+		fromContent := FormatIndexSummary(Memory{
+			ID:        "t-content",
+			Scope:     "docs",
+			Title:     "  \n\t  ",
+			Content:   "First line\nSecond\tline | with pipe",
+			UpdatedAt: "2026-06-01T00:00:00Z",
+		})
+		pContent := assertInvariants(t, fromContent)
+		if pContent[3] != "First line Second line - with pipe" {
+			t.Fatalf("content fallback title = %q", pContent[3])
+		}
+
+		untitled := FormatIndexSummary(Memory{
+			ID:        "t-empty",
+			Scope:     "docs",
+			Title:     "   ",
+			Content:   "\n\r\t",
+			UpdatedAt: "2026-06-01T00:00:00Z",
+		})
+		pUntitled := assertInvariants(t, untitled)
+		if pUntitled[3] != "Untitled" {
+			t.Fatalf("empty title+content fallback = %q, want Untitled", pUntitled[3])
+		}
+	})
+
+	t.Run("long title truncated with ellipsis at <= 180 runes", func(t *testing.T) {
+		got := FormatIndexSummary(Memory{
+			ID:        "rec-long",
+			Tags:      []string{"domain:ops"},
+			Title:     strings.Repeat("word ", 60),
+			UpdatedAt: "2026-06-02T00:00:00Z",
+		})
+		parts := assertInvariants(t, got)
+		if !strings.HasSuffix(parts[3], "...") {
+			t.Fatalf("expected truncated title to end with '...', got %q", parts[3])
+		}
+		if strings.HasSuffix(strings.TrimSuffix(parts[3], "..."), " ") {
+			t.Fatalf("expected trailing space trimmed before '...', got %q", parts[3])
+		}
+		if utf8.RuneCountInString(got) > IndexSummaryMaxRunes {
+			t.Fatalf("rune count %d > %d", utf8.RuneCountInString(got), IndexSummaryMaxRunes)
+		}
+
+		// Remaining budget 1..3 uses exact rune slice without ellipsis.
+		for _, rem := range []int{1, 2, 3} {
+			// fixedOverhead(19) + len("domain:ops")(10) = 29; idLen = 180 - 29 - rem
+			id := strings.Repeat("x", IndexSummaryMaxRunes-29-rem)
+			tight := FormatIndexSummary(Memory{
+				ID:        id,
+				Tags:      []string{"domain:ops"},
+				Title:     "ABCDEFGHIJ",
+				UpdatedAt: "2026-06-02T00:00:00Z",
+			})
+			pTight := assertInvariants(t, tight)
+			if pTight[3] != "ABCDEFGHIJ"[:rem] {
+				t.Fatalf("rem=%d: title=%q want %q", rem, pTight[3], "ABCDEFGHIJ"[:rem])
+			}
+		}
+	})
+
+	t.Run("multi-byte unicode CJK and emoji counted by runes", func(t *testing.T) {
+		got := FormatIndexSummary(Memory{
+			ID:        "rec-uni",
+			Tags:      []string{"domain:i18n"},
+			Title:     strings.Repeat("東京🚀漢字テスト", 30),
+			UpdatedAt: "2026-06-03T00:00:00Z",
+		})
+		parts := assertInvariants(t, got)
+		if !strings.HasSuffix(parts[3], "...") {
+			t.Fatalf("expected truncated unicode title to end with '...', got %q", parts[3])
+		}
+		if utf8.RuneCountInString(got) != IndexSummaryMaxRunes {
+			t.Fatalf("expected exact %d runes for dense unicode title, got %d", IndexSummaryMaxRunes, utf8.RuneCountInString(got))
+		}
+	})
+
+	t.Run("newlines tabs and pipe characters sanitized", func(t *testing.T) {
+		got := FormatIndexSummary(Memory{
+			ID:        "rec|1\tid",
+			Tags:      []string{"domain:ops"},
+			Title:     "Line1\nLine2\r\nLine3\t|\tPipe | End",
+			UpdatedAt: "2026-06-04T00:00:00Z",
+		})
+		parts := assertInvariants(t, got)
+		if parts[0] != "rec-1 id" {
+			t.Fatalf("sanitized ID = %q, want %q", parts[0], "rec-1 id")
+		}
+		if parts[3] != "Line1 Line2 Line3 - Pipe - End" {
+			t.Fatalf("sanitized title = %q", parts[3])
+		}
+	})
+
+	t.Run("pathologically long ID and domain tag stay <= 180 runes with 4 fields", func(t *testing.T) {
+		cases := []Memory{
+			{
+				ID:        strings.Repeat("a", 250),
+				Tags:      []string{"domain:ops"},
+				Title:     "Short title",
+				UpdatedAt: "2026-06-05T00:00:00Z",
+			},
+			{
+				ID:        "rec-short",
+				Tags:      []string{"domain:" + strings.Repeat("d", 250)},
+				Title:     "Short title",
+				UpdatedAt: "2026-06-05T00:00:00Z",
+			},
+			{
+				ID:        strings.Repeat("i", 250),
+				Tags:      []string{"domain:" + strings.Repeat("d", 250)},
+				Title:     strings.Repeat("title ", 50),
+				UpdatedAt: "2026-06-05T00:00:00Z",
+			},
+		}
+		for i, mem := range cases {
+			got := FormatIndexSummary(mem)
+			parts := assertInvariants(t, got)
+			if parts[1] != "2026-06-05" {
+				t.Fatalf("case %d: date = %q", i, parts[1])
+			}
+		}
+	})
 }

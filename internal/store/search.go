@@ -15,8 +15,19 @@ import (
 )
 
 const (
+	// IndexSummaryMaxRunes is the hard rune cap for standardized phase-1 memory_index headlines.
+	IndexSummaryMaxRunes = 180
+
 	summaryMaxRunes    = 400
 	recencyBlendWeight = 0.5
+
+	indexSummarySep          = " | "
+	indexSummaryDefaultID    = "unknown"
+	indexSummaryDefaultDate  = "0000-00-00"
+	indexSummaryDefaultDom   = "domain:general"
+	indexSummaryDefaultTitle = "Untitled"
+	indexSummaryMinTitleCap  = 16
+	indexSummaryMaxDomShare  = 64
 )
 
 // TierHalfLifeDays returns the default recency decay half-life in days for tier.
@@ -138,6 +149,158 @@ func MakeSummary(content string) string {
 	}
 	runes := []rune(collapsed)
 	return string(runes[:summaryMaxRunes]) + "..."
+}
+
+func sanitizeIndexField(raw string) string {
+	replaced := strings.ReplaceAll(raw, "|", "-")
+	return strings.Join(strings.Fields(replaced), " ")
+}
+
+func isYYYYMMDD(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i := 0; i < 10; i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseIndexDate(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if t, err := parseRFC3339(trimmed); err == nil {
+		u := t.UTC()
+		if y := u.Year(); y >= 0 && y <= 9999 {
+			return u.Format("2006-01-02"), true
+		}
+		return "", false
+	}
+	if len(trimmed) >= 10 {
+		prefix := trimmed[:10]
+		if len(trimmed) == 10 || trimmed[10] < '0' || trimmed[10] > '9' {
+			if isYYYYMMDD(prefix) {
+				if _, err := time.Parse("2006-01-02", prefix); err == nil {
+					return prefix, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func indexDate(updatedAt, createdAt string) string {
+	if d, ok := parseIndexDate(updatedAt); ok {
+		return d
+	}
+	if d, ok := parseIndexDate(createdAt); ok {
+		return d
+	}
+	return indexSummaryDefaultDate
+}
+
+func domainSlug(raw string) string {
+	noPipes := strings.ReplaceAll(raw, "|", "")
+	lower := strings.ToLower(noPipes)
+	fields := strings.Fields(lower)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Join(fields, "-")
+}
+
+func indexDomainTag(m Memory) string {
+	for _, tag := range m.Tags {
+		norm, err := normalizeDomainTag(tag)
+		if err == nil && !strings.Contains(norm, "|") {
+			return norm
+		}
+	}
+	if slug := domainSlug(m.Scope); slug != "" {
+		return domainTagPrefix + slug
+	}
+	if slug := domainSlug(m.Bucket); slug != "" {
+		return domainTagPrefix + slug
+	}
+	return indexSummaryDefaultDom
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return strings.TrimRight(string(runes[:maxRunes]), " ")
+}
+
+func truncateIndexTitle(title string, budget int) string {
+	runes := []rune(title)
+	if len(runes) <= budget {
+		return title
+	}
+	if budget > 3 {
+		trimmed := strings.TrimRight(string(runes[:budget-3]), " ")
+		return trimmed + "..."
+	}
+	return strings.TrimRight(string(runes[:budget]), " ")
+}
+
+// FormatIndexSummary formats a memory into a deterministic single-line 4-field
+// headline capped at IndexSummaryMaxRunes runes:
+// "<id> | <YYYY-MM-DD> | <domain_tag> | <distilled_title>".
+func FormatIndexSummary(m Memory) string {
+	id := sanitizeIndexField(m.ID)
+	if id == "" {
+		id = indexSummaryDefaultID
+	}
+
+	date := indexDate(m.UpdatedAt, m.CreatedAt)
+	domain := indexDomainTag(m)
+
+	title := sanitizeIndexField(m.Title)
+	if title == "" {
+		title = sanitizeIndexField(m.Content)
+	}
+	if title == "" {
+		title = indexSummaryDefaultTitle
+	}
+
+	const fixedOverhead = 3*len(indexSummarySep) + len(indexSummaryDefaultDate) // 9 + 10 = 19 runes
+	idRunes := utf8.RuneCountInString(id)
+	domRunes := utf8.RuneCountInString(domain)
+
+	if fixedOverhead+idRunes+domRunes >= IndexSummaryMaxRunes {
+		maxIDDom := IndexSummaryMaxRunes - fixedOverhead - indexSummaryMinTitleCap
+		maxDomShare := indexSummaryMaxDomShare
+		maxIDShare := maxIDDom - maxDomShare
+
+		switch {
+		case idRunes <= maxIDShare:
+			domain = truncateRunes(domain, maxIDDom-idRunes)
+		case domRunes <= maxDomShare:
+			id = truncateRunes(id, maxIDDom-domRunes)
+		default:
+			id = truncateRunes(id, maxIDShare)
+			domain = truncateRunes(domain, maxDomShare)
+		}
+		idRunes = utf8.RuneCountInString(id)
+		domRunes = utf8.RuneCountInString(domain)
+	}
+
+	prefix := id + indexSummarySep + date + indexSummarySep + domain + indexSummarySep
+	remaining := IndexSummaryMaxRunes - (fixedOverhead + idRunes + domRunes)
+	title = truncateIndexTitle(title, remaining)
+	return prefix + title
 }
 
 // SearchParams configures a GET /memories/search query.
@@ -790,7 +953,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 				Title:           m.Title,
 				Tags:            m.Tags,
 				Mentions:        m.Mentions,
-				Summary:         MakeSummary(m.Content),
+				Summary:         FormatIndexSummary(m),
 				SourceHarness:   m.SourceHarness,
 				ValidAt:         m.ValidAt,
 				InvalidAt:       m.InvalidAt,
@@ -848,7 +1011,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			Title:           m.Title,
 			Tags:            m.Tags,
 			Mentions:        m.Mentions,
-			Summary:         MakeSummary(m.Content),
+			Summary:         FormatIndexSummary(m),
 			SourceHarness:   m.SourceHarness,
 			ValidAt:         m.ValidAt,
 			InvalidAt:       m.InvalidAt,
