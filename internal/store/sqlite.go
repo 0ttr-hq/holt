@@ -2671,6 +2671,105 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 	return result, nil
 }
 
+// ExportNonExpiredMemories returns a read-only, deterministically ordered
+// export (ORDER BY created_at ASC, id ASC) of all non-expired memories
+// including their parsed embedding vectors if present.
+func (s *Store) ExportNonExpiredMemories(ctx context.Context) ([]MemoryWithEmbedding, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := s.now().UTC().Format(time.RFC3339)
+	query := `SELECT ` + memoryCols + `, embedding_json
+	          FROM memories
+	          WHERE expires_at IS NULL OR expires_at = '' OR expires_at > ?
+	          ORDER BY created_at ASC, id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, now)
+	if err != nil {
+		return nil, fmt.Errorf("export non-expired memories: %w", err)
+	}
+	defer rows.Close()
+
+	var result []MemoryWithEmbedding
+	for rows.Next() {
+		var (
+			m              Memory
+			tagsJSON       string
+			lastAccessedAt sql.NullString
+			expiresAt      sql.NullString
+			mentionsJSON   sql.NullString
+			verifiedAt     sql.NullString
+			relatedID      sql.NullString
+			validAt        sql.NullString
+			invalidAt      sql.NullString
+			archivedAt     sql.NullString
+			pinnedInt      int
+			lockedUntil    sql.NullString
+			embJSON        sql.NullString
+		)
+		if err := rows.Scan(
+			&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
+			&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
+			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON,
+			&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID,
+			&m.Tier, &validAt, &invalidAt, &archivedAt,
+			&pinnedInt, &lockedUntil, &embJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan exported memory: %w", err)
+		}
+		if m.Tier == "" {
+			m.Tier = DefaultTier
+		}
+		m.Tags = decodeTags(tagsJSON)
+		m.Mentions = decodeMentions(mentionsJSON.String)
+		m.Pinned = pinnedInt != 0
+		if lastAccessedAt.Valid && lastAccessedAt.String != "" {
+			val := lastAccessedAt.String
+			m.LastAccessedAt = &val
+		}
+		if expiresAt.Valid && expiresAt.String != "" {
+			val := expiresAt.String
+			m.ExpiresAt = &val
+		}
+		if verifiedAt.Valid && verifiedAt.String != "" {
+			val := verifiedAt.String
+			m.VerifiedAt = &val
+		}
+		if relatedID.Valid && relatedID.String != "" {
+			val := relatedID.String
+			m.RelatedID = &val
+		}
+		if validAt.Valid && validAt.String != "" {
+			val := validAt.String
+			m.ValidAt = &val
+		}
+		if invalidAt.Valid && invalidAt.String != "" {
+			val := invalidAt.String
+			m.InvalidAt = &val
+		}
+		if archivedAt.Valid && archivedAt.String != "" {
+			val := archivedAt.String
+			m.ArchivedAt = &val
+		}
+		if lockedUntil.Valid && lockedUntil.String != "" {
+			val := lockedUntil.String
+			m.LockedUntil = &val
+		}
+		var vec []float64
+		if embJSON.Valid && embJSON.String != "" {
+			_ = json.Unmarshal([]byte(embJSON.String), &vec)
+		}
+		result = append(result, MemoryWithEmbedding{
+			Memory:    m,
+			Embedding: vec,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate exported memories: %w", err)
+	}
+	return result, nil
+}
+
 // UpdateMemoryConsolidated updates a memory's text, tags, embedding, FTS index,
 // and frequency counters in place during distillation.
 func (s *Store) UpdateMemoryConsolidated(

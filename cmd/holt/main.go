@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/0ttr-hq/holt/internal/api"
+	"github.com/0ttr-hq/holt/internal/cloud"
 	"github.com/0ttr-hq/holt/internal/distill"
 	"github.com/0ttr-hq/holt/internal/embed"
 	"github.com/0ttr-hq/holt/internal/envutil"
@@ -37,6 +38,8 @@ const (
 	defaultHost = "127.0.0.1"
 	defaultPort = 8790
 )
+
+var loginBrowserOpener cloud.BrowserOpener
 
 func defaultDBPath() string {
 	home, err := os.UserHomeDir()
@@ -158,6 +161,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  holt [serve] [flags]               Run the HTTP memory server")
 	fmt.Fprintln(w, "  holt mcp [flags]                   Run the MCP JSON-RPC 2.0 stdio server")
 	fmt.Fprintln(w, "  holt distill [flags]               Run nightly memory consolidation")
+	fmt.Fprintln(w, "  holt login [flags]                 Authenticate with Holt Cloud via browser callback or token")
+	fmt.Fprintln(w, "  holt sync [flags]                  Upload local SQLite memories to Holt Cloud and verify parity")
 	fmt.Fprintln(w, "  holt telemetry [status|show|reset] Inspect or reset opt-in local telemetry")
 	fmt.Fprintln(w, "  holt feedback [flags]              Generate a pre-filled GitHub issue URL and diagnostic report")
 	fmt.Fprintln(w, "  holt version                       Print version information")
@@ -175,6 +180,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runMCP(args[1:], stdin, stdout, stderr)
 	case "distill":
 		return runDistill(args[1:], stdout, stderr)
+	case "login":
+		return runLogin(args[1:], stdout, stderr)
+	case "sync":
+		return runSync(args[1:], stdout, stderr)
 	case "telemetry":
 		return runTelemetry(args[1:], stdout, stderr)
 	case "feedback":
@@ -800,6 +809,195 @@ func runFeedback(args []string, stdout, stderr io.Writer) int {
 		}
 	} else {
 		report.FormatText(stdout)
+	}
+	return 0
+}
+
+func runLogin(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	defaultCloudURL := strings.TrimSpace(os.Getenv(cloud.EnvCloudURL))
+	if defaultCloudURL == "" {
+		defaultCloudURL = cloud.DefaultCloudURL
+	}
+
+	cloudURL := fs.String("cloud-url", defaultCloudURL, "Holt Cloud base URL")
+	credsFile := fs.String("credentials-file", cloud.ResolveCredentialsPath(""), "Path to local credentials JSON file")
+	token := fs.String("token", "", "Optional bearer token for non-interactive or headless authentication")
+	noBrowser := fs.Bool("no-browser", false, "Print the login URL without opening a browser")
+	timeout := fs.Duration("timeout", cloud.DefaultLoginTimeout, "Maximum time to wait for browser callback")
+	format := fs.String("format", "text", "Output format: text or json")
+	jsonOut := fs.Bool("json", false, "Output as JSON (shorthand for --format json)")
+	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	outFormat := strings.ToLower(strings.TrimSpace(*format))
+	if *jsonOut {
+		outFormat = "json"
+	}
+	if outFormat != "text" && outFormat != "json" {
+		fmt.Fprintf(stderr, "holt login error: invalid format %q (expected text or json)\n", outFormat)
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(stderr, "holt login error: --timeout must be a positive duration")
+		return 2
+	}
+
+	statusWriter := stdout
+	if outFormat == "json" {
+		statusWriter = stderr
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := cloud.Login(ctx, cloud.LoginOptions{
+		CloudURL:        *cloudURL,
+		CredentialsFile: *credsFile,
+		Token:           *token,
+		NoBrowser:       *noBrowser,
+		Timeout:         *timeout,
+		OpenBrowser:     loginBrowserOpener,
+		StatusWriter:    statusWriter,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "holt login error: %v\n", err)
+		return 1
+	}
+
+	telRec := telemetry.New(telemetry.Config{
+		Enabled:     *telemetryEnabled,
+		FilePath:    *telemetryFile,
+		HoltVersion: Version,
+	})
+	telRec.RecordBestEffort(telemetry.EventCmdLogin)
+
+	if outFormat == "json" {
+		if err := res.FormatJSON(stdout); err != nil {
+			fmt.Fprintf(stderr, "holt login error: encode json: %v\n", err)
+			return 1
+		}
+	} else {
+		res.FormatText(stdout)
+	}
+	return 0
+}
+
+func runSync(args []string, stdout, stderr io.Writer) int {
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	env := envutil.NewBufferedReader()
+
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", env.NonBlank("HOLT_DB", "MEMORY_SERVICE_DB", defaultDBPath()), "Local SQLite database path")
+	cloudURL := fs.String("cloud-url", "", "Holt Cloud base URL (overrides saved credentials)")
+	token := fs.String("token", "", "Bearer auth token (overrides saved credentials)")
+	credsFile := fs.String("credentials-file", cloud.ResolveCredentialsPath(""), "Path to local credentials JSON file")
+	batchSize := fs.Int("batch-size", cloud.DefaultBatchSize, "Memories per upload batch")
+	dryRun := fs.Bool("dry-run", false, "Inspect local database and report sync plan without uploading")
+	skipVerify := fs.Bool("skip-verify", false, "Skip post-transfer remote FTS5 and vector parity verification")
+	timeout := fs.Duration("timeout", cloud.DefaultSyncTimeout, "Overall sync timeout")
+	format := fs.String("format", "text", "Output format: text or json")
+	jsonOut := fs.Bool("json", false, "Output as JSON (shorthand for --format json)")
+	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	env.Flush(logger)
+
+	outFormat := strings.ToLower(strings.TrimSpace(*format))
+	if *jsonOut {
+		outFormat = "json"
+	}
+	if outFormat != "text" && outFormat != "json" {
+		fmt.Fprintf(stderr, "holt sync error: invalid format %q (expected text or json)\n", outFormat)
+		return 2
+	}
+	if *batchSize < 1 {
+		fmt.Fprintln(stderr, "holt sync error: --batch-size must be a positive integer")
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(stderr, "holt sync error: --timeout must be a positive duration")
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := cloud.Sync(ctx, cloud.SyncOptions{
+		DBPath:          *dbPath,
+		CloudURL:        *cloudURL,
+		Token:           *token,
+		CredentialsFile: *credsFile,
+		BatchSize:       *batchSize,
+		DryRun:          *dryRun,
+		SkipVerify:      *skipVerify,
+		Timeout:         *timeout,
+	})
+	if err != nil {
+		if qerr, ok := cloud.AsQuotaError(err); ok {
+			if outFormat == "json" {
+				enc := json.NewEncoder(stdout)
+				enc.SetIndent("", "  ")
+				enc.SetEscapeHTML(false)
+				_ = enc.Encode(map[string]any{
+					"error":          qerr.Reason,
+					"quota_exceeded": true,
+					"quota":          qerr,
+					"sync":           res,
+				})
+			} else {
+				fmt.Fprintln(stderr, qerr.FormatThreePart())
+			}
+			return cloud.ExitCodeQuotaExceeded
+		}
+		var perr *cloud.ParityError
+		if errors.As(err, &perr) && outFormat == "json" {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(map[string]any{
+				"error": perr.Error(),
+				"sync":  res,
+			})
+			return 1
+		}
+		fmt.Fprintf(stderr, "holt sync error: %v\n", err)
+		return 1
+	}
+
+	telRec := telemetry.New(telemetry.Config{
+		Enabled:     *telemetryEnabled,
+		FilePath:    *telemetryFile,
+		HoltVersion: Version,
+	})
+	telRec.RecordBestEffort(telemetry.EventCmdSync)
+
+	if outFormat == "json" {
+		if err := res.FormatJSON(stdout); err != nil {
+			fmt.Fprintf(stderr, "holt sync error: encode json: %v\n", err)
+			return 1
+		}
+	} else {
+		res.FormatText(stdout)
 	}
 	return 0
 }

@@ -68,6 +68,8 @@ curl -s http://127.0.0.1:8790/healthz
 | `holt [flags]` | Default alias for `holt serve [flags]` (backwards compatible) |
 | `holt mcp [flags]` | Run the built-in MCP JSON-RPC 2.0 stdio server |
 | `holt distill [flags]` | Run nightly memory consolidation (dedup, LLM distill, decay, prune) |
+| `holt login [flags]` | Authenticate with Holt Cloud via browser token callback or `--token` |
+| `holt sync [flags]` | Promote a local SQLite memory database to Holt Cloud and verify search parity |
 | `holt telemetry [status\|show\|reset]` | Inspect or reset strictly opt-in local usage counters |
 | `holt feedback [flags]` | Generate a pre-filled GitHub issue URL and local diagnostic report |
 | `holt version` | Print `holt 1.0.0` |
@@ -134,6 +136,51 @@ Run nightly memory consolidation against a Holt SQLite database:
 | `--prune-threshold` | *(none)* | `0.5` |
 | `--telemetry` | `HOLT_TELEMETRY` | `false` *(opt-in, local-only; overridden by `DO_NOT_TRACK=1`)* |
 | `--telemetry-file` | `HOLT_TELEMETRY_FILE` | `~/.holt/telemetry.json` |
+
+### Holt Cloud Login and Sync (`holt login` and `holt sync`)
+
+Authenticate with Holt Cloud and promote an existing local SQLite memory database without duplicates:
+
+```bash
+# Authenticate via browser callback (saves credentials atomically to ~/.holt/credentials.json, mode 0600)
+./holt login
+
+# Non-interactive or headless authentication
+./holt login --token "$HOLT_CLOUD_TOKEN"
+
+# Preview a local-to-cloud migration without uploading
+./holt sync --db ~/.memory-service/memory.db --dry-run
+
+# Upload all non-expired memories idempotently and verify remote index, FTS5, and vector parity
+./holt sync --db ~/.memory-service/memory.db
+```
+
+`holt login` flags:
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--cloud-url` | `HOLT_CLOUD_URL` | `https://holt-cloud.0ttr.com` |
+| `--credentials-file` | `HOLT_CREDENTIALS_FILE` | `~/.holt/credentials.json` |
+| `--token` | *(none)* | *(empty; triggers loopback browser callback)* |
+| `--no-browser` | *(none)* | `false` *(prints the login URL without launching a browser)* |
+| `--timeout` | *(none)* | `2m` |
+| `--format` / `--json` | *(none)* | `text` |
+
+`holt sync` flags:
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--db` | `HOLT_DB` (`MEMORY_SERVICE_DB`) | `~/.memory-service/memory.db` |
+| `--cloud-url` | `HOLT_CLOUD_URL` *(or saved credentials)* | `https://holt-cloud.0ttr.com` |
+| `--token` | `HOLT_CLOUD_TOKEN` *(or saved credentials / `HOLT_TOKEN`)* | *(from credentials file)* |
+| `--credentials-file` | `HOLT_CREDENTIALS_FILE` | `~/.holt/credentials.json` |
+| `--batch-size` | *(none)* | `100` |
+| `--dry-run` | *(none)* | `false` |
+| `--skip-verify` | *(none)* | `false` |
+| `--timeout` | *(none)* | `2m` |
+| `--format` / `--json` | *(none)* | `text` |
+
+`holt sync` preserves every memory ID, sends deterministic NDJSON batches with `X-Holt-Idempotency-Key` to `POST /api/import` (falling back automatically to `POST /memories` if `/api/import` returns `404`), and verifies remote index completeness plus FTS5 and vector search parity. If a free-tier plan limit is hit, `holt sync` exits with code `3` and displays the limit reason, usage counts, and upgrade URL (`https://holt-cloud.0ttr.com/dashboard/billing`).
 
 ### MCP stdio server (`holt mcp`)
 
@@ -309,7 +356,7 @@ When disabled, Holt never creates or modifies the telemetry file or its parent d
 
 Holt collects zero PII and zero memory contents. It never records hostnames, usernames, IP addresses, file paths, bearer tokens, search queries, or memory titles and contents. Only a strict allowlist of coarse event counters is accepted; unknown event names are ignored:
 
-- `cmd.serve`, `cmd.mcp`, `cmd.distill`, `cmd.feedback`
+- `cmd.serve`, `cmd.mcp`, `cmd.distill`, `cmd.feedback`, `cmd.login`, `cmd.sync`
 - `api.memory_create`, `api.memory_update`, `api.memory_delete`, `api.memory_search`, `api.memory_index`, `api.memory_batch`, `api.analytics`, `api.sync_snapshot`
 - `mcp.tool_call`
 
@@ -408,10 +455,14 @@ CGO_ENABLED=0 go test -v ./...
 ## Architecture
 
 ```
-cmd/holt/main.go          Subcommands (serve, mcp, distill, telemetry, feedback, version), flags, graceful shutdown
+cmd/holt/main.go          Subcommands (serve, mcp, distill, login, sync, telemetry, feedback, version), flags, graceful shutdown
 internal/
   api/server.go           net/http router, bearer auth, JSON and snapshot handlers
   api/webhook.go          Asynchronous create/update/delete webhook dispatcher
+  cloud/credentials.go    Atomic mode-0600 Holt Cloud credentials storage
+  cloud/login.go          Loopback browser token callback and token verification
+  cloud/quota.go          Free-tier quota detection and three-part CLI error formatting
+  cloud/sync.go           Idempotent SQLite-to-Cloud NDJSON sync and FTS5/vector parity checks
   distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
   envutil/envutil.go      Canonical-first env lookup and once-per-startup deprecation warnings

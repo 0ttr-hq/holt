@@ -692,6 +692,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	res, err := s.store.Search(r.Context(), store.SearchParams{
 		Query:               q.Get("q"),
+		Mode:                q.Get("mode"),
 		Bucket:              q.Get("bucket"),
 		Scope:               q.Get("scope"),
 		Profile:             resolveRequestProfile(r),
