@@ -1,0 +1,1053 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Holt Pricing and Self-Hosted TCO: OSS Binary vs. Holt Cloud</title>
+  <meta name="description" content="Compare the free MIT-licensed Holt Go binary against Holt Cloud Free ($0/month), Pro ($5/month), and Team ($25/month flat) plans across usage caps, setup time, multi-device MCP sync, backups, and verified VPS costs.">
+  <link rel="canonical" href="https://holt.0ttr.com/pricing/">
+  <link rel="alternate" hreflang="en" href="https://holt.0ttr.com/pricing/">
+  <link rel="alternate" hreflang="x-default" href="https://holt.0ttr.com/pricing/">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <meta name="theme-color" content="#09070E">
+  <meta name="color-scheme" content="dark">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Holt">
+  <meta property="og:title" content="Holt Pricing and Self-Hosted TCO: OSS Binary vs. Holt Cloud">
+  <meta property="og:description" content="Side-by-side quotas, verified VPS cost baselines, and total cost of ownership for Holt OSS, Holt Cloud Free ($0/month), Pro ($5/month), and Team ($25/month flat).">
+  <meta property="og:url" content="https://holt.0ttr.com/pricing/">
+  <meta property="og:image" content="https://holt.0ttr.com/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Holt OSS vs. Holt Cloud pricing and self-hosted TCO comparison.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Holt Pricing and Self-Hosted TCO: OSS Binary vs. Holt Cloud">
+  <meta name="twitter:description" content="Side-by-side quotas, verified VPS cost baselines, and total cost of ownership for Holt OSS, Holt Cloud Free ($0/month), Pro ($5/month), and Team ($25/month flat).">
+  <meta name="twitter:image" content="https://holt.0ttr.com/og.png">
+  <meta name="twitter:image:alt" content="Holt OSS vs. Holt Cloud pricing and self-hosted TCO comparison.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Holt",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS",
+        "url": "https://holt.0ttr.com/pricing/",
+        "downloadUrl": "https://github.com/0ttr-hq/holt",
+        "codeRepository": "https://github.com/0ttr-hq/holt",
+        "license": "https://opensource.org/licenses/MIT",
+        "programmingLanguage": "Go",
+        "description": "Open-source AI agent memory service in one Go binary and one SQLite file, with optional hosted plans on Holt Cloud.",
+        "inLanguage": "en",
+        "author": {
+          "@type": "Organization",
+          "name": "0ttr",
+          "url": "https://0ttr.com"
+        },
+        "offers": [
+          {
+            "@type": "Offer",
+            "name": "Holt OSS (Self-Hosted, MIT)",
+            "price": "0",
+            "priceCurrency": "USD",
+            "url": "https://github.com/0ttr-hq/holt",
+            "availability": "https://schema.org/InStock"
+          },
+          {
+            "@type": "Offer",
+            "name": "Holt Cloud Free",
+            "price": "0",
+            "priceCurrency": "USD",
+            "url": "https://holt-cloud.0ttr.com/signup",
+            "availability": "https://schema.org/InStock"
+          },
+          {
+            "@type": "Offer",
+            "name": "Holt Cloud Pro",
+            "price": "5",
+            "priceCurrency": "USD",
+            "url": "https://holt-cloud.0ttr.com/signup",
+            "availability": "https://schema.org/InStock"
+          },
+          {
+            "@type": "Offer",
+            "name": "Holt Cloud Team",
+            "price": "25",
+            "priceCurrency": "USD",
+            "url": "https://holt-cloud.0ttr.com/signup",
+            "availability": "https://schema.org/InStock"
+          }
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Does Holt charge per-write LLM extraction fees?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Holt writes directly to SQLite with zero server-side LLM calls on the write or read path. Monthly cost stays fixed at $0, $5, or $25."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Are there surprise overage charges on Holt Cloud?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Holt Cloud plans use flat monthly pricing ($0, $5, or $25/month) with clear caps on agents, memories, daily requests, and storage. There are no metered credits, per-write LLM charges, or automatic overage bills."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Holt Cloud Team charge per seat?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Holt Cloud Team is a flat $25/month and includes unlimited agents (API keys), unlimited memories up to 10 GB of SQLite storage, and 100,000 requests per UTC day. You do not pay a per-seat tax as your team grows."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I move back to self-hosted Holt later?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Holt is MIT-licensed and stores data in standard SQLite. You can export your Holt Cloud data and run it locally with the open-source holt binary at any time."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --void: #09070E;
+      --charcoal: #0F0D16;
+      --surface: #151220;
+      --line: #24202E;
+      --mist: #E8E6ED;
+      --drift: #8A8694;
+      --cyan: #2DE2E6;
+      --deep-cyan: #1BA8AB;
+      --coral: #FF3B8D;
+      --font-mono: "SF Mono", "Fira Code", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+      --font-sans: Inter, "Helvetica Neue", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--void);
+      color: var(--mist);
+      font-family: var(--font-sans);
+      font-size: 100%;
+      line-height: 1.6;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(ellipse 75% 420px at 50% 0%, rgba(45, 226, 230, 0.08), transparent 72%),
+        var(--void);
+      color: var(--mist);
+      font-weight: 400;
+    }
+
+    h1, h2, h3, code, pre {
+      font-family: var(--font-mono);
+    }
+
+    h1, h2, h3 {
+      margin: 0;
+      font-weight: 700;
+      color: var(--mist);
+      line-height: 1.25;
+    }
+
+    p {
+      margin: 0;
+    }
+
+    a {
+      color: var(--cyan);
+    }
+
+    a:hover {
+      color: var(--deep-cyan);
+    }
+
+    :focus-visible {
+      outline: 3px solid var(--cyan);
+      outline-offset: 2px;
+    }
+
+    .skip-link {
+      position: absolute;
+      top: -120px;
+      left: 1rem;
+      z-index: 100;
+      display: inline-flex;
+      align-items: center;
+      min-height: 48px;
+      padding: 0 1rem;
+      background: var(--cyan);
+      color: var(--void);
+      font-family: var(--font-mono);
+      font-size: 0.9375rem;
+      font-weight: 700;
+      text-decoration: none;
+      border-radius: 4px;
+    }
+
+    .skip-link:focus {
+      top: 1rem;
+      color: var(--void);
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: 72rem;
+      margin: 0 auto;
+      padding: 0 1.25rem;
+    }
+
+    header {
+      border-bottom: 1px solid var(--line);
+    }
+
+    .header-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem 1.5rem;
+      padding: 0.75rem 0;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.625rem;
+      min-height: 48px;
+      padding: 0 0.25rem;
+      color: var(--mist);
+      text-decoration: none;
+      font-family: var(--font-mono);
+      font-size: 1.125rem;
+      font-weight: 700;
+    }
+
+    .brand:hover {
+      color: var(--cyan);
+    }
+
+    .brand svg {
+      flex-shrink: 0;
+      display: block;
+    }
+
+    nav ul {
+      display: flex;
+      flex-wrap: wrap;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      gap: 0.5rem;
+    }
+
+    nav a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 48px;
+      padding: 0 0.625rem;
+      color: var(--drift);
+      text-decoration: none;
+      font-family: var(--font-mono);
+      font-size: 0.9375rem;
+      border-radius: 4px;
+    }
+
+    nav a:hover,
+    nav a[aria-current="page"] {
+      color: var(--cyan);
+    }
+
+    section {
+      padding: 3.25rem 0;
+      border-top: 1px solid var(--line);
+    }
+
+    .hero {
+      border-top: 0;
+      padding: 3.25rem 0 2.75rem;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      color: var(--drift);
+      margin-bottom: 0.875rem;
+    }
+
+    .badge-0ttr {
+      color: var(--coral);
+    }
+
+    .hero h1 {
+      font-size: clamp(1.75rem, 3.8vw, 2.5rem);
+      line-height: 1.18;
+      margin-bottom: 1.125rem;
+      max-width: 52rem;
+    }
+
+    .lede {
+      font-size: 1.0625rem;
+      line-height: 1.65;
+      color: var(--mist);
+      max-width: 48rem;
+      margin-bottom: 1.75rem;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 48px;
+      padding: 0.75rem 1.25rem;
+      font-family: var(--font-mono);
+      font-size: 0.9375rem;
+      font-weight: 700;
+      text-decoration: none;
+      border-radius: 4px;
+      border: 1px solid transparent;
+    }
+
+    .btn-primary {
+      background: var(--cyan);
+      color: var(--void);
+      border-color: var(--cyan);
+    }
+
+    .btn-primary:hover {
+      background: var(--deep-cyan);
+      border-color: var(--deep-cyan);
+      color: var(--void);
+    }
+
+    .btn-secondary {
+      background: transparent;
+      color: var(--cyan);
+      border-color: var(--cyan);
+    }
+
+    .btn-secondary:hover {
+      background: var(--charcoal);
+      border-color: var(--deep-cyan);
+      color: var(--mist);
+    }
+
+    section h2 {
+      font-size: clamp(1.375rem, 2.4vw, 1.75rem);
+      margin-bottom: 0.875rem;
+    }
+
+    .section-lead {
+      color: var(--drift);
+      max-width: 52rem;
+      margin-bottom: 1.75rem;
+    }
+
+    .plan-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1rem;
+    }
+
+    .plan-card {
+      background: var(--charcoal);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.875rem;
+      min-width: 0;
+    }
+
+    .plan-card.featured {
+      border-color: rgba(45, 226, 230, 0.55);
+      background: linear-gradient(180deg, rgba(45, 226, 230, 0.06), transparent 48%), var(--charcoal);
+    }
+
+    .plan-tag {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--cyan);
+    }
+
+    .plan-card h3 {
+      font-size: 1.125rem;
+    }
+
+    .plan-price {
+      font-family: var(--font-mono);
+      font-size: 1.75rem;
+      font-weight: 700;
+      color: var(--mist);
+      line-height: 1.2;
+    }
+
+    .plan-price span {
+      font-size: 0.875rem;
+      font-weight: 400;
+      color: var(--drift);
+    }
+
+    .plan-desc {
+      font-size: 0.9375rem;
+      color: var(--drift);
+    }
+
+    .plan-list {
+      margin: 0;
+      padding-left: 1.125rem;
+      display: grid;
+      gap: 0.45rem;
+      font-size: 0.9375rem;
+      color: var(--mist);
+      flex: 1;
+    }
+
+    .plan-list li::marker {
+      color: var(--cyan);
+    }
+
+    .plan-cta {
+      margin-top: 0.5rem;
+    }
+
+    .plan-cta .btn {
+      width: 100%;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--charcoal);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 44rem;
+      font-size: 0.9375rem;
+    }
+
+    th, td {
+      padding: 0.875rem 1rem;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--line);
+    }
+
+    thead th {
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      font-weight: 700;
+      color: var(--mist);
+      background: var(--surface);
+      white-space: nowrap;
+    }
+
+    tbody th {
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      font-weight: 700;
+      color: var(--mist);
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .col-highlight {
+      background: rgba(45, 226, 230, 0.05);
+    }
+
+    .footnote {
+      margin-top: 1rem;
+      font-size: 0.875rem;
+      color: var(--drift);
+      max-width: 56rem;
+    }
+
+    .split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1.25rem;
+    }
+
+    .panel {
+      background: var(--charcoal);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 1.5rem;
+      display: grid;
+      gap: 0.875rem;
+      align-content: start;
+    }
+
+    .panel h3 {
+      font-size: 1.0625rem;
+    }
+
+    .panel ul {
+      margin: 0;
+      padding-left: 1.125rem;
+      display: grid;
+      gap: 0.625rem;
+      color: var(--mist);
+      font-size: 0.9375rem;
+    }
+
+    .panel li::marker {
+      color: var(--cyan);
+    }
+
+    p code, li code, td code {
+      font-size: 0.875em;
+      background: var(--void);
+      border: 1px solid var(--line);
+      border-radius: 3px;
+      padding: 0.1em 0.35em;
+      color: var(--mist);
+    }
+
+    pre {
+      margin: 0;
+      padding: 1.125rem 1.25rem;
+      background: var(--void);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 0.875rem;
+      line-height: 1.55;
+      color: var(--mist);
+    }
+
+    .faq-list {
+      display: grid;
+      gap: 1rem;
+      max-width: 56rem;
+    }
+
+    .faq-item {
+      background: var(--charcoal);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 1.25rem 1.5rem;
+      display: grid;
+      gap: 0.5rem;
+    }
+
+    .faq-item h3 {
+      font-size: 1rem;
+    }
+
+    .faq-item p {
+      font-size: 0.9375rem;
+      color: var(--drift);
+    }
+
+    .cta-panel {
+      background: var(--charcoal);
+      border: 1px solid rgba(45, 226, 230, 0.35);
+      border-radius: 8px;
+      padding: 1.75rem 1.5rem;
+      display: grid;
+      gap: 1.125rem;
+      max-width: 56rem;
+    }
+
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 2.5rem 0 3.5rem;
+    }
+
+    .footer-inner {
+      display: grid;
+      gap: 0.75rem;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      gap: 0.5rem 1.25rem;
+    }
+
+    .footer-links a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 48px;
+      padding: 0 0.25rem;
+      color: var(--cyan);
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+      font-family: var(--font-mono);
+      font-size: 0.9375rem;
+    }
+
+    .footer-etymology {
+      font-size: 0.9375rem;
+      color: var(--drift);
+    }
+
+    @media (min-width: 44rem) {
+      .wrap {
+        padding: 0 2rem;
+      }
+
+      .plan-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .split-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 64rem) {
+      .plan-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header>
+    <div class="wrap header-inner">
+      <a class="brand" href="https://holt.0ttr.com/">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32" height="32" aria-hidden="true" focusable="false">
+          <rect width="256" height="256" rx="32" fill="#09070E"/>
+          <path d="M 68 200 L 68 112 A 60 68 0 0 1 188 112 L 188 200 Z" fill="none" stroke="#2DE2E6" stroke-width="10" stroke-linecap="round"/>
+          <path d="M 88 200 L 88 125 A 40 50 0 0 1 168 125 L 168 200" fill="none" stroke="#1BA8AB" stroke-width="5" stroke-linecap="round"/>
+          <ellipse cx="128" cy="155" rx="14" ry="20" fill="none" stroke="#2DE2E6" stroke-width="6"/>
+          <circle cx="108" cy="185" r="5" fill="#2DE2E6"/>
+          <circle cx="128" cy="192" r="5" fill="#1BA8AB"/>
+          <circle cx="148" cy="185" r="5" fill="#2DE2E6"/>
+        </svg>
+        <span>Holt</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a href="https://holt.0ttr.com/">Overview</a></li>
+          <li><a href="#plans">Plans</a></li>
+          <li><a href="#quotas">Quotas</a></li>
+          <li><a href="#tco">VPS TCO</a></li>
+          <li><a href="https://holt.0ttr.com/pricing/" aria-current="page">Pricing</a></li>
+          <li><a href="https://holt-cloud.0ttr.com/">Holt Cloud</a></li>
+          <li><a href="https://github.com/0ttr-hq/holt" rel="noopener">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="pricing-heading">
+      <div class="wrap">
+        <p class="eyebrow">Transparent pricing. MIT-licensed OSS or managed SQLite hosting <span class="badge-0ttr">by 0ttr</span>.</p>
+        <h1 id="pricing-heading">Free to self-host forever. $5/month hosted beats running a $5 VPS.</h1>
+        <p class="lede">Holt is one static Go binary backed by one SQLite file. Run it locally at $0/month, or use Holt Cloud for multi-device MCP sync, scoped API keys, and automated off-site backups with zero per-write LLM extraction fees and zero surprise overages.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://holt-cloud.0ttr.com/signup">Create a free Holt Cloud account</a>
+          <a class="btn btn-secondary" href="https://github.com/0ttr-hq/holt" rel="noopener">Self-host OSS on GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="plans" aria-labelledby="plans-heading">
+      <div class="wrap">
+        <h2 id="plans-heading">Holt OSS vs. Holt Cloud plans</h2>
+        <p class="section-lead">Start with the local MIT binary or the hosted Free tier. Upgrade when you want synced memory across devices, higher daily request limits, and more SQLite storage.</p>
+        <div class="plan-grid">
+          <article class="plan-card">
+            <span class="plan-tag">Self-Hosted</span>
+            <h3>Holt OSS</h3>
+            <p class="plan-price">$0 <span>/ month (MIT)</span></p>
+            <p class="plan-desc">Run the static Go binary on your laptop, workstation, or your own Linux server.</p>
+            <ul class="plan-list">
+              <li>Unlimited local agents (self-managed)</li>
+              <li>Disk-bounded SQLite storage and local host requests</li>
+              <li>Built-in MCP stdio server and HTTP API</li>
+              <li>Self-managed HTTPS, sync, and backups</li>
+            </ul>
+            <div class="plan-cta">
+              <a class="btn btn-secondary" href="https://github.com/0ttr-hq/holt" rel="noopener">Get Holt on GitHub</a>
+            </div>
+          </article>
+
+          <article class="plan-card">
+            <span class="plan-tag">Hosted Starter</span>
+            <h3>Holt Cloud Free</h3>
+            <p class="plan-price">$0 <span>/ month</span></p>
+            <p class="plan-desc">Try hosted MCP memory with one agent and zero credit card required.</p>
+            <ul class="plan-list">
+              <li>1 agent (API key)</li>
+              <li>1,000 memories, up to 10 MB storage</li>
+              <li>100 requests per UTC day</li>
+              <li>Isolated SQLite DB and daily off-site snapshots</li>
+            </ul>
+            <div class="plan-cta">
+              <a class="btn btn-secondary" href="https://holt-cloud.0ttr.com/signup">Start Free</a>
+            </div>
+          </article>
+
+          <article class="plan-card featured">
+            <span class="plan-tag">Recommended for Solo Devs</span>
+            <h3>Holt Cloud Pro</h3>
+            <p class="plan-price">$5 <span>/ month</span></p>
+            <p class="plan-desc">Multi-device MCP memory for solo developers across laptop, desktop, and remote hosts.</p>
+            <ul class="plan-list">
+              <li>10 agents (scoped API keys)</li>
+              <li>Unlimited memories, up to 2 GB storage</li>
+              <li>10,000 requests per UTC day</li>
+              <li>Isolated SQLite DB and daily off-site snapshots</li>
+            </ul>
+            <div class="plan-cta">
+              <a class="btn btn-primary" href="https://holt-cloud.0ttr.com/signup">Start Pro ($5/mo)</a>
+            </div>
+          </article>
+
+          <article class="plan-card">
+            <span class="plan-tag">Flat Team Pricing</span>
+            <h3>Holt Cloud Team</h3>
+            <p class="plan-price">$25 <span>/ month flat</span></p>
+            <p class="plan-desc">High-capacity hosted memory for engineering teams with zero per-seat billing.</p>
+            <ul class="plan-list">
+              <li>Unlimited agents (scoped API keys)</li>
+              <li>Unlimited memories, up to 10 GB storage</li>
+              <li>100,000 requests per UTC day</li>
+              <li>Isolated SQLite DB and daily off-site snapshots</li>
+            </ul>
+            <div class="plan-cta">
+              <a class="btn btn-secondary" href="https://holt-cloud.0ttr.com/signup">Start Team ($25/mo)</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quotas" aria-labelledby="quotas-heading">
+      <div class="wrap">
+        <h2 id="quotas-heading">Side-by-side feature and usage-cap table</h2>
+        <p class="section-lead">Every Holt Cloud account gets an isolated per-tenant SQLite database with FTS5 full-text search, vector search, a built-in MCP endpoint over HTTPS, and an HTTP API. Plans are flat monthly rates with zero per-write LLM extraction fees and zero surprise overage bills.</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Holt OSS and Holt Cloud feature and quota table">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Feature or Quota</th>
+                <th scope="col">Holt OSS (Self-Hosted)</th>
+                <th scope="col">Cloud Free ($0/mo)</th>
+                <th scope="col" class="col-highlight">Cloud Pro ($5/mo)</th>
+                <th scope="col">Cloud Team ($25/mo)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Monthly price</th>
+                <td>$0 (MIT)</td>
+                <td>$0/month</td>
+                <td class="col-highlight">$5/month</td>
+                <td>$25/month (flat)</td>
+              </tr>
+              <tr>
+                <th scope="row">Agents (API keys)</th>
+                <td>Unlimited (self-managed)</td>
+                <td>1</td>
+                <td class="col-highlight">10</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr>
+                <th scope="row">Memories</th>
+                <td>Unlimited (disk-bounded)</td>
+                <td>1,000</td>
+                <td class="col-highlight">Unlimited</td>
+                <td>Unlimited</td>
+              </tr>
+              <tr>
+                <th scope="row">Requests / UTC day</th>
+                <td>Unlimited (local host)</td>
+                <td>100</td>
+                <td class="col-highlight">10,000</td>
+                <td>100,000</td>
+              </tr>
+              <tr>
+                <th scope="row">Storage</th>
+                <td>Limited by your disk</td>
+                <td>10 MB</td>
+                <td class="col-highlight">2 GB</td>
+                <td>10 GB</td>
+              </tr>
+              <tr>
+                <th scope="row">Automated off-site backups</th>
+                <td>Self-managed</td>
+                <td>Included (automated daily snapshots)</td>
+                <td class="col-highlight">Included (automated daily snapshots)</td>
+                <td>Included (automated daily snapshots)</td>
+              </tr>
+              <tr>
+                <th scope="row">Multi-device HTTPS MCP sync</th>
+                <td>Self-configured proxy and TLS</td>
+                <td>Included</td>
+                <td class="col-highlight">Included</td>
+                <td>Included</td>
+              </tr>
+              <tr>
+                <th scope="row">Per-write LLM extraction fees</th>
+                <td>$0.00</td>
+                <td>$0.00</td>
+                <td class="col-highlight">$0.00</td>
+                <td>$0.00</td>
+              </tr>
+              <tr>
+                <th scope="row">Data portability</th>
+                <td>Local SQLite file</td>
+                <td>Export SQLite anytime</td>
+                <td class="col-highlight">Export SQLite anytime</td>
+                <td>Export SQLite anytime</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="footnote">Free accounts include up to 1,000 memories inside the 10 MB SQLite storage cap. Pro and Team accounts have unlimited memory counts inside their 2 GB and 10 GB storage caps.</p>
+      </div>
+    </section>
+
+    <section id="tco" aria-labelledby="tco-heading">
+      <div class="wrap">
+        <h2 id="tco-heading">Self-hosted VPS cost baselines and TCO breakdown</h2>
+        <p class="section-lead">Running Holt locally on one laptop is free. Running a dedicated remote VPS so multiple machines share one memory store costs more than $5/month once you turn on automated backups, before counting setup or monthly patching.</p>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Verified VPS cost baselines">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">VPS Provider and Plan (Verified Dec 2026)</th>
+                <th scope="col">Specs</th>
+                <th scope="col">Base Compute</th>
+                <th scope="col">Automated Backups</th>
+                <th scope="col">Monthly Cash Total</th>
+                <th scope="col">Public Price List</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">DigitalOcean Basic Droplet (512 MiB)</th>
+                <td>1 vCPU, 512 MiB RAM, 10 GiB SSD</td>
+                <td>$4.00/mo</td>
+                <td>+$1.20/mo (30% daily)</td>
+                <td><strong>$5.20/mo</strong></td>
+                <td><a href="https://www.digitalocean.com/pricing/droplets" rel="noopener">digitalocean.com</a></td>
+              </tr>
+              <tr>
+                <th scope="row">DigitalOcean Basic Droplet (1 GiB)</th>
+                <td>1 vCPU, 1 GiB RAM, 25 GiB SSD</td>
+                <td>$6.00/mo</td>
+                <td>+$1.80/mo (30% daily)</td>
+                <td><strong>$7.80/mo</strong></td>
+                <td><a href="https://www.digitalocean.com/pricing/droplets" rel="noopener">digitalocean.com</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Vultr Cloud Compute Regular</th>
+                <td>1 vCPU, 1 GB RAM, 25 GB SSD</td>
+                <td>$5.00/mo</td>
+                <td>+$1.00/mo (20% auto)</td>
+                <td><strong>$6.00/mo</strong></td>
+                <td><a href="https://www.vultr.com/pricing/" rel="noopener">vultr.com</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Akamai Cloud (Linode) Nanode 1 GB</th>
+                <td>1 vCPU, 1 GB RAM, 25 GB SSD</td>
+                <td>$5.00/mo</td>
+                <td>+$2.00/mo (up to 14-day)</td>
+                <td><strong>$7.00/mo</strong></td>
+                <td><a href="https://www.akamai.com/cloud/pricing" rel="noopener">akamai.com</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Hetzner Cloud CX23 (EU, incl. IPv4)</th>
+                <td>2 vCPU, 4 GB RAM, 40 GB NVMe</td>
+                <td>EUR 5.99/mo (excl. VAT)</td>
+                <td>+EUR 1.20/mo (20%, 7 daily slots)</td>
+                <td><strong>EUR 7.19/mo</strong> (~$7.80 excl. VAT)</td>
+                <td><a href="https://www.hetzner.com/cloud/" rel="noopener">hetzner.com</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="footnote">Public list prices verified December 2026 before local sales tax, VAT, or domain registration fees.</p>
+
+        <div style="height: 2rem;" aria-hidden="true"></div>
+
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Dedicated VPS vs. Holt Cloud Pro TCO comparison">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">TCO Dimension</th>
+                <th scope="col">Dedicated $5 VPS (Self-Hosted Remote)</th>
+                <th scope="col" class="col-highlight">Holt Cloud Pro ($5/mo)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Compute plus automated backups</th>
+                <td>$5.20 to $7.80/month</td>
+                <td class="col-highlight">Included ($5.00/month total)</td>
+              </tr>
+              <tr>
+                <th scope="row">Domain for HTTPS endpoint</th>
+                <td>~$1.00/month (~$10 to $15/year) if registering a domain</td>
+                <td class="col-highlight">Included (<code>holt-cloud.0ttr.com</code>)</td>
+              </tr>
+              <tr>
+                <th scope="row">Initial setup time</th>
+                <td>45 to 90 minutes (SSH hardening, firewall, systemd unit, Caddy or Nginx TLS, and WAL-safe backup cron)</td>
+                <td class="col-highlight">Under 2 minutes (sign up, copy MCP snippet, or run <code>holt login &amp;&amp; holt sync</code>)</td>
+              </tr>
+              <tr>
+                <th scope="row">Multi-device MCP sync</th>
+                <td>Configure reverse proxy, bearer tokens, TLS renewal, and client endpoints yourself</td>
+                <td class="col-highlight">Built-in HTTPS MCP endpoint and up to 10 scoped API keys</td>
+              </tr>
+              <tr>
+                <th scope="row">Backup consistency</th>
+                <td>Live VM disk snapshots can capture inconsistent SQLite WAL state without <code>sqlite3 .backup</code> or Litestream</td>
+                <td class="col-highlight">Automated daily off-site snapshots included</td>
+              </tr>
+              <tr>
+                <th scope="row">Ongoing monthly maintenance</th>
+                <td>30 to 60 minutes/month (OS security patches, binary upgrades, and backup checks)</td>
+                <td class="col-highlight">0 minutes/month</td>
+              </tr>
+              <tr>
+                <th scope="row">Monthly cash cost</th>
+                <td><strong>$5.20 to $8.80/month</strong></td>
+                <td class="col-highlight"><strong>$5.00/month</strong></td>
+              </tr>
+              <tr>
+                <th scope="row">Effective monthly TCO (with 30 min/mo ops at $50/hr)</th>
+                <td><strong>$30.20 to $33.80/month</strong></td>
+                <td class="col-highlight"><strong>$5.00/month</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="choice-heading">
+      <div class="wrap">
+        <h2 id="choice-heading">When to self-host vs. when to use Holt Cloud</h2>
+        <p class="section-lead">Both options run the same open-source SQLite engine. Pick the model that matches how many machines and agents share your memory store.</p>
+        <div class="split-grid">
+          <div class="panel">
+            <h3>Choose Holt OSS ($0/month)</h3>
+            <ul>
+              <li>Your coding agents run on one workstation and do not need remote multi-device sync.</li>
+              <li>Security policy, compliance rules, or air-gapped networks require local-only storage.</li>
+              <li>You already maintain a Linux server with automated off-site backups and spare disk capacity.</li>
+              <li>You want to fork, embed, or extend the MIT-licensed Go codebase directly.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <h3>Choose Holt Cloud ($0, $5, or $25/month)</h3>
+            <ul>
+              <li>You switch between a laptop, desktop, and remote devbox and want shared memory across Claude Code, Cursor, Windsurf, and Codex CLI.</li>
+              <li>You want automated daily off-site backups, scoped per-agent API keys, and HTTPS MCP sync without maintaining a VPS.</li>
+              <li>Your team needs unlimited agents, 100,000 daily requests, and 10 GB of storage at a flat $25/month rate with no per-seat tax.</li>
+              <li>You want zero lock-in: promote a local store in two commands and export back to SQLite anytime.</li>
+            </ul>
+            <pre tabindex="0" role="region" aria-label="Promote local Holt store to Holt Cloud"><code>holt login
+holt sync</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-heading">
+      <div class="wrap">
+        <h2 id="faq-heading">Pricing FAQ</h2>
+        <div class="faq-list">
+          <article class="faq-item">
+            <h3>Does Holt charge per-write LLM extraction fees?</h3>
+            <p>No. Holt writes directly to SQLite with zero server-side LLM calls on the write or read path. Your monthly bill stays fixed at $0, $5, or $25.</p>
+          </article>
+          <article class="faq-item">
+            <h3>Are there surprise overage charges on Holt Cloud?</h3>
+            <p>No. Holt Cloud plans use flat monthly pricing ($0, $5, or $25/month) with clear caps on agents, memories, daily requests, and storage. There are no metered credits, per-write LLM charges, or automatic overage bills.</p>
+          </article>
+          <article class="faq-item">
+            <h3>Does Holt Cloud Team charge per seat?</h3>
+            <p>No. Holt Cloud Team is a flat $25/month and includes unlimited agents (API keys), unlimited memories up to 10 GB of SQLite storage, and 100,000 requests per UTC day. You do not pay a per-seat tax as your team grows.</p>
+          </article>
+          <article class="faq-item">
+            <h3>Can I move back to self-hosted Holt later?</h3>
+            <p>Yes. Holt is MIT-licensed and stores data in standard SQLite. You can export your Holt Cloud database and run it locally with the open-source <code>holt</code> binary at any time.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="cta-heading">
+      <div class="wrap">
+        <div class="cta-panel">
+          <h2 id="cta-heading">Start in under two minutes</h2>
+          <p>Run the MIT binary locally for $0/month, or create a free Holt Cloud account to sync your first agent over HTTPS with zero credit card required.</p>
+          <div class="actions">
+            <a class="btn btn-primary" href="https://holt-cloud.0ttr.com/signup">Create a free Holt Cloud account</a>
+            <a class="btn btn-secondary" href="https://holt-cloud.0ttr.com/">View Holt Cloud</a>
+            <a class="btn btn-secondary" href="https://github.com/0ttr-hq/holt" rel="noopener">Self-host on GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <p>Holt is built by <a href="https://0ttr.com">0ttr</a> and published under the MIT License.</p>
+      <ul class="footer-links">
+        <li><a href="https://holt.0ttr.com/">Home</a></li>
+        <li><a href="https://holt.0ttr.com/pricing/">Pricing</a></li>
+        <li><a href="https://holt-cloud.0ttr.com/">Holt Cloud</a></li>
+        <li><a href="https://holt-cloud.0ttr.com/signup">Sign up</a></li>
+        <li><a href="https://github.com/0ttr-hq/holt" rel="noopener">GitHub</a></li>
+        <li><a href="https://github.com/0ttr-hq/holt/blob/main/LICENSE" rel="noopener">License</a></li>
+        <li><a href="mailto:hello@0ttr.com">Contact</a></li>
+      </ul>
+      <p class="footer-etymology">A holt is an otter's den: a sheltered place by the water to keep what matters.</p>
+    </div>
+  </footer>
+</body>
+</html>
