@@ -478,6 +478,11 @@ internal/
   vector/cosine.go        Pure-Go cosine similarity
 ```
 
+## Migration Guides
+
+- [Migrate from Mem0 to Holt](docs/migrate-from-mem0.md): export Mem0 JSON, import into a local SQLite database, update MCP config, and optionally promote with `holt sync`.
+- [Migrate Markdown Memory Folders to Holt](docs/migrate-from-markdown.md): import `.md` note folders and YAML frontmatter into SQLite, switch to `holt mcp`, and optionally promote to Holt Cloud.
+
 ## Brand Assets
 
 Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](brand/BRAND_GUIDE.md).
