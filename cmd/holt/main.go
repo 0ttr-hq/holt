@@ -92,6 +92,47 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	return fallback
 }
 
+func envDurationOrDefault(key string, fallback time.Duration) time.Duration {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(val))
+	if err != nil {
+		return fallback
+	}
+	return d
+}
+
+func parseProfileHourlyLimits(raw string) (map[string]int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make(map[string]int, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return nil, fmt.Errorf("empty entry in profile hourly limits %q", raw)
+		}
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid entry %q (expected profile=limit)", entry)
+		}
+		profile := strings.ToLower(strings.TrimSpace(key))
+		if profile == "" {
+			return nil, fmt.Errorf("empty profile name in entry %q", entry)
+		}
+		limit, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || limit < 0 {
+			return nil, fmt.Errorf("invalid limit for profile %q in entry %q (expected non-negative integer)", profile, entry)
+		}
+		out[profile] = limit
+	}
+	return out, nil
+}
+
 func resolveToken(flagToken string, env *envutil.Reader) (string, error) {
 	if tok := strings.TrimSpace(flagToken); tok != "" {
 		return tok, nil
@@ -175,9 +216,14 @@ func runServe(args []string, stderr io.Writer) int {
 	webhookURL := fs.String("webhook-url", env.NonBlank("HOLT_WEBHOOK_URL", "MEMORY_SERVICE_WEBHOOK_URL", ""), "Webhook URL for memory create/update/delete events (empty disables webhooks)")
 	rrfK := fs.Int("rrf-k", envIntOrDefault("HOLT_RRF_K", store.DefaultRRFK), "Reciprocal Rank Fusion smoothing constant k (must be > 0)")
 	recencyHalfLifeDays := fs.Float64("recency-half-life-days", envFloatOrDefault("HOLT_RECENCY_HALF_LIFE_DAYS", store.DefaultRecencyHalfLifeDays), "Temporal recency decay half-life in days (0 disables)")
+	downrankWeight := fs.Float64("downrank-weight", envFloatOrDefault("HOLT_DOWNRANK_WEIGHT", store.DefaultDownrankWeight), "Domain-scoped downrank score multiplier per signal (must be strictly between 0 and 1)")
 	dedupThreshold := fs.Float64("dedup-threshold", envFloatOrDefault("HOLT_DEDUP_THRESHOLD", store.DefaultDedupThreshold), "Cosine similarity threshold for passive deduplication on write (0 disables, range 0..1)")
 	dedupMode := fs.String("dedup-mode", defaultDedupMode, "Passive deduplication mode on write: merge or link")
 	requireProvenance := fs.Bool("require-provenance", envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", false), "Require source_ref and author_profile provenance metadata on writes")
+	writeHourlyLimit := fs.Int("write-hourly-limit", envIntOrDefault("HOLT_WRITE_HOURLY_LIMIT", 0), "Default max POST /memories writes per agent profile per hour (0 disables)")
+	writeProfileHourlyLimits := fs.String("write-profile-hourly-limits", envOrDefault("HOLT_WRITE_PROFILE_HOURLY_LIMITS", ""), "Comma-separated profile=limit hourly write overrides (e.g. planner=100,curator=60)")
+	writeBurstLimit := fs.Int("write-burst-limit", envIntOrDefault("HOLT_WRITE_BURST_LIMIT", 0), "Max POST /memories writes per agent profile per burst window (0 disables)")
+	writeBurstWindow := fs.Duration("write-burst-window", envDurationOrDefault("HOLT_WRITE_BURST_WINDOW", time.Minute), "Sliding window duration for burst write rate limiting (e.g. 1m, 30s)")
 	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
 	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
 
@@ -197,6 +243,10 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "holt serve error: --recency-half-life-days / HOLT_RECENCY_HALF_LIFE_DAYS must be a non-negative number")
 		return 2
 	}
+	if *downrankWeight <= 0 || *downrankWeight >= 1 || math.IsNaN(*downrankWeight) || math.IsInf(*downrankWeight, 0) {
+		fmt.Fprintln(stderr, "holt serve error: --downrank-weight / HOLT_DOWNRANK_WEIGHT must be a finite number strictly between 0 and 1")
+		return 2
+	}
 	if *dedupThreshold < 0 || *dedupThreshold > 1 || math.IsNaN(*dedupThreshold) || math.IsInf(*dedupThreshold, 0) {
 		fmt.Fprintln(stderr, "holt serve error: --dedup-threshold / HOLT_DEDUP_THRESHOLD must be a finite number between 0 and 1")
 		return 2
@@ -204,6 +254,23 @@ func runServe(args []string, stderr io.Writer) int {
 	normalizedDedupMode := strings.ToLower(strings.TrimSpace(*dedupMode))
 	if normalizedDedupMode != store.DedupModeMerge && normalizedDedupMode != store.DedupModeLink {
 		fmt.Fprintln(stderr, "holt serve error: --dedup-mode / HOLT_DEDUP_MODE must be 'merge' or 'link'")
+		return 2
+	}
+	if *writeHourlyLimit < 0 {
+		fmt.Fprintln(stderr, "holt serve error: --write-hourly-limit / HOLT_WRITE_HOURLY_LIMIT must be a non-negative integer")
+		return 2
+	}
+	if *writeBurstLimit < 0 {
+		fmt.Fprintln(stderr, "holt serve error: --write-burst-limit / HOLT_WRITE_BURST_LIMIT must be a non-negative integer")
+		return 2
+	}
+	if *writeBurstWindow <= 0 {
+		fmt.Fprintln(stderr, "holt serve error: --write-burst-window / HOLT_WRITE_BURST_WINDOW must be a positive duration")
+		return 2
+	}
+	profileHourlyLimits, err := parseProfileHourlyLimits(*writeProfileHourlyLimits)
+	if err != nil {
+		fmt.Fprintf(stderr, "holt serve error: --write-profile-hourly-limits / HOLT_WRITE_PROFILE_HOURLY_LIMITS: %v\n", err)
 		return 2
 	}
 
@@ -227,6 +294,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	st.SetRRFK(*rrfK)
 	st.SetRecencyHalfLifeDays(*recencyHalfLifeDays)
+	st.SetDownrankWeight(*downrankWeight)
 	st.SetDedupThreshold(*dedupThreshold)
 	st.SetDedupMode(normalizedDedupMode)
 	st.SetRequireProvenance(*requireProvenance)
@@ -241,6 +309,12 @@ func runServe(args []string, stderr io.Writer) int {
 	handler := api.NewServer(st, token, logger,
 		api.WithWebhookURL(*webhookURL),
 		api.WithTelemetry(telRec.RecordBestEffort),
+		api.WithWriteRateLimit(api.WriteRateLimitConfig{
+			HourlyLimit:         *writeHourlyLimit,
+			ProfileHourlyLimits: profileHourlyLimits,
+			BurstLimit:          *writeBurstLimit,
+			BurstWindow:         *writeBurstWindow,
+		}),
 	)
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	httpServer := &http.Server{
@@ -264,9 +338,14 @@ func runServe(args []string, stderr io.Writer) int {
 			"webhook", strings.TrimSpace(*webhookURL) != "",
 			"rrf_k", *rrfK,
 			"recency_half_life_days", *recencyHalfLifeDays,
+			"downrank_weight", *downrankWeight,
 			"dedup_threshold", *dedupThreshold,
 			"dedup_mode", normalizedDedupMode,
 			"require_provenance", *requireProvenance,
+			"write_hourly_limit", *writeHourlyLimit,
+			"write_burst_limit", *writeBurstLimit,
+			"write_burst_window", writeBurstWindow.String(),
+			"write_profile_hourly_limits", len(profileHourlyLimits),
 			"telemetry", telRec.Enabled(),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -319,7 +398,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	baseURL := fs.String("url", envCfg.BaseURL, "Holt HTTP service URL")
 	token := fs.String("token", envCfg.Token, "Bearer auth token")
 	tokenFile := fs.String("token-file", envCfg.TokenFile, "Path to file containing bearer auth token")
-	allowWrite := fs.Bool("allow-write", envCfg.AllowWrite, "Enable memory_add write tool")
+	allowWrite := fs.Bool("allow-write", envCfg.AllowWrite, "Enable memory_add and memory_downrank write tools")
 	harness := fs.String("harness", envCfg.Harness, "Caller name sent in X-Holt-Caller and source_harness")
 	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
 	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")

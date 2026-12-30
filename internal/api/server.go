@@ -30,7 +30,16 @@ type serverConfig struct {
 	webhookURL      string
 	webhookClient   *http.Client
 	telemetryFn     func(event string)
+	writeRateLimit  WriteRateLimitConfig
 	throttleStatsFn func() ThrottleMetrics
+}
+
+// WithWriteRateLimit configures per-profile sliding-window hourly write quotas
+// and burst rate limiting for POST /memories.
+func WithWriteRateLimit(cfg WriteRateLimitConfig) Option {
+	return func(c *serverConfig) {
+		c.writeRateLimit = cfg
+	}
 }
 
 // WithWebhookURL configures an HTTP endpoint that receives POSTed JSON events
@@ -65,6 +74,7 @@ type Server struct {
 	logger          *slog.Logger
 	webhooks        *webhookDispatcher
 	telemetryFn     func(event string)
+	limiter         *WriteLimiter
 	latency         *latencyTracker
 	throttles       *throttleTracker
 	throttleStatsFn func() ThrottleMetrics
@@ -88,10 +98,16 @@ func NewServer(st *store.Store, authToken string, logger *slog.Logger, opts ...O
 		logger:          logger,
 		webhooks:        newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
 		telemetryFn:     cfg.telemetryFn,
+		limiter:         NewWriteLimiter(cfg.writeRateLimit),
 		latency:         newLatencyTracker(defaultLatencyBufferCapacity),
 		throttles:       newThrottleTracker(),
 		throttleStatsFn: cfg.throttleStatsFn,
 	}
+}
+
+// ThrottleStats returns a snapshot of in-memory POST /memories throttle counters.
+func (s *Server) ThrottleStats() ThrottleStats {
+	return s.limiter.Stats()
 }
 
 func (s *Server) recordTelemetry(event string) {
@@ -249,6 +265,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.handleSupersedeMemory(w, r, memID)
+			return
+		}
+		if strings.HasSuffix(rest, "/downrank") {
+			memID := strings.TrimSuffix(rest, "/downrank")
+			if memID == "" || strings.Contains(memID, "/") {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+				return
+			}
+			switch r.Method {
+			case http.MethodPost:
+				s.handleDownrankMemory(w, r, memID)
+			case http.MethodDelete:
+				s.handleClearDownrank(w, r, memID)
+			case http.MethodGet:
+				s.handleListDownranks(w, r, memID)
+			default:
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			}
 			return
 		}
 		memID := rest
@@ -444,6 +478,32 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.limiter.Enabled() {
+		profile := ExtractAgentProfile(req.Tags, req.AuthorProfile, r)
+		if rl := s.limiter.Allow(profile); !rl.Allowed {
+			retryAfterStr := strconv.Itoa(rl.RetryAfterSeconds)
+			w.Header().Set("Retry-After", retryAfterStr)
+			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rl.Limit))
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(rl.ResetUnix, 10))
+			s.logger.Warn("memory write rate limit exceeded",
+				"profile", rl.Profile,
+				"reason", rl.Reason,
+				"limit", rl.Limit,
+				"retry_after_seconds", rl.RetryAfterSeconds,
+			)
+			s.RecordThrottledWrite(rl.Profile, rl.Reason)
+			s.recordTelemetry(telemetry.EventAPIMemoryThrottled)
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":               "write rate limit exceeded",
+				"reason":              rl.Reason,
+				"profile":             rl.Profile,
+				"retry_after_seconds": rl.RetryAfterSeconds,
+			})
+			return
+		}
+	}
+
 	res, created, err := s.store.UpsertMemory(r.Context(), store.UpsertInput{
 		ID:             req.ID,
 		Bucket:         req.Bucket,
@@ -558,6 +618,18 @@ func parseNonNegativeFloatQueryParam(raw string) (*float64, error) {
 	return &f, nil
 }
 
+func parseDownrankWeightQueryParam(raw string) (*float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	f, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || f <= 0 || f >= 1 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, errors.New("must be a finite number strictly between 0 and 1")
+	}
+	return &f, nil
+}
+
 func parseBoolQueryParam(raw string) bool {
 	return isTruthyFlag(raw)
 }
@@ -592,6 +664,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recency_half_life_days must be a non-negative number"})
 		return
 	}
+	downrankWeight, err := parseDownrankWeightQueryParam(q.Get("downrank_weight"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "downrank_weight must be a finite number strictly between 0 and 1"})
+		return
+	}
 
 	start := time.Now()
 	res, err := s.store.Search(r.Context(), store.SearchParams{
@@ -607,6 +684,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		NoTrack:             isNoTrack(r),
 		RRFK:                rrfK,
 		RecencyHalfLifeDays: halfLifeDays,
+		Domain:              q.Get("domain"),
+		DownrankWeight:      downrankWeight,
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -640,6 +719,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recency_half_life_days must be a non-negative number"})
 		return
 	}
+	downrankWeight, err := parseDownrankWeightQueryParam(q.Get("downrank_weight"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "downrank_weight must be a finite number strictly between 0 and 1"})
+		return
+	}
 
 	start := time.Now()
 	res, err := s.store.Index(r.Context(), store.IndexParams{
@@ -655,6 +739,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Offset:              offset,
 		RRFK:                rrfK,
 		RecencyHalfLifeDays: halfLifeDays,
+		Domain:              q.Get("domain"),
+		DownrankWeight:      downrankWeight,
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -664,6 +750,59 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	s.latency.Record(elapsed)
 	s.recordTelemetry(telemetry.EventAPIMemoryIndex)
 	writeJSON(w, http.StatusOK, res)
+}
+
+type downrankRequest struct {
+	Domain string   `json:"domain"`
+	Weight *float64 `json:"weight"`
+	Reason string   `json:"reason"`
+}
+
+func (s *Server) handleDownrankMemory(w http.ResponseWriter, r *http.Request, id string) {
+	var req downrankRequest
+	if !s.decodeJSONObject(w, r, &req) {
+		return
+	}
+	rec, err := s.store.DownrankMemory(r.Context(), store.DownrankInput{
+		MemoryID: id,
+		Domain:   req.Domain,
+		Weight:   req.Weight,
+		Reason:   req.Reason,
+		Caller:   strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleClearDownrank(w http.ResponseWriter, r *http.Request, id string) {
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	deleted, err := s.store.ClearDownrank(r.Context(), id, domain)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":   deleted,
+		"memory_id": id,
+		"domain":    domain,
+	})
+}
+
+func (s *Server) handleListDownranks(w http.ResponseWriter, r *http.Request, id string) {
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	records, err := s.store.ListDownranks(r.Context(), id, domain)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory_id": id,
+		"count":     len(records),
+		"downranks": records,
+	})
 }
 
 func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request, id string) {
@@ -732,6 +871,11 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 	})
 }
 
+type analyticsAPIResponse struct {
+	store.AnalyticsResponse
+	WriteThrottles ThrottleStats `json:"write_throttles"`
+}
+
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, err := parseIntQueryParam(q.Get("limit"), 20)
@@ -751,7 +895,10 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordTelemetry(telemetry.EventAPIAnalytics)
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, analyticsAPIResponse{
+		AnalyticsResponse: res,
+		WriteThrottles:    s.ThrottleStats(),
+	})
 }
 
 func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {

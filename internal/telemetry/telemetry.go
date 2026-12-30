@@ -29,35 +29,37 @@ const (
 	EnvDoNotTrack = "DO_NOT_TRACK"
 
 	// Allowlisted coarse event names.
-	EventCmdServe        = "cmd.serve"
-	EventCmdMCP          = "cmd.mcp"
-	EventCmdDistill      = "cmd.distill"
-	EventCmdFeedback     = "cmd.feedback"
-	EventAPIMemoryCreate = "api.memory_create"
-	EventAPIMemoryUpdate = "api.memory_update"
-	EventAPIMemoryDelete = "api.memory_delete"
-	EventAPIMemorySearch = "api.memory_search"
-	EventAPIMemoryIndex  = "api.memory_index"
-	EventAPIMemoryBatch  = "api.memory_batch"
-	EventAPIAnalytics    = "api.analytics"
-	EventAPISyncSnapshot = "api.sync_snapshot"
-	EventMCPToolCall     = "mcp.tool_call"
+	EventCmdServe           = "cmd.serve"
+	EventCmdMCP             = "cmd.mcp"
+	EventCmdDistill         = "cmd.distill"
+	EventCmdFeedback        = "cmd.feedback"
+	EventAPIMemoryCreate    = "api.memory_create"
+	EventAPIMemoryUpdate    = "api.memory_update"
+	EventAPIMemoryDelete    = "api.memory_delete"
+	EventAPIMemorySearch    = "api.memory_search"
+	EventAPIMemoryIndex     = "api.memory_index"
+	EventAPIMemoryBatch     = "api.memory_batch"
+	EventAPIMemoryThrottled = "api.memory_throttled"
+	EventAPIAnalytics       = "api.analytics"
+	EventAPISyncSnapshot    = "api.sync_snapshot"
+	EventMCPToolCall        = "mcp.tool_call"
 )
 
 var allowedEvents = map[string]struct{}{
-	EventCmdServe:        {},
-	EventCmdMCP:          {},
-	EventCmdDistill:      {},
-	EventCmdFeedback:     {},
-	EventAPIMemoryCreate: {},
-	EventAPIMemoryUpdate: {},
-	EventAPIMemoryDelete: {},
-	EventAPIMemorySearch: {},
-	EventAPIMemoryIndex:  {},
-	EventAPIMemoryBatch:  {},
-	EventAPIAnalytics:    {},
-	EventAPISyncSnapshot: {},
-	EventMCPToolCall:     {},
+	EventCmdServe:           {},
+	EventCmdMCP:             {},
+	EventCmdDistill:         {},
+	EventCmdFeedback:        {},
+	EventAPIMemoryCreate:    {},
+	EventAPIMemoryUpdate:    {},
+	EventAPIMemoryDelete:    {},
+	EventAPIMemorySearch:    {},
+	EventAPIMemoryIndex:     {},
+	EventAPIMemoryBatch:     {},
+	EventAPIMemoryThrottled: {},
+	EventAPIAnalytics:       {},
+	EventAPISyncSnapshot:    {},
+	EventMCPToolCall:        {},
 }
 
 // AllowedEvents returns a sorted copy of all allowlisted telemetry event names.

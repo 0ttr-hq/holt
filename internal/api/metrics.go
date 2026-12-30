@@ -146,7 +146,7 @@ func (tt *throttleTracker) Record(profile, reason string) {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "hourly_quota", "hourly":
 		tt.hourly++
-	case "burst_rate", "burst":
+	case "burst_rate", "burst_limit", "burst":
 		tt.burst++
 	}
 	tt.byProfile[prof]++

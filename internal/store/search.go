@@ -154,6 +154,8 @@ type SearchParams struct {
 	NoTrack             bool
 	RRFK                int
 	RecencyHalfLifeDays *float64
+	Domain              string
+	DownrankWeight      *float64
 }
 
 // SearchResult is a single scored memory returned by GET /memories/search.
@@ -205,6 +207,8 @@ type IndexParams struct {
 	Offset              int
 	RRFK                int
 	RecencyHalfLifeDays *float64
+	Domain              string
+	DownrankWeight      *float64
 }
 
 // IndexItem is a lightweight memory summary returned by GET /memories/index.
@@ -401,6 +405,19 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if err := validateRankParams(p.RRFK, p.RecencyHalfLifeDays); err != nil {
 		return SearchResponse{}, err
 	}
+	effectiveDomain := ""
+	if strings.TrimSpace(p.Domain) != "" {
+		normalizedDomain, err := normalizeDomainTag(p.Domain)
+		if err != nil {
+			return SearchResponse{}, err
+		}
+		effectiveDomain = normalizedDomain
+	}
+	if p.DownrankWeight != nil {
+		if err := validateDownrankWeight(*p.DownrankWeight); err != nil {
+			return SearchResponse{}, err
+		}
+	}
 	scope := strings.TrimSpace(p.Scope)
 	limit := p.Limit
 	if limit < 1 {
@@ -504,6 +521,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			includeArchived: p.IncludeArchived,
 		},
 		"", ftsLimit, 0, limit, p.RRFK, p.RecencyHalfLifeDays,
+		effectiveDomain, p.DownrankWeight,
 	)
 	if err != nil {
 		return SearchResponse{}, err
@@ -576,8 +594,26 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if err := validateRankParams(p.RRFK, p.RecencyHalfLifeDays); err != nil {
 		return IndexResponse{}, err
 	}
+	effectiveDomain := ""
+	if strings.TrimSpace(p.Domain) != "" {
+		normalizedDomain, err := normalizeDomainTag(p.Domain)
+		if err != nil {
+			return IndexResponse{}, err
+		}
+		effectiveDomain = normalizedDomain
+	}
+	if p.DownrankWeight != nil {
+		if err := validateDownrankWeight(*p.DownrankWeight); err != nil {
+			return IndexResponse{}, err
+		}
+	}
 	scope := strings.TrimSpace(p.Scope)
 	tag := strings.TrimSpace(p.Tag)
+	if effectiveDomain == "" && strings.HasPrefix(tag, domainTagPrefix) {
+		if norm, err := normalizeDomainTag(tag); err == nil {
+			effectiveDomain = norm
+		}
+	}
 	limit := p.Limit
 	if limit < 1 {
 		limit = 1
@@ -683,6 +719,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			includeArchived: p.IncludeArchived,
 		},
 		tag, ftsLimit, offset, limit, p.RRFK, p.RecencyHalfLifeDays,
+		effectiveDomain, p.DownrankWeight,
 	)
 	if err != nil {
 		return IndexResponse{}, err
@@ -790,6 +827,8 @@ func (s *Store) rankMemories(
 	tag string,
 	ftsLimit, offset, limit, rrfKOverride int,
 	recencyOverride *float64,
+	effectiveDomain string,
+	downrankWeightOverride *float64,
 ) (string, int, []scoredMemory, error) {
 	var queryVec []float64
 	if s.embedder != nil {
@@ -827,6 +866,18 @@ func (s *Store) rankMemories(
 		rrfK = DefaultRRFK
 	}
 	storeHalfLife := s.recencyHalfLifeDays
+	storeDownrankWeight := s.downrankWeight
+	if validateDownrankWeight(storeDownrankWeight) != nil {
+		storeDownrankWeight = DefaultDownrankWeight
+	}
+	var domainDownranks map[string]downrankEntry
+	if effectiveDomain != "" {
+		var err error
+		domainDownranks, err = s.loadDownranksForDomainLocked(ctx, effectiveDomain)
+		if err != nil {
+			return "", 0, nil, err
+		}
+	}
 	nowTime := s.now().UTC()
 	now := nowTime.Format(time.RFC3339)
 	flt.now = now
@@ -1047,6 +1098,18 @@ func (s *Store) rankMemories(
 				combined = applyRecencyWeight(rrfScore, ageDays, effectiveHalfLife) * boost
 			} else {
 				combined = rrfScore * boost
+			}
+		}
+
+		if effectiveDomain != "" {
+			if rec, ok := domainDownranks[id]; ok && rec.count > 0 {
+				w := storeDownrankWeight
+				if downrankWeightOverride != nil {
+					w = *downrankWeightOverride
+				} else if rec.weight != nil {
+					w = *rec.weight
+				}
+				combined *= math.Pow(w, float64(rec.count))
 			}
 		}
 
