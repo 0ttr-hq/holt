@@ -26,9 +26,18 @@ const MaxBodyBytes int64 = 2 * 1024 * 1024
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	webhookURL    string
-	webhookClient *http.Client
-	telemetryFn   func(event string)
+	webhookURL     string
+	webhookClient  *http.Client
+	telemetryFn    func(event string)
+	writeRateLimit WriteRateLimitConfig
+}
+
+// WithWriteRateLimit configures per-profile sliding-window hourly write quotas
+// and burst rate limiting for POST /memories.
+func WithWriteRateLimit(cfg WriteRateLimitConfig) Option {
+	return func(c *serverConfig) {
+		c.writeRateLimit = cfg
+	}
 }
 
 // WithWebhookURL configures an HTTP endpoint that receives POSTed JSON events
@@ -63,6 +72,7 @@ type Server struct {
 	logger      *slog.Logger
 	webhooks    *webhookDispatcher
 	telemetryFn func(event string)
+	limiter     *WriteLimiter
 }
 
 // NewServer creates a new HTTP API handler backed by st and authToken.
@@ -83,7 +93,13 @@ func NewServer(st *store.Store, authToken string, logger *slog.Logger, opts ...O
 		logger:      logger,
 		webhooks:    newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
 		telemetryFn: cfg.telemetryFn,
+		limiter:     NewWriteLimiter(cfg.writeRateLimit),
 	}
+}
+
+// ThrottleStats returns a snapshot of in-memory POST /memories throttle counters.
+func (s *Server) ThrottleStats() ThrottleStats {
+	return s.limiter.Stats()
 }
 
 func (s *Server) recordTelemetry(event string) {
@@ -425,6 +441,31 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.limiter.Enabled() {
+		profile := ExtractAgentProfile(req.Tags, req.AuthorProfile, r)
+		if rl := s.limiter.Allow(profile); !rl.Allowed {
+			retryAfterStr := strconv.Itoa(rl.RetryAfterSeconds)
+			w.Header().Set("Retry-After", retryAfterStr)
+			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rl.Limit))
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(rl.ResetUnix, 10))
+			s.logger.Warn("memory write rate limit exceeded",
+				"profile", rl.Profile,
+				"reason", rl.Reason,
+				"limit", rl.Limit,
+				"retry_after_seconds", rl.RetryAfterSeconds,
+			)
+			s.recordTelemetry(telemetry.EventAPIMemoryThrottled)
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":               "write rate limit exceeded",
+				"reason":              rl.Reason,
+				"profile":             rl.Profile,
+				"retry_after_seconds": rl.RetryAfterSeconds,
+			})
+			return
+		}
+	}
+
 	res, created, err := s.store.UpsertMemory(r.Context(), store.UpsertInput{
 		ID:             req.ID,
 		Bucket:         req.Bucket,
@@ -707,6 +748,11 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 	})
 }
 
+type analyticsAPIResponse struct {
+	store.AnalyticsResponse
+	WriteThrottles ThrottleStats `json:"write_throttles"`
+}
+
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, err := parseIntQueryParam(q.Get("limit"), 20)
@@ -726,7 +772,10 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordTelemetry(telemetry.EventAPIAnalytics)
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, analyticsAPIResponse{
+		AnalyticsResponse: res,
+		WriteThrottles:    s.ThrottleStats(),
+	})
 }
 
 func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {

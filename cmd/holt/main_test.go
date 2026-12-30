@@ -868,3 +868,80 @@ func TestFeedbackSubcommandCLI(t *testing.T) {
 		}
 	})
 }
+
+func TestServeWriteRateLimitFlagsAndEnv(t *testing.T) {
+	t.Run("rejects invalid rate limit flags with exit code 2", func(t *testing.T) {
+		cases := [][]string{
+			{"serve", "--write-hourly-limit", "-1"},
+			{"serve", "--write-burst-limit", "-5"},
+			{"serve", "--write-burst-window", "0s"},
+			{"serve", "--write-burst-window", "-10s"},
+			{"serve", "--write-profile-hourly-limits", "alpha"},
+			{"serve", "--write-profile-hourly-limits", "=10"},
+			{"serve", "--write-profile-hourly-limits", "alpha=-1"},
+			{"serve", "--write-profile-hourly-limits", "alpha=abc"},
+			{"serve", "--write-profile-hourly-limits", "alpha=10,"},
+			{"serve", "--write-profile-hourly-limits", "alpha=10,,beta=20"},
+		}
+		for _, args := range cases {
+			var stdout, stderr bytes.Buffer
+			code := run(args, strings.NewReader(""), &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("run(%v) exit=%d want 2; stderr=%s", args, code, stderr.String())
+			}
+			if stderr.Len() == 0 {
+				t.Fatalf("run(%v) expected error message on stderr", args)
+			}
+		}
+	})
+
+	t.Run("rejects invalid rate limit env vars with exit code 2", func(t *testing.T) {
+		envCases := []struct {
+			key string
+			val string
+		}{
+			{"HOLT_WRITE_HOURLY_LIMIT", "-2"},
+			{"HOLT_WRITE_BURST_LIMIT", "-3"},
+			{"HOLT_WRITE_BURST_WINDOW", "0s"},
+			{"HOLT_WRITE_PROFILE_HOURLY_LIMITS", "broken"},
+		}
+		for _, tc := range envCases {
+			t.Run(tc.key, func(t *testing.T) {
+				t.Setenv(tc.key, tc.val)
+				var stdout, stderr bytes.Buffer
+				code := run([]string{"serve", "--db", ""}, strings.NewReader(""), &stdout, &stderr)
+				if code != 2 {
+					t.Fatalf("%s=%s exit=%d want 2; stderr=%s", tc.key, tc.val, code, stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("accepts valid rate limit flags and env vars", func(t *testing.T) {
+		t.Setenv("HOLT_WRITE_HOURLY_LIMIT", "120")
+		t.Setenv("HOLT_WRITE_PROFILE_HOURLY_LIMITS", "Planner=100, curator=60, vip=0")
+		t.Setenv("HOLT_WRITE_BURST_LIMIT", "15")
+		t.Setenv("HOLT_WRITE_BURST_WINDOW", "30s")
+
+		var stdout, stderr bytes.Buffer
+		// --db "" triggers exit 1 at store.Open after all flags pass validation.
+		code := run([]string{"serve", "--db", ""}, strings.NewReader(""), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 after valid flags/env, got %d; stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("parseProfileHourlyLimits normalizes and handles edge cases", func(t *testing.T) {
+		empty, err := parseProfileHourlyLimits("   ")
+		if err != nil || empty != nil {
+			t.Fatalf("expected nil,nil for blank input, got %v %v", empty, err)
+		}
+		parsed, err := parseProfileHourlyLimits(" Planner = 100 , CURATOR=60, vip=0 ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if parsed["planner"] != 100 || parsed["curator"] != 60 || parsed["vip"] != 0 || len(parsed) != 3 {
+			t.Fatalf("unexpected parsed map: %+v", parsed)
+		}
+	})
+}

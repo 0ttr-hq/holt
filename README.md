@@ -95,6 +95,10 @@ CLI flags override environment variables:
 | `--dedup-threshold` | `HOLT_DEDUP_THRESHOLD` | `0.92` *(`0` disables)* |
 | `--dedup-mode` | `HOLT_DEDUP_MODE` | `merge` *(`merge` or `link`)* |
 | `--require-provenance` | `HOLT_REQUIRE_PROVENANCE` | `false` *(`1` or `true` enables)* |
+| `--write-hourly-limit` | `HOLT_WRITE_HOURLY_LIMIT` | `0` *(disabled; default max `POST /memories` writes per agent profile per hour)* |
+| `--write-profile-hourly-limits` | `HOLT_WRITE_PROFILE_HOURLY_LIMITS` | *(unset; comma-separated `profile=limit` overrides, e.g. `planner=100,curator=60`; `0` disables for that profile)* |
+| `--write-burst-limit` | `HOLT_WRITE_BURST_LIMIT` | `0` *(disabled; max `POST /memories` writes per agent profile per burst window)* |
+| `--write-burst-window` | `HOLT_WRITE_BURST_WINDOW` | `1m` *(sliding window duration for burst rate limiting)* |
 | `--telemetry` | `HOLT_TELEMETRY` | `false` *(opt-in, local-only; overridden by `DO_NOT_TRACK=1`)* |
 | `--telemetry-file` | `HOLT_TELEMETRY_FILE` | `~/.holt/telemetry.json` |
 
