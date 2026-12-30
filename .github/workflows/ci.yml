@@ -37,6 +37,9 @@ jobs:
       - name: Run Go tests
         run: CGO_ENABLED=0 go test -v ./...
 
+      - name: Run search quality benchmark (MRR and Recall@5)
+        run: CGO_ENABLED=0 go run ./cmd/holt-eval
+
       - name: Build static binary
         run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
 

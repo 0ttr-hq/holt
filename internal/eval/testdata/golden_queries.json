@@ -1,0 +1,685 @@
+{
+  "name": "holt-golden-queries-v1",
+  "version": "1.0.0",
+  "description": "Anonymized engineering, ops, and studio memory retrieval benchmark measuring MRR and Recall@5 across FTS5-only and hybrid RRF search.",
+  "thresholds": {
+    "fts5_only": {
+      "min_mrr": 0.75,
+      "min_recall_at_5": 0.80
+    },
+    "hybrid": {
+      "min_mrr": 0.85,
+      "min_recall_at_5": 0.90
+    }
+  },
+  "memories": [
+    {
+      "id": "mem-01",
+      "bucket": "team",
+      "scope": "infra",
+      "title": "Node-alpha systemd unit restart policy and socket ownership",
+      "content": "Always manage long-running daemons on node-alpha via systemd units under /etc/systemd/system rather than tmux or nohup. Set Restart=on-failure with RestartSec=5 and LimitNOFILE=65536 so proxy-gw sockets recover cleanly after kernel updates.",
+      "tags": ["infra", "systemd", "node-alpha", "proxy-gw"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-02",
+      "bucket": "team",
+      "scope": "infra",
+      "title": "Docker compose network isolation on worker-gpu host",
+      "content": "Bind internal Docker container ports on worker-gpu exclusively to the loopback interface using 127.0.0.1:PORT:PORT syntax. Never expose raw service ports on 0.0.0.0 because Docker bypasses host ufw firewall rules when rewriting iptables.",
+      "tags": ["infra", "docker", "firewall", "worker-gpu"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-03",
+      "bucket": "team",
+      "scope": "infra",
+      "title": "Kernel rollback procedure via GRUB saved default",
+      "content": "Before applying major kernel upgrades on node-alpha or node-beta, verify GRUB_DEFAULT=saved is active in /etc/default/grub and retain at least two previous initramfs images in /boot so an emergency boot menu revert takes under two minutes.",
+      "tags": ["infra", "kernel", "grub", "rollback"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-04",
+      "bucket": "team",
+      "scope": "infra",
+      "title": "TLS certificate renewal hook for proxy-gw reverse proxy",
+      "content": "proxy-gw terminates TLS using automated ACME renewals with a post-hook that runs proxy-gw reload instead of a full restart. Zero-downtime reloads preserve active WebSocket connections and SSE streams.",
+      "tags": ["infra", "tls", "proxy-gw", "acme"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-05",
+      "bucket": "team",
+      "scope": "deploy",
+      "title": "Production deployment freeze window and canary gate",
+      "content": "Do not deploy production releases to atlas-api on Friday afternoons after 16:00 UTC. Every release must pass a 15-minute canary bake at 10% traffic with error rate below 0.2% before promoting to 100%.",
+      "tags": ["deploy", "canary", "atlas-api", "release"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-06",
+      "bucket": "team",
+      "scope": "deploy",
+      "title": "Docker image digest pinning in production manifests",
+      "content": "Production deployment manifests for payment-gw and atlas-api must reference immutable sha256 image digests instead of mutable tags like latest or main. CI verifies digest pinning before allowing a rollout.",
+      "tags": ["deploy", "docker", "payment-gw", "ci"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-07",
+      "bucket": "team",
+      "scope": "deploy",
+      "title": "Automated database migration gate before container rollout",
+      "content": "Run schema migrations as a separate pre-deploy job using expand-and-contract DDL so old and new containers can coexist during rolling updates. Destructive column drops require a follow-up deploy after 24 hours.",
+      "tags": ["deploy", "migrations", "database", "zero-downtime"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-08",
+      "bucket": "personal",
+      "scope": "deploy",
+      "title": "Local staging deploy shortcut flags for ci-runner",
+      "content": "When triggering a manual staging deploy from the workstation CLI, pass --skip-asset-rebuild --target=staging-west to bypass redundant webpack bundling and cut turnaround time from 9 minutes to 90 seconds.",
+      "tags": ["deploy", "staging", "cli", "ci-runner"],
+      "source_harness": "cli"
+    },
+    {
+      "id": "mem-09",
+      "bucket": "team",
+      "scope": "gpu-routing",
+      "title": "VRAM reservation and batch concurrency on worker-gpu",
+      "content": "Keep 4 GB of VRAM headroom on worker-gpu when co-hosting the local embedding model alongside an 8B quantized chat model. Cap OLLAMA_NUM_PARALLEL=2 and OLLAMA_MAX_LOADED_MODELS=2 to prevent CUDA out-of-memory kills.",
+      "tags": ["gpu", "ollama", "vram", "worker-gpu"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-10",
+      "bucket": "team",
+      "scope": "gpu-routing",
+      "title": "Model tier routing policy for coding vs triage tasks",
+      "content": "Route lightweight classification, commit summarization, and log triage requests to the fast small model tier. Reserve the frontier reasoning model tier for multi-file refactors, architecture reviews, and failing root-cause analysis.",
+      "tags": ["gpu-routing", "models", "latency", "triage"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-11",
+      "bucket": "team",
+      "scope": "gpu-routing",
+      "title": "Fallback routing when local Ollama endpoint times out",
+      "content": "If the local embedding endpoint on worker-gpu exceeds OLLAMA_EMBED_TIMEOUT=5s or returns HTTP 503, degrade gracefully to BM25 lexical ranking instead of blocking memory writes or dropping incoming agent requests.",
+      "tags": ["gpu-routing", "ollama", "fallback", "timeout"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-12",
+      "bucket": "personal",
+      "scope": "gpu-routing",
+      "title": "Preferred local code-completion model parameters",
+      "content": "For local FIM code completion in the editor, set temperature=0.1, num_ctx=8192, and stop tokens for triple backticks so completions stay concise and avoid trailing commentary.",
+      "tags": ["gpu-routing", "editor", "fim", "parameters"],
+      "source_harness": "cli"
+    },
+    {
+      "id": "mem-13",
+      "bucket": "team",
+      "scope": "billing",
+      "title": "Monthly LLM API spend cap and daily quota alerts",
+      "content": "The studio-ops team enforces a hard monthly LLM API budget cap of $400 across all automation workers. Automated quota alerts trigger at 60%, 80%, and 95% utilization and pause non-critical nightly batch jobs at 90%.",
+      "tags": ["billing", "quota", "budget", "studio-ops"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-14",
+      "bucket": "team",
+      "scope": "billing",
+      "title": "Prompt caching rules for high-frequency agent loops",
+      "content": "Place static system instructions, tool schemas, and repository conventions at the top of the prompt prefix so provider prompt caching achieves >=75% cache-hit rate and cuts token invoice spend by more than half.",
+      "tags": ["billing", "prompt-cache", "tokens", "cost"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-15",
+      "bucket": "team",
+      "scope": "billing",
+      "title": "Payment-gw idempotency keys and retry billing protection",
+      "content": "Every charge request sent to payment-gw must carry a deterministic Idempotency-Key header derived from invoice_id and attempt_epoch. Never retry HTTP 504 timeouts without an idempotency key to avoid duplicate customer charges.",
+      "tags": ["billing", "payment-gw", "idempotency", "retries"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-16",
+      "bucket": "team",
+      "scope": "billing",
+      "title": "Cloud egress quota monitoring on object storage buckets",
+      "content": "Serve public release artifacts and media assets through the CDN cache layer rather than direct object storage URLs so monthly egress transfer stays under the 500 GB free quota tier.",
+      "tags": ["billing", "quota", "cdn", "egress"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-17",
+      "bucket": "team",
+      "scope": "database",
+      "title": "SQLite WAL checkpoint and online backup command",
+      "content": "Never copy a live SQLite database file with plain cp while WAL mode is active. Always take consistent snapshots using sqlite3 .backup or VACUUM INTO so uncheckpointed -wal frames are not lost.",
+      "tags": ["database", "sqlite", "backup", "wal"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-18",
+      "bucket": "team",
+      "scope": "database",
+      "title": "Nightly encrypted backup retention and restore drill",
+      "content": "db-primary runs nightly encrypted pg_dump backups uploaded to off-site object storage with 14 daily, 8 weekly, and 6 monthly retention points. Run a restore verification drill into an ephemeral container on the first Monday of every month.",
+      "tags": ["database", "backup", "postgres", "restore"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-19",
+      "bucket": "team",
+      "scope": "database",
+      "title": "Postgres connection pool sizing with PgBouncer",
+      "content": "Configure PgBouncer in transaction pooling mode with default_pool_size=25 and max_client_conn=400 for atlas-api. Disable prepared statement caching in the ORM driver when using transaction pooling.",
+      "tags": ["database", "postgres", "pgbouncer", "pooling"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-20",
+      "bucket": "team",
+      "scope": "database",
+      "title": "Backup alert escalation when snapshot checksum fails",
+      "content": "If the nightly backup verification job detects a SHA-256 checksum mismatch or empty archive on db-primary, post a P1 alert to ops-bot immediately and halt automated pruning of prior healthy snapshots.",
+      "tags": ["database", "backup", "checksum", "ops-bot"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-21",
+      "bucket": "team",
+      "scope": "branding",
+      "title": "Studio editorial tone and changelog voice guidelines",
+      "content": "Write release notes and documentation in direct, concise technical prose. Lead with concrete user impact, avoid hype adjectives like revolutionary or seamless, and include copy-pasteable command examples.",
+      "tags": ["branding", "voice", "docs", "changelog"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-22",
+      "bucket": "team",
+      "scope": "branding",
+      "title": "Acme design tokens and dark-mode color palette",
+      "content": "The acme web-portal uses warm slate surfaces (#0F1419 background, #1A2129 elevated card) with amber accent (#F59E0B) reserved exclusively for primary actions and active status indicators. Maintain WCAG AA 4.5:1 text contrast.",
+      "tags": ["branding", "design-tokens", "acme", "web-portal"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-23",
+      "bucket": "team",
+      "scope": "branding",
+      "title": "SVG logo clear-space and monochrome mark rules",
+      "content": "Maintain at least 1x mark-height padding around the acme emblem in headers and social banners. Use the monochrome light SVG variant on dark backgrounds and never apply drop shadows or gradients to the wordmark.",
+      "tags": ["branding", "logo", "svg", "acme"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-24",
+      "bucket": "personal",
+      "scope": "branding",
+      "title": "Commit message and pull request title formatting",
+      "content": "Use imperative sentence case under 50 characters with no trailing period for git commit subjects. PR descriptions should open with a two-sentence summary followed by a Verification section listing exact commands run.",
+      "tags": ["branding", "git", "conventions", "pr"],
+      "source_harness": "cli"
+    },
+    {
+      "id": "mem-25",
+      "bucket": "team",
+      "scope": "mobile",
+      "title": "iOS simulator keychain persistence quirk in mobile-app tests",
+      "content": "Uninstalling mobile-app on the iOS simulator does not wipe Keychain entries between UI test runs. Reset the simulator with xcrun simctl erase before running clean-install authentication suites.",
+      "tags": ["mobile", "ios", "keychain", "testing"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-26",
+      "bucket": "team",
+      "scope": "mobile",
+      "title": "Android emulator WebView cookie sync delay during E2E tests",
+      "content": "In mobile-app Android E2E tests, WebView OAuth redirects may not flush session cookies to disk immediately. Call CookieManager.getInstance().flush() after login completion to prevent flaky logout assertions.",
+      "tags": ["mobile", "android", "webview", "e2e"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-27",
+      "bucket": "team",
+      "scope": "web",
+      "title": "Playwright deterministic timezone and reduced-motion setup",
+      "content": "Configure web-portal Playwright suites with timezoneId: 'UTC', locale: 'en-US', and reducedMotion: 'reduce' in playwright.config.ts so date formatting assertions and CSS transition screenshots stay deterministic across CI runners.",
+      "tags": ["web", "playwright", "testing", "web-portal"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-28",
+      "bucket": "team",
+      "scope": "web",
+      "title": "Safari IndexedDB private mode storage quota fallback",
+      "content": "web-portal offline draft persistence must catch QuotaExceededError from IndexedDB in Safari private browsing and fall back to an in-memory store with a non-blocking banner warning.",
+      "tags": ["web", "safari", "indexeddb", "quota"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-29",
+      "bucket": "team",
+      "scope": "memory-service",
+      "title": "Holt hybrid RRF ranking formula and vector cache",
+      "content": "Holt ranks search candidates by combining SQLite FTS5 BM25 ranks with in-memory cosine similarity ranks using Reciprocal Rank Fusion: sum(1 / (k + rank)) with default HOLT_RRF_K=60. An in-process vecCache keyed by bucket and scope avoids repeated JSON parsing.",
+      "tags": ["holt", "memory-service", "rrf", "fts5", "vector"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-30",
+      "bucket": "team",
+      "scope": "memory-service",
+      "title": "Two-phase recall workflow with memory_index and memory_fetch",
+      "content": "Agents should query memory_index first to browse compact 400-rune summaries, tags, and scores, then call memory_fetch only for the 2-4 relevant IDs. Two-phase recall cuts context token usage by 70-85% compared to fetching full bodies upfront.",
+      "tags": ["holt", "memory-service", "mcp", "recall"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-31",
+      "bucket": "team",
+      "scope": "memory-service",
+      "title": "Holt passive write deduplication threshold and merge vs link modes",
+      "content": "On writes without an explicit ID, Holt checks cosine similarity within the same bucket and scope against HOLT_DEDUP_THRESHOLD (default 0.92). In merge mode it increments occurrence_count and updates the existing record; in link mode it inserts a new row with related_id.",
+      "tags": ["holt", "memory-service", "dedup", "writes"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-32",
+      "bucket": "team",
+      "scope": "memory-service",
+      "title": "Holt static CGO-free binary build with modernc sqlite",
+      "content": "Holt compiles as a single static Linux binary with CGO_ENABLED=0 using pure-Go modernc.org/sqlite and built-in FTS5 support. Always verify with ldd that the release artifact reports statically linked or not a dynamic executable.",
+      "tags": ["holt", "memory-service", "cgo", "sqlite"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-33",
+      "bucket": "team",
+      "scope": "security",
+      "title": "Bearer token constant-time comparison and file-based loading",
+      "content": "Holt and atlas-api load service bearer tokens from MEMORY_SERVICE_TOKEN_FILE with 0600 permissions rather than command-line flags that leak in ps output. Compare tokens using crypto/subtle.ConstantTimeCompare to prevent timing side channels.",
+      "tags": ["security", "auth", "bearer-token", "holt"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-34",
+      "bucket": "team",
+      "scope": "security",
+      "title": "OAuth2 PKCE flow and short-lived refresh token rotation",
+      "content": "mobile-app and web-portal authenticate users via OAuth2 Authorization Code with PKCE (S256). Issue 15-minute JWT access tokens and single-use rotating refresh tokens that revoke the entire token family if reuse is detected.",
+      "tags": ["security", "auth", "oauth2", "pkce"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-35",
+      "bucket": "team",
+      "scope": "security",
+      "title": "Webhook HMAC-SHA256 signature verification and replay window",
+      "content": "Outgoing webhooks from payment-gw and holt sign payloads with X-Signature-256 HMAC-SHA256 over timestamp plus raw request body. Receivers must reject deliveries older than 5 minutes to prevent replay attacks.",
+      "tags": ["security", "webhook", "hmac", "replay"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-36",
+      "bucket": "personal",
+      "scope": "security",
+      "title": "SSH hardware key agent forwarding restriction",
+      "content": "Keep ForwardAgent no globally in ~/.ssh/config so compromised jump hosts cannot misuse local SSH keys. Use ProxyJump with explicit host stanzas instead of agent forwarding.",
+      "tags": ["security", "ssh", "auth", "personal"],
+      "source_harness": "cli"
+    },
+    {
+      "id": "mem-37",
+      "bucket": "team",
+      "scope": "decisions",
+      "title": "ADR-014 Adopt SQLite single-writer architecture for Holt",
+      "content": "We chose SQLite with WAL mode and SetMaxOpenConns(1) over an external Postgres + pgvector cluster for Holt so individual developer workstations and single-node studio-ops hosts run with zero external database dependencies.",
+      "tags": ["decisions", "adr", "holt", "sqlite"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-38",
+      "bucket": "team",
+      "scope": "decisions",
+      "title": "ADR-019 Standardize on Go for studio-ops CLI daemons",
+      "content": "New studio-ops infrastructure daemons and MCP servers must be written in Go to produce single-file static binaries without Python virtualenv drift. Existing Python scripts remain only for offline data-science notebooks.",
+      "tags": ["decisions", "adr", "go", "studio-ops"],
+      "source_harness": "codex"
+    },
+    {
+      "id": "mem-39",
+      "bucket": "team",
+      "scope": "decisions",
+      "title": "ADR-022 Reject client-side GraphQL in favor of typed REST JSON",
+      "content": "atlas-api exposes versioned REST JSON endpoints with OpenAPI schemas instead of GraphQL so HTTP caching, rate-limiting by route in proxy-gw, and curl debugging stay straightforward.",
+      "tags": ["decisions", "adr", "atlas-api", "rest"],
+      "source_harness": "claude-code"
+    },
+    {
+      "id": "mem-40",
+      "bucket": "personal",
+      "scope": "decisions",
+      "title": "Personal decision to archive scratch notes after 30 days",
+      "content": "Set expires_at to 30 days in the future for ephemeral debugging scratch memories in the personal bucket while keeping durable architecture lessons permanent with no expiry.",
+      "tags": ["decisions", "personal", "expiry", "memory"],
+      "source_harness": "cli"
+    }
+  ],
+  "queries": [
+    {
+      "id": "q01",
+      "query": "HOLT_RRF_K vecCache bm25",
+      "bucket": "",
+      "scope": "",
+      "category": "exact_keyword",
+      "expected_ids": ["mem-29"],
+      "notes": "Exact env var and internal identifier lookup for Holt RRF ranking."
+    },
+    {
+      "id": "q02",
+      "query": "OLLAMA_NUM_PARALLEL OLLAMA_MAX_LOADED_MODELS",
+      "bucket": "",
+      "scope": "",
+      "category": "exact_keyword",
+      "expected_ids": ["mem-09"],
+      "notes": "Exact Ollama concurrency environment variable keys."
+    },
+    {
+      "id": "q03",
+      "query": "xcrun simctl erase Keychain",
+      "bucket": "",
+      "scope": "",
+      "category": "exact_keyword",
+      "expected_ids": ["mem-25"],
+      "notes": "Exact iOS simulator CLI command for wiping persisted Keychain state."
+    },
+    {
+      "id": "q04",
+      "query": "HOLT_DEDUP_THRESHOLD occurrence_count related_id",
+      "bucket": "",
+      "scope": "",
+      "category": "exact_keyword",
+      "expected_ids": ["mem-31"],
+      "notes": "Exact deduplication env var and schema field names."
+    },
+    {
+      "id": "q05",
+      "query": "GRUB_DEFAULT saved initramfs",
+      "bucket": "",
+      "scope": "",
+      "category": "exact_keyword",
+      "expected_ids": ["mem-03"],
+      "notes": "Exact bootloader configuration key and kernel rollback artifact."
+    },
+    {
+      "id": "q06",
+      "query": "--skip-asset-rebuild --target=staging-west",
+      "bucket": "",
+      "scope": "",
+      "category": "exact_keyword",
+      "expected_ids": ["mem-08"],
+      "notes": "Exact CLI flag tokens for fast staging deployments."
+    },
+    {
+      "id": "q07",
+      "query": "how should we take a safe live backup of SQLite in WAL mode",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-17"],
+      "notes": "Natural-language question about safe SQLite online snapshots."
+    },
+    {
+      "id": "q08",
+      "query": "why do we use two-phase recall with memory_index before fetching full memories",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-30"],
+      "notes": "Natural-language question about MCP two-phase recall savings."
+    },
+    {
+      "id": "q09",
+      "query": "what happens when local Ollama embeddings time out during search",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-11"],
+      "notes": "Natural-language question on graceful degradation when embeddings fail."
+    },
+    {
+      "id": "q10",
+      "query": "how does proxy-gw reload TLS certificates without dropping WebSockets",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-04"],
+      "notes": "Natural-language ops lookup for zero-downtime ACME renewal."
+    },
+    {
+      "id": "q11",
+      "query": "how do we prevent duplicate customer charges on payment-gw retries",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-15"],
+      "notes": "Natural-language lookup for payment idempotency safeguards."
+    },
+    {
+      "id": "q12",
+      "query": "what PgBouncer pooling mode and ORM settings should atlas-api use",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-19"],
+      "notes": "Natural-language question on Postgres connection pooling configuration."
+    },
+    {
+      "id": "q13",
+      "query": "what are the acme design tokens color palette and SVG logo rules",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-22", "mem-23"],
+      "notes": "Multi-hit natural-language query covering acme visual branding specs."
+    },
+    {
+      "id": "q14",
+      "query": "curbing AI invoice charges and halting overnight runs before hitting the financial ceiling",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-13"],
+      "notes": "Zero-overlap semantic paraphrase for monthly LLM spend cap and batch pause."
+    },
+    {
+      "id": "q15",
+      "query": "recovering an unbootable host after a bad OS patch",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-03"],
+      "notes": "Semantic paraphrase for GRUB kernel rollback procedure."
+    },
+    {
+      "id": "q16",
+      "query": "preventing secret exposure in process listings and side-channel checks",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-33"],
+      "notes": "Semantic paraphrase for token file loading and constant-time comparison."
+    },
+    {
+      "id": "q17",
+      "query": "gradual traffic ramp and weekend-eve shipping embargo",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-05"],
+      "notes": "Semantic paraphrase for canary bake and Friday deployment freeze."
+    },
+    {
+      "id": "q18",
+      "query": "stabilizing headless UI snapshots across differing clocks and motion effects",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-27"],
+      "notes": "Semantic paraphrase for Playwright UTC timezone and reducedMotion setup."
+    },
+    {
+      "id": "q19",
+      "query": "rationale for picking an in-process storage file instead of a distributed server",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-37"],
+      "notes": "Semantic paraphrase for ADR-014 choosing SQLite over Postgres+pgvector."
+    },
+    {
+      "id": "q20",
+      "query": "lowering repeated inference fees by keeping fixed header instructions stable",
+      "bucket": "",
+      "scope": "",
+      "category": "paraphrase_semantic",
+      "expected_ids": ["mem-14"],
+      "notes": "Semantic paraphrase for prompt caching prefix rules."
+    },
+    {
+      "id": "q21",
+      "query": "deploy shortcut flags",
+      "bucket": "personal",
+      "scope": "deploy",
+      "category": "scoped_lookup",
+      "expected_ids": ["mem-08"],
+      "notes": "Bucket+scope filter isolating personal deploy flags from team deploy gates."
+    },
+    {
+      "id": "q22",
+      "query": "SSH key forwarding policy",
+      "bucket": "personal",
+      "scope": "security",
+      "category": "scoped_lookup",
+      "expected_ids": ["mem-36"],
+      "notes": "Bucket+scope filter targeting personal SSH hardening convention."
+    },
+    {
+      "id": "q23",
+      "query": "ephemeral debugging notes expiry",
+      "bucket": "personal",
+      "scope": "",
+      "category": "scoped_lookup",
+      "expected_ids": ["mem-40"],
+      "notes": "Bucket-only filter retrieving personal 30-day scratch memory policy."
+    },
+    {
+      "id": "q24",
+      "query": "webhook signature replay verification",
+      "bucket": "team",
+      "scope": "security",
+      "category": "scoped_lookup",
+      "expected_ids": ["mem-35"],
+      "notes": "Bucket+scope filter targeting team webhook HMAC verification rule."
+    },
+    {
+      "id": "q25",
+      "query": "local model parameters for code completion",
+      "bucket": "personal",
+      "scope": "gpu-routing",
+      "category": "scoped_lookup",
+      "expected_ids": ["mem-12"],
+      "notes": "Bucket+scope filter isolating personal FIM settings from team GPU routing."
+    },
+    {
+      "id": "q26",
+      "query": "commit subject and PR formatting conventions",
+      "bucket": "personal",
+      "scope": "branding",
+      "category": "scoped_lookup",
+      "expected_ids": ["mem-24"],
+      "notes": "Bucket+scope filter targeting personal git/PR formatting rule."
+    },
+    {
+      "id": "q27",
+      "query": "docker port binding bypasses ufw firewall on worker-gpu",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-02"],
+      "notes": "Disambiguates docker firewall rule from docker digest pinning (mem-06)."
+    },
+    {
+      "id": "q28",
+      "query": "database schema migration expand-and-contract before deploy",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-07"],
+      "notes": "Disambiguates pre-deploy migration gate from other deploy memories."
+    },
+    {
+      "id": "q29",
+      "query": "CDN egress transfer quota for object storage release artifacts",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-16"],
+      "notes": "Disambiguates storage egress quota from LLM quota (mem-13) and Safari quota (mem-28)."
+    },
+    {
+      "id": "q30",
+      "query": "OAuth2 PKCE rotating refresh tokens for mobile-app and web-portal",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-34"],
+      "notes": "Disambiguates OAuth2 auth flow from bearer tokens (mem-33) and SSH auth (mem-36)."
+    },
+    {
+      "id": "q31",
+      "query": "nightly postgres backup restore drill and checksum alert on db-primary",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-18", "mem-20"],
+      "notes": "Multi-hit disambiguation for Postgres backups vs SQLite WAL backup (mem-17)."
+    },
+    {
+      "id": "q32",
+      "query": "Holt static Go binary build with CGO_ENABLED=0 and modernc sqlite",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-32"],
+      "notes": "Disambiguates Holt static build memory from other Holt memory-service entries."
+    },
+    {
+      "id": "q33",
+      "query": "mobile-app UI and E2E testing pitfalls on iOS simulator and Android WebView",
+      "bucket": "",
+      "scope": "",
+      "category": "natural_language",
+      "expected_ids": ["mem-25", "mem-26"],
+      "notes": "Multi-hit natural-language query covering iOS and Android test gotchas."
+    },
+    {
+      "id": "q34",
+      "query": "architecture decisions choosing SQLite storage and Go CLI daemons for studio-ops",
+      "bucket": "",
+      "scope": "",
+      "category": "disambiguation",
+      "expected_ids": ["mem-37", "mem-38"],
+      "notes": "Multi-hit disambiguation targeting ADRs for SQLite and Go daemons."
+    }
+  ]
+}
