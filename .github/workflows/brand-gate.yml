@@ -1,0 +1,14 @@
+name: Brand and Leak Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  brand-gate:
+    uses: 0ttr-hq/.github/.github/workflows/public-brand-gate.yml@main
