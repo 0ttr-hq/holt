@@ -139,6 +139,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleBatchGet(w, r)
 		return
 
+	case "/memories/archive":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleArchiveInactive(w, r)
+		return
+
 	case "/analytics":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -188,7 +199,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.requireAuth(w, r) {
 			return
 		}
-		memID := strings.TrimPrefix(path, "/memories/")
+		rest := strings.TrimPrefix(path, "/memories/")
+		if strings.HasSuffix(rest, "/supersede") {
+			memID := strings.TrimSuffix(rest, "/supersede")
+			if memID == "" || strings.Contains(memID, "/") {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+				return
+			}
+			s.handleSupersedeMemory(w, r, memID)
+			return
+		}
+		memID := rest
 		if memID == "" || strings.Contains(memID, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
 			return
@@ -280,6 +305,46 @@ func (s *Server) decodeJSONObject(w http.ResponseWriter, r *http.Request, dst an
 	return true
 }
 
+func (s *Server) decodeOptionalJSONObject(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	if r.ContentLength > MaxBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": "request body exceeds maximum size",
+		})
+		return false
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error": "request body exceeds maximum size",
+			})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return false
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON body must be an object"})
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return false
+	}
+	return true
+}
+
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	var valErr *store.ValidationError
 	if errors.As(err, &valErr) {
@@ -311,6 +376,7 @@ type upsertRequest struct {
 	ID             string   `json:"id"`
 	Bucket         string   `json:"bucket"`
 	Scope          string   `json:"scope"`
+	Tier           string   `json:"tier"`
 	Title          string   `json:"title"`
 	Content        string   `json:"content"`
 	Tags           []string `json:"tags"`
@@ -319,6 +385,9 @@ type upsertRequest struct {
 	AuthorProfile  string   `json:"author_profile"`
 	VerifiedAt     *string  `json:"verified_at"`
 	ExpiresAt      *string  `json:"expires_at"`
+	ValidAt        *string  `json:"valid_at"`
+	InvalidAt      *string  `json:"invalid_at"`
+	SupersedesID   string   `json:"supersedes_id"`
 	DedupThreshold *float64 `json:"dedup_threshold"`
 	DedupMode      string   `json:"dedup_mode"`
 }
@@ -333,6 +402,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		ID:             req.ID,
 		Bucket:         req.Bucket,
 		Scope:          req.Scope,
+		Tier:           req.Tier,
 		Title:          req.Title,
 		Content:        req.Content,
 		Tags:           req.Tags,
@@ -341,6 +411,9 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		AuthorProfile:  req.AuthorProfile,
 		VerifiedAt:     req.VerifiedAt,
 		ExpiresAt:      req.ExpiresAt,
+		ValidAt:        req.ValidAt,
+		InvalidAt:      req.InvalidAt,
+		SupersedesID:   req.SupersedesID,
 		DedupThreshold: req.DedupThreshold,
 		DedupMode:      req.DedupMode,
 	})
@@ -363,6 +436,42 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		Timestamp: res.UpdatedAt,
 	})
 	writeJSON(w, status, res)
+}
+
+type supersedeRequest struct {
+	InvalidAt *string `json:"invalid_at"`
+}
+
+func (s *Server) handleSupersedeMemory(w http.ResponseWriter, r *http.Request, id string) {
+	var req supersedeRequest
+	if !s.decodeOptionalJSONObject(w, r, &req) {
+		return
+	}
+
+	mem, err := s.store.SupersedeMemory(r.Context(), id, req.InvalidAt)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mem)
+}
+
+type archiveRequest struct {
+	InactiveDays int `json:"inactive_days"`
+}
+
+func (s *Server) handleArchiveInactive(w http.ResponseWriter, r *http.Request) {
+	var req archiveRequest
+	if !s.decodeOptionalJSONObject(w, r, &req) {
+		return
+	}
+
+	res, err := s.store.ArchiveInactive(r.Context(), req.InactiveDays)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func parseIntQueryParam(raw string, defaultVal int) (int, error) {
@@ -396,6 +505,11 @@ func parseNonNegativeFloatQueryParam(raw string) (*float64, error) {
 	return &f, nil
 }
 
+func parseBoolQueryParam(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 func isNoTrack(r *http.Request) bool {
 	v := strings.TrimSpace(r.Header.Get("X-Holt-No-Track"))
 	return v == "1" || strings.EqualFold(v, "true")
@@ -423,6 +537,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
 		Scope:               q.Get("scope"),
+		Tier:                q.Get("tier"),
+		AsOf:                q.Get("as_of"),
+		IncludeInvalid:      parseBoolQueryParam(q.Get("include_invalid")),
+		IncludeArchived:     parseBoolQueryParam(q.Get("include_archived")),
 		Limit:               limit,
 		Caller:              strings.TrimSpace(r.Header.Get("X-Holt-Caller")),
 		NoTrack:             isNoTrack(r),
@@ -463,6 +581,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
 		Scope:               q.Get("scope"),
+		Tier:                q.Get("tier"),
+		AsOf:                q.Get("as_of"),
+		IncludeInvalid:      parseBoolQueryParam(q.Get("include_invalid")),
+		IncludeArchived:     parseBoolQueryParam(q.Get("include_archived")),
 		Tag:                 q.Get("tag"),
 		Limit:               limit,
 		Offset:              offset,

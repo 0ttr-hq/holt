@@ -498,3 +498,92 @@ func TestDistillDryRunLeavesDatabaseUntouched(t *testing.T) {
 		}
 	}
 }
+
+func TestDistillArchiveInactive90Days(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	oldTS := now.Add(-100 * 24 * time.Hour).Format(time.RFC3339)
+	recentTS := now.Add(-15 * 24 * time.Hour).Format(time.RFC3339)
+
+	// High occurrence_count so it is NOT pruned by PruneThreshold, but IS inactive > 90 days.
+	for _, tc := range []struct {
+		id string
+		ts string
+	}{
+		{"old-inactive", oldTS},
+		{"recent-active", recentTS},
+	} {
+		_, _, err := st.UpsertMemory(ctx, store.UpsertInput{
+			ID: tc.id, Bucket: "team", Scope: "global",
+			Title: "Note " + tc.id, Content: "Content for " + tc.id,
+		})
+		if err != nil {
+			t.Fatalf("seed %s: %v", tc.id, err)
+		}
+		if _, err := st.DB().Exec(
+			"UPDATE memories SET occurrence_count = 10, access_count = 0, last_accessed_at = NULL, created_at = ?, updated_at = ? WHERE id = ?",
+			tc.ts, tc.ts, tc.id,
+		); err != nil {
+			t.Fatalf("age %s: %v", tc.id, err)
+		}
+	}
+
+	// 1. Dry-run plans archival without modifying SQLite.
+	dryCfg := DefaultConfig()
+	dryCfg.DryRun = true
+	dryD := NewDistiller(st, nil, dryCfg)
+	dryD.SetNowFunc(func() time.Time { return now })
+	drySum, err := dryD.Run(ctx)
+	if err != nil {
+		t.Fatalf("dry-run Run: %v", err)
+	}
+	if !slices.Equal(drySum.Archived, []string{"old-inactive"}) {
+		t.Fatalf("expected dry-run Archived=[old-inactive], got %v", drySum.Archived)
+	}
+	memBefore, err := st.GetMemory(ctx, "old-inactive", "test", store.WithNoTrack(true))
+	if err != nil || memBefore.ArchivedAt != nil {
+		t.Fatalf("expected dry-run to leave archived_at nil, got mem=%+v err=%v", memBefore, err)
+	}
+
+	// 2. ArchiveInactiveDays < 0 disables archival.
+	disCfg := DefaultConfig()
+	disCfg.ArchiveInactiveDays = -1
+	disD := NewDistiller(st, nil, disCfg)
+	disD.SetNowFunc(func() time.Time { return now })
+	disSum, err := disD.Run(ctx)
+	if err != nil || len(disSum.Archived) != 0 {
+		t.Fatalf("expected disabled archival to archive 0, got sum=%+v err=%v", disSum, err)
+	}
+
+	// 3. Applied run archives old-inactive and leaves recent-active unarchived.
+	d := NewDistiller(st, nil, DefaultConfig())
+	d.SetNowFunc(func() time.Time { return now })
+	sum, err := d.Run(ctx)
+	if err != nil {
+		t.Fatalf("applied Run: %v", err)
+	}
+	if !slices.Equal(sum.Archived, []string{"old-inactive"}) {
+		t.Fatalf("expected Archived=[old-inactive], got %v", sum.Archived)
+	}
+
+	var textBuf bytes.Buffer
+	sum.FormatText(&textBuf)
+	if !strings.Contains(textBuf.String(), "Archived:         1") {
+		t.Fatalf("expected Archived count in text summary: %s", textBuf.String())
+	}
+
+	archMem, err := st.GetMemory(ctx, "old-inactive", "test", store.WithNoTrack(true))
+	if err != nil || archMem.ArchivedAt == nil {
+		t.Fatalf("expected old-inactive archived_at set, got mem=%+v err=%v", archMem, err)
+	}
+	activeMem, err := st.GetMemory(ctx, "recent-active", "test", store.WithNoTrack(true))
+	if err != nil || activeMem.ArchivedAt != nil {
+		t.Fatalf("expected recent-active unarchived, got mem=%+v err=%v", activeMem, err)
+	}
+}

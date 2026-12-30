@@ -44,6 +44,7 @@ type Config struct {
 	StaleDays            int
 	DecayFactor          float64
 	PruneThreshold       float64
+	ArchiveInactiveDays  int
 	VerboseMinChars      int
 	DryRun               bool
 	Bucket               string
@@ -58,6 +59,7 @@ func DefaultConfig() Config {
 		StaleDays:            DefaultStaleDays,
 		DecayFactor:          DefaultDecayFactor,
 		PruneThreshold:       DefaultPruneThreshold,
+		ArchiveInactiveDays:  store.DefaultArchiveInactiveDays,
 		VerboseMinChars:      DefaultVerboseMinChars,
 		MaxBatchSize:         DefaultMaxBatchSize,
 		MaxInsightsPerBucket: DefaultMaxInsightsPerBucket,
@@ -76,6 +78,9 @@ func (c Config) normalized() Config {
 	}
 	if c.PruneThreshold < 0 {
 		c.PruneThreshold = DefaultPruneThreshold
+	}
+	if c.ArchiveInactiveDays == 0 {
+		c.ArchiveInactiveDays = store.DefaultArchiveInactiveDays
 	}
 	if c.VerboseMinChars <= 0 {
 		c.VerboseMinChars = DefaultVerboseMinChars
@@ -153,6 +158,7 @@ type Summary struct {
 	InsightsCreated []InsightAction       `json:"insights_created"`
 	Decayed         []DecayAction         `json:"decayed"`
 	Pruned          []PruneAction         `json:"pruned"`
+	Archived        []string              `json:"archived"`
 	Warnings        []string              `json:"warnings,omitempty"`
 	DurationMS      int64                 `json:"duration_ms"`
 }
@@ -179,6 +185,7 @@ func (s Summary) FormatText(w io.Writer) {
 	fmt.Fprintf(w, "  Insights created: %d\n", len(s.InsightsCreated))
 	fmt.Fprintf(w, "  Decayed:          %d\n", len(s.Decayed))
 	fmt.Fprintf(w, "  Pruned:           %d\n", len(s.Pruned))
+	fmt.Fprintf(w, "  Archived:         %d\n", len(s.Archived))
 	fmt.Fprintf(w, "  Duration:         %dms\n", s.DurationMS)
 
 	if len(s.NearDupMerged) > 0 {
@@ -221,6 +228,12 @@ func (s Summary) FormatText(w io.Writer) {
 		fmt.Fprintln(w, "\nPruned low-relevance memories:")
 		for _, p := range s.Pruned {
 			fmt.Fprintf(w, "  - %s [%s/%s] %q (relevance=%.3f)\n", p.ID, p.Bucket, p.Scope, p.Title, p.RelevanceScore)
+		}
+	}
+	if len(s.Archived) > 0 {
+		fmt.Fprintln(w, "\nArchived inactive memories:")
+		for _, id := range s.Archived {
+			fmt.Fprintf(w, "  - %s\n", id)
 		}
 	}
 	if len(s.Warnings) > 0 {
@@ -331,6 +344,7 @@ func (d *Distiller) Run(ctx context.Context) (Summary, error) {
 		InsightsCreated: make([]InsightAction, 0),
 		Decayed:         make([]DecayAction, 0),
 		Pruned:          make([]PruneAction, 0),
+		Archived:        make([]string, 0),
 	}
 
 	memories, err := d.store.ListMemoriesWithEmbeddings(ctx, d.cfg.Bucket)
@@ -370,7 +384,13 @@ func (d *Distiller) Run(ctx context.Context) (Summary, error) {
 	}
 
 	// Stage 4: Prune memories below relevance threshold.
-	if err := d.pruneLowRelevance(ctx, memories, now, &sum); err != nil {
+	memories, err = d.pruneLowRelevance(ctx, memories, now, &sum)
+	if err != nil {
+		return sum, err
+	}
+
+	// Stage 5: Soft-archive memories inactive beyond ArchiveInactiveDays.
+	if err := d.archiveInactive(ctx, memories, now, &sum); err != nil {
 		return sum, err
 	}
 
@@ -1176,18 +1196,20 @@ func (d *Distiller) pruneLowRelevance(
 	memories []store.MemoryWithEmbedding,
 	now time.Time,
 	sum *Summary,
-) error {
+) ([]store.MemoryWithEmbedding, error) {
 	if d.cfg.PruneThreshold <= 0 {
-		return nil
+		return memories, nil
 	}
+	surviving := make([]store.MemoryWithEmbedding, 0, len(memories))
 	for _, m := range memories {
 		score := RelevanceScore(m.Memory, now, d.cfg.StaleDays)
 		if score >= d.cfg.PruneThreshold {
+			surviving = append(surviving, m)
 			continue
 		}
 		if !d.cfg.DryRun {
 			if _, err := d.store.DeleteMemory(ctx, m.ID); err != nil {
-				return fmt.Errorf("prune memory %s: %w", m.ID, err)
+				return nil, fmt.Errorf("prune memory %s: %w", m.ID, err)
 			}
 		}
 		sum.Pruned = append(sum.Pruned, PruneAction{
@@ -1198,6 +1220,56 @@ func (d *Distiller) pruneLowRelevance(
 			RelevanceScore: score,
 		})
 	}
+	return surviving, nil
+}
+
+func (d *Distiller) archiveInactive(
+	ctx context.Context,
+	memories []store.MemoryWithEmbedding,
+	now time.Time,
+	sum *Summary,
+) error {
+	if d.cfg.ArchiveInactiveDays < 0 {
+		return nil
+	}
+	inactiveDays := d.cfg.ArchiveInactiveDays
+	if inactiveDays == 0 {
+		inactiveDays = store.DefaultArchiveInactiveDays
+	}
+
+	if d.cfg.DryRun {
+		nowISO := now.UTC().Format(time.RFC3339)
+		cutoff := now.UTC().Add(-time.Duration(inactiveDays) * 24 * time.Hour).Format(time.RFC3339)
+		archived := make([]string, 0)
+		for _, m := range memories {
+			if m.ArchivedAt != nil && strings.TrimSpace(*m.ArchivedAt) != "" {
+				continue
+			}
+			if m.InvalidAt != nil && strings.TrimSpace(*m.InvalidAt) != "" && *m.InvalidAt <= nowISO {
+				continue
+			}
+			lastAct := ""
+			if m.LastAccessedAt != nil && strings.TrimSpace(*m.LastAccessedAt) != "" {
+				lastAct = strings.TrimSpace(*m.LastAccessedAt)
+			} else if strings.TrimSpace(m.UpdatedAt) != "" {
+				lastAct = strings.TrimSpace(m.UpdatedAt)
+			} else {
+				lastAct = strings.TrimSpace(m.CreatedAt)
+			}
+			if lastAct != "" && lastAct <= cutoff {
+				archived = append(archived, m.ID)
+			}
+		}
+		sort.Strings(archived)
+		sum.Archived = archived
+		return nil
+	}
+
+	res, err := d.store.ArchiveInactiveAt(ctx, inactiveDays, now, d.cfg.Bucket)
+	if err != nil {
+		return fmt.Errorf("archive inactive memories: %w", err)
+	}
+	sum.Archived = res.ArchivedIDs
 	return nil
 }
 

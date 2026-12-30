@@ -19,6 +19,32 @@ const (
 	recencyBlendWeight = 0.5
 )
 
+// TierHalfLifeDays returns the default recency decay half-life in days for tier.
+// World-fact memories are durable (0 disables automatic decay unless configured),
+// operational memories decay with a 30-day half-life, and ephemeral memories
+// decay with a 7-day half-life.
+func TierHalfLifeDays(tier string) float64 {
+	switch tier {
+	case TierOperational:
+		return 30.0
+	case TierEphemeral:
+		return 7.0
+	case TierWorldFact:
+		return 0.0
+	default:
+		return 0.0
+	}
+}
+
+// AccessDecayBoost returns a gentle multiplicative boost based on access_count,
+// capped at 1.5x. Returns 1.0 when accessCount <= 0.
+func AccessDecayBoost(accessCount int) float64 {
+	if accessCount <= 0 {
+		return 1.0
+	}
+	return math.Min(1.5, 1.0+0.1*math.Log1p(float64(accessCount)))
+}
+
 // RecencyDecay returns the exponential time-decay factor exp(-ln(2) * ageDays / halfLifeDays).
 // When halfLifeDays <= 0 or ageDays <= 0 (or non-finite), it returns 1.0.
 func RecencyDecay(ageDays, halfLifeDays float64) float64 {
@@ -46,6 +72,28 @@ func parseRFC3339(raw string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return t.UTC(), nil
+}
+
+func latestActivityTime(updatedAt, lastAccessedAt string) (time.Time, bool) {
+	var (
+		best time.Time
+		ok   bool
+	)
+	if updatedAt != "" {
+		if t, err := parseRFC3339(updatedAt); err == nil {
+			best = t
+			ok = true
+		}
+	}
+	if lastAccessedAt != "" {
+		if t, err := parseRFC3339(lastAccessedAt); err == nil {
+			if !ok || t.After(best) {
+				best = t
+				ok = true
+			}
+		}
+	}
+	return best, ok
 }
 
 func validateRankParams(rrfK int, halfLife *float64) error {
@@ -97,6 +145,10 @@ type SearchParams struct {
 	Query               string
 	Bucket              string
 	Scope               string
+	Tier                string
+	AsOf                string
+	IncludeInvalid      bool
+	IncludeArchived     bool
 	Limit               int
 	Caller              string
 	NoTrack             bool
@@ -109,6 +161,7 @@ type SearchResult struct {
 	ID            string   `json:"id"`
 	Bucket        string   `json:"bucket"`
 	Scope         string   `json:"scope"`
+	Tier          string   `json:"tier"`
 	Title         string   `json:"title"`
 	Content       string   `json:"content"`
 	Tags          []string `json:"tags"`
@@ -118,6 +171,9 @@ type SearchResult struct {
 	AuthorProfile string   `json:"author_profile,omitempty"`
 	VerifiedAt    *string  `json:"verified_at,omitempty"`
 	RelatedID     *string  `json:"related_id,omitempty"`
+	ValidAt       *string  `json:"valid_at,omitempty"`
+	InvalidAt     *string  `json:"invalid_at,omitempty"`
+	ArchivedAt    *string  `json:"archived_at,omitempty"`
 	CreatedAt     string   `json:"created_at"`
 	UpdatedAt     string   `json:"updated_at"`
 	Score         float64  `json:"score"`
@@ -138,6 +194,10 @@ type IndexParams struct {
 	Query               string
 	Bucket              string
 	Scope               string
+	Tier                string
+	AsOf                string
+	IncludeInvalid      bool
+	IncludeArchived     bool
 	Tag                 string
 	Limit               int
 	Offset              int
@@ -150,11 +210,15 @@ type IndexItem struct {
 	ID              string   `json:"id"`
 	Bucket          string   `json:"bucket"`
 	Scope           string   `json:"scope"`
+	Tier            string   `json:"tier"`
 	Title           string   `json:"title"`
 	Tags            []string `json:"tags"`
 	Mentions        []string `json:"mentions,omitempty"`
 	Summary         string   `json:"summary"`
 	SourceHarness   string   `json:"source_harness"`
+	ValidAt         *string  `json:"valid_at,omitempty"`
+	InvalidAt       *string  `json:"invalid_at,omitempty"`
+	ArchivedAt      *string  `json:"archived_at,omitempty"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
 	UpdatedAt       string   `json:"updated_at"`
@@ -196,6 +260,107 @@ func buildWhereClause(bucket, scope string) (string, []any) {
 	return " AND " + strings.Join(clauses, " AND "), params
 }
 
+type searchFilter struct {
+	bucket          string
+	scope           string
+	tier            string
+	asOf            string
+	now             string
+	includeInvalid  bool
+	includeArchived bool
+}
+
+func (f searchFilter) sqlWhere(includeBucketScope bool) (string, []any) {
+	var clauses []string
+	var params []any
+
+	if includeBucketScope {
+		if f.bucket != "" {
+			clauses = append(clauses, "m.bucket = ?")
+			params = append(params, f.bucket)
+		}
+		if f.scope != "" {
+			clauses = append(clauses, "m.scope = ?")
+			params = append(params, f.scope)
+		}
+	}
+	if f.tier != "" {
+		clauses = append(clauses, "m.tier = ?")
+		params = append(params, f.tier)
+	}
+
+	if f.asOf != "" {
+		clauses = append(clauses, "COALESCE(NULLIF(m.valid_at, ''), m.created_at) <= ?")
+		params = append(params, f.asOf)
+		clauses = append(clauses, "(m.invalid_at IS NULL OR m.invalid_at = '' OR m.invalid_at > ?)")
+		params = append(params, f.asOf)
+		clauses = append(clauses, "(m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
+		params = append(params, f.asOf)
+		if !f.includeArchived {
+			clauses = append(clauses, "(m.archived_at IS NULL OR m.archived_at = '' OR m.archived_at > ?)")
+			params = append(params, f.asOf)
+		}
+	} else {
+		if !f.includeInvalid {
+			clauses = append(clauses, "(m.valid_at IS NULL OR m.valid_at = '' OR m.valid_at <= ?)")
+			params = append(params, f.now)
+			clauses = append(clauses, "(m.invalid_at IS NULL OR m.invalid_at = '' OR m.invalid_at > ?)")
+			params = append(params, f.now)
+		}
+		if !f.includeArchived {
+			clauses = append(clauses, "(m.archived_at IS NULL OR m.archived_at = '')")
+		}
+		clauses = append(clauses, "(m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
+		params = append(params, f.now)
+	}
+
+	if len(clauses) == 0 {
+		return "", nil
+	}
+	return " AND " + strings.Join(clauses, " AND "), params
+}
+
+func (f searchFilter) matchesCached(entry cachedEmbedding) bool {
+	if f.tier != "" && entry.tier != f.tier {
+		return false
+	}
+	if f.asOf != "" {
+		effValid := entry.validAt
+		if effValid == "" {
+			effValid = entry.createdAt
+		}
+		if effValid > f.asOf {
+			return false
+		}
+		if entry.invalidAt != "" && entry.invalidAt <= f.asOf {
+			return false
+		}
+		if entry.expiresAt != "" && entry.expiresAt <= f.asOf {
+			return false
+		}
+		if !f.includeArchived && entry.archivedAt != "" && entry.archivedAt <= f.asOf {
+			return false
+		}
+		return true
+	}
+
+	if !f.includeInvalid {
+		if entry.validAt != "" && entry.validAt > f.now {
+			return false
+		}
+		if entry.invalidAt != "" && entry.invalidAt <= f.now {
+			return false
+		}
+	}
+	if !f.includeArchived && entry.archivedAt != "" {
+		return false
+	}
+	if entry.expiresAt != "" && entry.expiresAt <= f.now {
+		return false
+	}
+	return true
+}
+
 func hasExactTag(tags []string, target string) bool {
 	if target == "" {
 		return true
@@ -217,6 +382,18 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if bucket != "" && !IsValidBucket(bucket) {
 		return SearchResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
+	tier := strings.TrimSpace(p.Tier)
+	if tier != "" && !IsValidTier(tier) {
+		return SearchResponse{}, validationErr("tier must be 'world-fact', 'operational', or 'ephemeral'")
+	}
+	asOf := strings.TrimSpace(p.AsOf)
+	if asOf != "" {
+		normalized, err := normalizeTimestamp(asOf, "as_of")
+		if err != nil {
+			return SearchResponse{}, err
+		}
+		asOf = normalized
+	}
 	if err := validateRankParams(p.RRFK, p.RecencyHalfLifeDays); err != nil {
 		return SearchResponse{}, err
 	}
@@ -230,16 +407,25 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	qClean := strings.TrimSpace(p.Query)
 
 	if qClean == "" {
-		whereSQL, whereParams := buildWhereClause(bucket, scope)
-		now := UTCNowISO()
+		s.mu.RLock()
+		now := s.now().UTC().Format(time.RFC3339)
+		flt := searchFilter{
+			bucket:          bucket,
+			scope:           scope,
+			tier:            tier,
+			asOf:            asOf,
+			now:             now,
+			includeInvalid:  p.IncludeInvalid,
+			includeArchived: p.IncludeArchived,
+		}
+		whereSQL, whereParams := flt.sqlWhere(true)
 		sqlQuery := `SELECT ` + memoryColsAliased + `
 		             FROM memories m
-		             WHERE 1=1` + whereSQL + expiryFilter() + `
+		             WHERE 1=1` + whereSQL + `
 		             ORDER BY m.updated_at DESC
 		             LIMIT ?`
-		args := append(append([]any{}, whereParams...), now, limit)
+		args := append(append([]any{}, whereParams...), limit)
 
-		s.mu.RLock()
 		rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 		if err != nil {
 			s.mu.RUnlock()
@@ -268,6 +454,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 				ID:            m.ID,
 				Bucket:        m.Bucket,
 				Scope:         m.Scope,
+				Tier:          m.Tier,
 				Title:         m.Title,
 				Content:       m.Content,
 				Tags:          m.Tags,
@@ -277,6 +464,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 				AuthorProfile: m.AuthorProfile,
 				VerifiedAt:    m.VerifiedAt,
 				RelatedID:     m.RelatedID,
+				ValidAt:       m.ValidAt,
+				InvalidAt:     m.InvalidAt,
+				ArchivedAt:    m.ArchivedAt,
 				CreatedAt:     m.CreatedAt,
 				UpdatedAt:     m.UpdatedAt,
 				Score:         0,
@@ -297,7 +487,18 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 	if ftsLimit < 50 {
 		ftsLimit = 50
 	}
-	mode, _, scored, err := s.rankMemories(ctx, qClean, bucket, scope, "", ftsLimit, 0, limit, p.RRFK, p.RecencyHalfLifeDays)
+	mode, _, scored, err := s.rankMemories(
+		ctx, qClean,
+		searchFilter{
+			bucket:          bucket,
+			scope:           scope,
+			tier:            tier,
+			asOf:            asOf,
+			includeInvalid:  p.IncludeInvalid,
+			includeArchived: p.IncludeArchived,
+		},
+		"", ftsLimit, 0, limit, p.RRFK, p.RecencyHalfLifeDays,
+	)
 	if err != nil {
 		return SearchResponse{}, err
 	}
@@ -311,6 +512,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			ID:            m.ID,
 			Bucket:        m.Bucket,
 			Scope:         m.Scope,
+			Tier:          m.Tier,
 			Title:         m.Title,
 			Content:       m.Content,
 			Tags:          m.Tags,
@@ -320,6 +522,9 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 			AuthorProfile: m.AuthorProfile,
 			VerifiedAt:    m.VerifiedAt,
 			RelatedID:     m.RelatedID,
+			ValidAt:       m.ValidAt,
+			InvalidAt:     m.InvalidAt,
+			ArchivedAt:    m.ArchivedAt,
 			CreatedAt:     m.CreatedAt,
 			UpdatedAt:     m.UpdatedAt,
 			Score:         round6(entry.combined),
@@ -348,6 +553,18 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if bucket != "" && !IsValidBucket(bucket) {
 		return IndexResponse{}, validationErr("bucket must be 'personal' or 'team'")
 	}
+	tier := strings.TrimSpace(p.Tier)
+	if tier != "" && !IsValidTier(tier) {
+		return IndexResponse{}, validationErr("tier must be 'world-fact', 'operational', or 'ephemeral'")
+	}
+	asOf := strings.TrimSpace(p.AsOf)
+	if asOf != "" {
+		normalized, err := normalizeTimestamp(asOf, "as_of")
+		if err != nil {
+			return IndexResponse{}, err
+		}
+		asOf = normalized
+	}
 	if err := validateRankParams(p.RRFK, p.RecencyHalfLifeDays); err != nil {
 		return IndexResponse{}, err
 	}
@@ -366,16 +583,24 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	qClean := strings.TrimSpace(p.Query)
 
 	if qClean == "" {
-		whereSQL, whereParams := buildWhereClause(bucket, scope)
-		now := UTCNowISO()
+		s.mu.RLock()
+		now := s.now().UTC().Format(time.RFC3339)
+		flt := searchFilter{
+			bucket:          bucket,
+			scope:           scope,
+			tier:            tier,
+			asOf:            asOf,
+			now:             now,
+			includeInvalid:  p.IncludeInvalid,
+			includeArchived: p.IncludeArchived,
+		}
+		whereSQL, whereParams := flt.sqlWhere(true)
 		sqlQuery := `SELECT ` + memoryColsAliased + `
 		             FROM memories m
-		             WHERE 1=1` + whereSQL + expiryFilter() + `
+		             WHERE 1=1` + whereSQL + `
 		             ORDER BY m.updated_at DESC`
-		args := append(append([]any{}, whereParams...), now)
 
-		s.mu.RLock()
-		rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+		rows, err := s.db.QueryContext(ctx, sqlQuery, whereParams...)
 		if err != nil {
 			s.mu.RUnlock()
 			return IndexResponse{}, fmt.Errorf("query index memories: %w", err)
@@ -408,11 +633,15 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 				ID:              m.ID,
 				Bucket:          m.Bucket,
 				Scope:           m.Scope,
+				Tier:            m.Tier,
 				Title:           m.Title,
 				Tags:            m.Tags,
 				Mentions:        m.Mentions,
 				Summary:         MakeSummary(m.Content),
 				SourceHarness:   m.SourceHarness,
+				ValidAt:         m.ValidAt,
+				InvalidAt:       m.InvalidAt,
+				ArchivedAt:      m.ArchivedAt,
 				OccurrenceCount: m.OccurrenceCount,
 				AccessCount:     m.AccessCount,
 				UpdatedAt:       m.UpdatedAt,
@@ -433,7 +662,18 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 	if ftsLimit < 200 {
 		ftsLimit = 200
 	}
-	mode, total, page, err := s.rankMemories(ctx, qClean, bucket, scope, tag, ftsLimit, offset, limit, p.RRFK, p.RecencyHalfLifeDays)
+	mode, total, page, err := s.rankMemories(
+		ctx, qClean,
+		searchFilter{
+			bucket:          bucket,
+			scope:           scope,
+			tier:            tier,
+			asOf:            asOf,
+			includeInvalid:  p.IncludeInvalid,
+			includeArchived: p.IncludeArchived,
+		},
+		tag, ftsLimit, offset, limit, p.RRFK, p.RecencyHalfLifeDays,
+	)
 	if err != nil {
 		return IndexResponse{}, err
 	}
@@ -446,11 +686,15 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 			ID:              m.ID,
 			Bucket:          m.Bucket,
 			Scope:           m.Scope,
+			Tier:            m.Tier,
 			Title:           m.Title,
 			Tags:            m.Tags,
 			Mentions:        m.Mentions,
 			Summary:         MakeSummary(m.Content),
 			SourceHarness:   m.SourceHarness,
+			ValidAt:         m.ValidAt,
+			InvalidAt:       m.InvalidAt,
+			ArchivedAt:      m.ArchivedAt,
 			OccurrenceCount: m.OccurrenceCount,
 			AccessCount:     m.AccessCount,
 			UpdatedAt:       m.UpdatedAt,
@@ -520,9 +764,18 @@ type scoredCandidate struct {
 	vectorScore float64
 }
 
+type candidateMeta struct {
+	updatedAt      string
+	tier           string
+	accessCount    int
+	lastAccessedAt string
+}
+
 func (s *Store) rankMemories(
 	ctx context.Context,
-	query, bucket, scope, tag string,
+	query string,
+	flt searchFilter,
+	tag string,
 	ftsLimit, offset, limit, rrfKOverride int,
 	recencyOverride *float64,
 ) (string, int, []scoredMemory, error) {
@@ -542,14 +795,13 @@ func (s *Store) rankMemories(
 	}
 
 	ftsQuery := BuildFTSQuery(query)
-	whereSQL, whereParams := buildWhereClause(bucket, scope)
 
 	ftsScores := make(map[string]float64)
 	vectorScores := make(map[string]float64)
 	var ftsRanked []rankedItem
 	var vecRanked []rankedItem
 	byID := make(map[string]Memory)
-	updatedAtByID := make(map[string]string)
+	metaByID := make(map[string]candidateMeta)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -561,25 +813,32 @@ func (s *Store) rankMemories(
 	if rrfK <= 0 {
 		rrfK = DefaultRRFK
 	}
-	halfLifeDays := s.recencyHalfLifeDays
-	if recencyOverride != nil {
-		halfLifeDays = *recencyOverride
-	}
+	storeHalfLife := s.recencyHalfLifeDays
 	nowTime := s.now().UTC()
 	now := nowTime.Format(time.RFC3339)
+	flt.now = now
+
+	refTime := nowTime
+	if flt.asOf != "" {
+		if t, err := parseRFC3339(flt.asOf); err == nil {
+			refTime = t
+		}
+	}
+
+	whereSQL, whereParams := flt.sqlWhere(true)
 
 	if ftsQuery != "" {
 		ftsSQL := `SELECT ` + memoryColsAliased + `,
 		                  bm25(memories_fts) AS bm25_rank
 		           FROM memories_fts
 		           JOIN memories m ON m.id = memories_fts.memory_id
-		           WHERE memories_fts MATCH ?` + whereSQL + expiryFilter() + `
+		           WHERE memories_fts MATCH ?` + whereSQL + `
 		           ORDER BY bm25_rank ASC
 		           LIMIT ?`
-		args := make([]any, 0, len(whereParams)+3)
+		args := make([]any, 0, len(whereParams)+2)
 		args = append(args, ftsQuery)
 		args = append(args, whereParams...)
-		args = append(args, now, ftsLimit)
+		args = append(args, ftsLimit)
 
 		rows, err := s.db.QueryContext(ctx, ftsSQL, args...)
 		if err != nil {
@@ -594,16 +853,23 @@ func (s *Store) rankMemories(
 				mentionsJSON   sql.NullString
 				verifiedAt     sql.NullString
 				relatedID      sql.NullString
+				validAt        sql.NullString
+				invalidAt      sql.NullString
+				archivedAt     sql.NullString
 				bm25Rank       float64
 			)
 			if err := rows.Scan(
 				&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 				&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
 				&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON,
-				&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID, &bm25Rank,
+				&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID,
+				&m.Tier, &validAt, &invalidAt, &archivedAt, &bm25Rank,
 			); err != nil {
 				_ = rows.Close()
 				return "", 0, nil, fmt.Errorf("scan fts5 row: %w", err)
+			}
+			if m.Tier == "" {
+				m.Tier = DefaultTier
 			}
 			m.Tags = decodeTags(tagsJSON)
 			m.Mentions = decodeMentions(mentionsJSON.String)
@@ -623,6 +889,18 @@ func (s *Store) rankMemories(
 				val := relatedID.String
 				m.RelatedID = &val
 			}
+			if validAt.Valid && validAt.String != "" {
+				val := validAt.String
+				m.ValidAt = &val
+			}
+			if invalidAt.Valid && invalidAt.String != "" {
+				val := invalidAt.String
+				m.InvalidAt = &val
+			}
+			if archivedAt.Valid && archivedAt.String != "" {
+				val := archivedAt.String
+				m.ArchivedAt = &val
+			}
 			if !hasExactTag(m.Tags, tag) {
 				continue
 			}
@@ -637,7 +915,12 @@ func (s *Store) rankMemories(
 				updatedAt: m.UpdatedAt,
 			})
 			byID[m.ID] = m
-			updatedAtByID[m.ID] = m.UpdatedAt
+			metaByID[m.ID] = candidateMeta{
+				updatedAt:      m.UpdatedAt,
+				tier:           m.Tier,
+				accessCount:    m.AccessCount,
+				lastAccessedAt: ptrStrValue(m.LastAccessedAt),
+			}
 		}
 		rowsErr := rows.Err()
 		_ = rows.Close()
@@ -649,7 +932,7 @@ func (s *Store) rankMemories(
 	if queryNorm > 0 {
 		scanEntries := func(entries map[string]cachedEmbedding) {
 			for _, entry := range entries {
-				if entry.expiresAt != "" && entry.expiresAt <= now {
+				if !flt.matchesCached(entry) {
 					continue
 				}
 				if !hasExactTag(entry.tags, tag) {
@@ -663,21 +946,26 @@ func (s *Store) rankMemories(
 						score:     sim,
 						updatedAt: entry.updatedAt,
 					})
-					if _, exists := updatedAtByID[entry.id]; !exists {
-						updatedAtByID[entry.id] = entry.updatedAt
+					if _, exists := metaByID[entry.id]; !exists {
+						metaByID[entry.id] = candidateMeta{
+							updatedAt:      entry.updatedAt,
+							tier:           entry.tier,
+							accessCount:    entry.accessCount,
+							lastAccessedAt: entry.lastAccessedAt,
+						}
 					}
 				}
 			}
 		}
 
-		if bucket != "" && scope != "" {
-			scanEntries(s.vecCache[bucketScope{bucket: bucket, scope: scope}])
+		if flt.bucket != "" && flt.scope != "" {
+			scanEntries(s.vecCache[bucketScope{bucket: flt.bucket, scope: flt.scope}])
 		} else {
 			for bs, entries := range s.vecCache {
-				if bucket != "" && bs.bucket != bucket {
+				if flt.bucket != "" && bs.bucket != flt.bucket {
 					continue
 				}
-				if scope != "" && bs.scope != scope {
+				if flt.scope != "" && bs.scope != flt.scope {
 					continue
 				}
 				scanEntries(entries)
@@ -696,8 +984,10 @@ func (s *Store) rankMemories(
 		vectorRanks = assignRanks(vecRanked)
 	}
 
-	candidates := make([]scoredCandidate, 0, len(updatedAtByID))
-	for id, updatedAt := range updatedAtByID {
+	explicitDisabled := recencyOverride != nil && *recencyOverride == 0
+
+	candidates := make([]scoredCandidate, 0, len(metaByID))
+	for id, meta := range metaByID {
 		var rrfScore float64
 		if rank, ok := bm25Ranks[id]; ok {
 			rrfScore += 1.0 / float64(rrfK+rank)
@@ -710,16 +1000,38 @@ func (s *Store) rankMemories(
 		if rrfScore <= 0 {
 			continue
 		}
+
 		combined := rrfScore
-		if halfLifeDays > 0 {
-			if updatedTime, err := parseRFC3339(updatedAt); err == nil {
-				ageDays := nowTime.Sub(updatedTime).Hours() / 24.0
-				combined = applyRecencyWeight(rrfScore, ageDays, halfLifeDays)
+		if !explicitDisabled {
+			var effectiveHalfLife float64
+			if recencyOverride != nil {
+				effectiveHalfLife = *recencyOverride
+			} else if storeHalfLife > 0 {
+				tierHL := TierHalfLifeDays(meta.tier)
+				if tierHL > 0 {
+					effectiveHalfLife = math.Min(storeHalfLife, tierHL)
+				} else {
+					effectiveHalfLife = storeHalfLife
+				}
+			} else {
+				effectiveHalfLife = TierHalfLifeDays(meta.tier)
+			}
+
+			boost := AccessDecayBoost(meta.accessCount)
+			if effectiveHalfLife > 0 {
+				ageDays := 0.0
+				if actTime, ok := latestActivityTime(meta.updatedAt, meta.lastAccessedAt); ok {
+					ageDays = refTime.Sub(actTime).Hours() / 24.0
+				}
+				combined = applyRecencyWeight(rrfScore, ageDays, effectiveHalfLife) * boost
+			} else {
+				combined = rrfScore * boost
 			}
 		}
+
 		candidates = append(candidates, scoredCandidate{
 			id:          id,
-			updatedAt:   updatedAt,
+			updatedAt:   meta.updatedAt,
 			combined:    combined,
 			ftsScore:    ftsScores[id],
 			vectorScore: vectorScores[id],
@@ -752,14 +1064,15 @@ func (s *Store) rankMemories(
 	if len(missingIDs) > 0 {
 		placeholders := strings.Repeat("?,", len(missingIDs))
 		placeholders = placeholders[:len(placeholders)-1]
+		fetchWhereSQL, fetchWhereParams := flt.sqlWhere(false)
 		fetchSQL := `SELECT ` + memoryColsAliased + `
 		             FROM memories m
-		             WHERE m.id IN (` + placeholders + `)` + expiryFilter()
-		fetchArgs := make([]any, 0, len(missingIDs)+1)
+		             WHERE m.id IN (` + placeholders + `)` + fetchWhereSQL
+		fetchArgs := make([]any, 0, len(missingIDs)+len(fetchWhereParams))
 		for _, id := range missingIDs {
 			fetchArgs = append(fetchArgs, id)
 		}
-		fetchArgs = append(fetchArgs, now)
+		fetchArgs = append(fetchArgs, fetchWhereParams...)
 
 		rows, err := s.db.QueryContext(ctx, fetchSQL, fetchArgs...)
 		if err != nil {
@@ -802,9 +1115,9 @@ func (s *Store) recordSearchAccesses(ctx context.Context, ids []string, query, c
 		return nil
 	}
 
-	now := UTCNowISO()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now().UTC().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -823,6 +1136,10 @@ func (s *Store) recordSearchAccesses(ctx context.Context, ids []string, query, c
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit search access tx: %w", err)
+	}
+
+	for _, id := range ids {
+		s.touchVectorCacheAccessLocked(id, now)
 	}
 	return nil
 }

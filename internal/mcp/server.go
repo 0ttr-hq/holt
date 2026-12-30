@@ -140,6 +140,23 @@ func Tools() []Tool {
 		"type":        "string",
 		"description": "Scope such as global, myproject, backend",
 	}
+	tierProp := map[string]any{
+		"type":        "string",
+		"enum":        []string{"world-fact", "operational", "ephemeral"},
+		"description": "Memory tier: world-fact (durable), operational (30d half-life), or ephemeral (7d half-life)",
+	}
+	asOfProp := map[string]any{
+		"type":        "string",
+		"description": "Optional RFC3339 timestamp for point-in-time historical queries",
+	}
+	includeInvalidProp := map[string]any{
+		"type":        "boolean",
+		"description": "Include superseded or invalidated memories in results",
+	}
+	includeArchivedProp := map[string]any{
+		"type":        "boolean",
+		"description": "Include archived memories in results",
+	}
 	return []Tool{
 		{
 			Name:        "memory_search",
@@ -151,8 +168,12 @@ func Tools() []Tool {
 						"type":        "string",
 						"description": "Search text",
 					},
-					"bucket": bucketProp,
-					"scope":  scopeProp,
+					"bucket":           bucketProp,
+					"scope":            scopeProp,
+					"tier":             tierProp,
+					"as_of":            asOfProp,
+					"include_invalid":  includeInvalidProp,
+					"include_archived": includeArchivedProp,
 					"limit": map[string]any{
 						"type":    "integer",
 						"minimum": 1,
@@ -200,8 +221,12 @@ func Tools() []Tool {
 						"type":        "string",
 						"description": "Optional search text",
 					},
-					"bucket": bucketProp,
-					"scope":  scopeProp,
+					"bucket":           bucketProp,
+					"scope":            scopeProp,
+					"tier":             tierProp,
+					"as_of":            asOfProp,
+					"include_invalid":  includeInvalidProp,
+					"include_archived": includeArchivedProp,
 					"tag": map[string]any{
 						"type":        "string",
 						"description": "Optional exact tag filter",
@@ -248,6 +273,7 @@ func Tools() []Tool {
 						"default":     "global",
 						"description": "Scope such as global, myproject, backend",
 					},
+					"tier": tierProp,
 					"title": map[string]any{
 						"type": "string",
 					},
@@ -266,6 +292,18 @@ func Tools() []Tool {
 						"type":        "integer",
 						"minimum":     1,
 						"description": "Optional TTL in seconds; sets expires_at relative to now",
+					},
+					"valid_at": map[string]any{
+						"type":        "string",
+						"description": "Optional RFC3339 timestamp when this fact became valid (defaults to created_at)",
+					},
+					"invalid_at": map[string]any{
+						"type":        "string",
+						"description": "Optional RFC3339 timestamp when this fact ceased to be valid",
+					},
+					"supersedes_id": map[string]any{
+						"type":        "string",
+						"description": "Optional ID of an existing memory superseded by this write",
 					},
 					"source_ref": map[string]any{
 						"type":        "string",
@@ -515,6 +553,10 @@ type searchArgs struct {
 	Query               string   `json:"query"`
 	Bucket              string   `json:"bucket"`
 	Scope               string   `json:"scope"`
+	Tier                string   `json:"tier"`
+	AsOf                string   `json:"as_of"`
+	IncludeInvalid      bool     `json:"include_invalid"`
+	IncludeArchived     bool     `json:"include_archived"`
 	Limit               *int     `json:"limit"`
 	RRFK                *int     `json:"rrf_k"`
 	RecencyHalfLifeDays *float64 `json:"recency_half_life_days"`
@@ -543,6 +585,18 @@ func (s *Server) callMemorySearch(ctx context.Context, raw json.RawMessage) (any
 	}
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
+	}
+	if tier := strings.TrimSpace(args.Tier); tier != "" {
+		q.Set("tier", tier)
+	}
+	if asOf := strings.TrimSpace(args.AsOf); asOf != "" {
+		q.Set("as_of", asOf)
+	}
+	if args.IncludeInvalid {
+		q.Set("include_invalid", "true")
+	}
+	if args.IncludeArchived {
+		q.Set("include_archived", "true")
 	}
 	if args.RRFK != nil {
 		if *args.RRFK < 1 {
@@ -592,12 +646,16 @@ func (s *Server) callMemoryList(ctx context.Context, raw json.RawMessage) (any, 
 }
 
 type indexArgs struct {
-	Query  string `json:"query"`
-	Bucket string `json:"bucket"`
-	Scope  string `json:"scope"`
-	Tag    string `json:"tag"`
-	Limit  *int   `json:"limit"`
-	Offset *int   `json:"offset"`
+	Query           string `json:"query"`
+	Bucket          string `json:"bucket"`
+	Scope           string `json:"scope"`
+	Tier            string `json:"tier"`
+	AsOf            string `json:"as_of"`
+	IncludeInvalid  bool   `json:"include_invalid"`
+	IncludeArchived bool   `json:"include_archived"`
+	Tag             string `json:"tag"`
+	Limit           *int   `json:"limit"`
+	Offset          *int   `json:"offset"`
 }
 
 func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any, error, *RPCError) {
@@ -631,6 +689,18 @@ func (s *Server) callMemoryIndex(ctx context.Context, raw json.RawMessage) (any,
 	if sc := strings.TrimSpace(args.Scope); sc != "" {
 		q.Set("scope", sc)
 	}
+	if tier := strings.TrimSpace(args.Tier); tier != "" {
+		q.Set("tier", tier)
+	}
+	if asOf := strings.TrimSpace(args.AsOf); asOf != "" {
+		q.Set("as_of", asOf)
+	}
+	if args.IncludeInvalid {
+		q.Set("include_invalid", "true")
+	}
+	if args.IncludeArchived {
+		q.Set("include_archived", "true")
+	}
 	if tg := strings.TrimSpace(args.Tag); tg != "" {
 		q.Set("tag", tg)
 	}
@@ -659,11 +729,15 @@ func (s *Server) callMemoryFetch(ctx context.Context, raw json.RawMessage) (any,
 type addArgs struct {
 	Bucket         string   `json:"bucket"`
 	Scope          string   `json:"scope"`
+	Tier           string   `json:"tier"`
 	Title          string   `json:"title"`
 	Content        string   `json:"content"`
 	Tags           []string `json:"tags"`
 	ID             string   `json:"id"`
 	TTLSeconds     *int     `json:"ttl_seconds"`
+	ValidAt        string   `json:"valid_at"`
+	InvalidAt      string   `json:"invalid_at"`
+	SupersedesID   string   `json:"supersedes_id"`
 	SourceRef      string   `json:"source_ref"`
 	AuthorProfile  string   `json:"author_profile"`
 	VerifiedAt     string   `json:"verified_at"`
@@ -714,6 +788,32 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		}
 		verifiedAt = parsed.UTC().Format(time.RFC3339)
 	}
+	tier := strings.TrimSpace(args.Tier)
+	if tier != "" && tier != "world-fact" && tier != "operational" && tier != "ephemeral" {
+		return nil, newToolError("tier must be 'world-fact', 'operational', or 'ephemeral'"), nil
+	}
+	validAt := strings.TrimSpace(args.ValidAt)
+	if validAt != "" {
+		var parsed time.Time
+		var err error
+		if parsed, err = time.Parse(time.RFC3339, validAt); err != nil {
+			if parsed, err = time.Parse(time.RFC3339Nano, validAt); err != nil {
+				return nil, newToolError("valid_at must be an RFC3339 timestamp"), nil
+			}
+		}
+		validAt = parsed.UTC().Format(time.RFC3339)
+	}
+	invalidAt := strings.TrimSpace(args.InvalidAt)
+	if invalidAt != "" {
+		var parsed time.Time
+		var err error
+		if parsed, err = time.Parse(time.RFC3339, invalidAt); err != nil {
+			if parsed, err = time.Parse(time.RFC3339Nano, invalidAt); err != nil {
+				return nil, newToolError("invalid_at must be an RFC3339 timestamp"), nil
+			}
+		}
+		invalidAt = parsed.UTC().Format(time.RFC3339)
+	}
 	if args.DedupThreshold != nil {
 		th := *args.DedupThreshold
 		if th < 0 || th > 1 || math.IsNaN(th) || math.IsInf(th, 0) {
@@ -745,6 +845,18 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	if id := strings.TrimSpace(args.ID); id != "" {
 		body["id"] = id
+	}
+	if tier != "" {
+		body["tier"] = tier
+	}
+	if validAt != "" {
+		body["valid_at"] = validAt
+	}
+	if invalidAt != "" {
+		body["invalid_at"] = invalidAt
+	}
+	if supID := strings.TrimSpace(args.SupersedesID); supID != "" {
+		body["supersedes_id"] = supID
 	}
 	if args.TTLSeconds != nil && *args.TTLSeconds > 0 {
 		ea := time.Now().UTC().Add(time.Duration(*args.TTLSeconds) * time.Second).Format(time.RFC3339)

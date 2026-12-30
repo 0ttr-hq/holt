@@ -332,6 +332,7 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 	staleDays := fs.Int("stale-days", distill.DefaultStaleDays, "Days without access before decaying access_count")
 	decayFactor := fs.Float64("decay-factor", distill.DefaultDecayFactor, "Multiplicative decay factor for stale access_count")
 	pruneThreshold := fs.Float64("prune-threshold", distill.DefaultPruneThreshold, "Minimum relevance score to keep a memory (0 disables pruning)")
+	archiveInactiveDays := fs.Int("archive-inactive-days", store.DefaultArchiveInactiveDays, "Days of inactivity before soft-archiving memories (<0 disables archival)")
 	llmTimeout := fs.Float64("llm-timeout", distill.DefaultLLMTimeout.Seconds(), "Ollama LLM request timeout in seconds")
 	embedTimeout := fs.Float64("embed-timeout", envFloatOrDefault("OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama embed timeout in seconds")
 
@@ -387,12 +388,13 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 	defer func() { _ = st.Close() }()
 
 	cfg := distill.Config{
-		DedupThreshold: *dedupThreshold,
-		StaleDays:      *staleDays,
-		DecayFactor:    *decayFactor,
-		PruneThreshold: *pruneThreshold,
-		DryRun:         *dryRun,
-		Bucket:         bucketClean,
+		DedupThreshold:      *dedupThreshold,
+		StaleDays:           *staleDays,
+		DecayFactor:         *decayFactor,
+		PruneThreshold:      *pruneThreshold,
+		ArchiveInactiveDays: *archiveInactiveDays,
+		DryRun:              *dryRun,
+		Bucket:              bucketClean,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
