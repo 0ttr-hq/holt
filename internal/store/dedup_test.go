@@ -45,7 +45,7 @@ func TestPassiveDedupMergesAboveThreshold(t *testing.T) {
 		Bucket:        "team",
 		Scope:         "backend",
 		Title:         "Deploy port config",
-		Content:       "Holt runs on vanservium port 8792.",
+		Content:       "Holt runs on memory.example.local port 8792.",
 		Tags:          []string{"deploy", "ports"},
 		SourceHarness: "agent-a",
 	})
@@ -61,7 +61,7 @@ func TestPassiveDedupMergesAboveThreshold(t *testing.T) {
 		Bucket:        "team",
 		Scope:         "backend",
 		Title:         "Deployment port note",
-		Content:       "Holt runs on vanservium port 8792 with nomic-embed-text.",
+		Content:       "Holt runs on memory.example.local port 8792 with nomic-embed-text.",
 		Tags:          []string{"ports", "ollama"},
 		SourceHarness: "agent-b",
 	})
@@ -237,7 +237,7 @@ func TestPassiveDedupShorterParaphraseDoesNotOverwriteLonger(t *testing.T) {
 	}
 	defer st.Close()
 
-	richContent := "Holt runs on vanservium port 8792 behind Caddy with SQLite WAL mode, synchronous=NORMAL, and nomic-embed-text embeddings served by local Ollama on port 11434."
+	richContent := "Holt runs on memory.example.local port 8792 behind Caddy with SQLite WAL mode, synchronous=NORMAL, and nomic-embed-text embeddings served by local Ollama on port 11434."
 	original, created, err := st.UpsertMemory(ctx, UpsertInput{
 		Bucket:        "team",
 		Scope:         "infra",

@@ -10,7 +10,7 @@ Holt `--webhook-url` events and posts formatted messages to Fluxer channel
 | --- | --- |
 | [`webhook_bridge.go`](webhook_bridge.go) | Standalone HTTP bridge server (Go stdlib only) |
 | [`webhook_bridge_test.go`](webhook_bridge_test.go) | Unit and integration tests using `httptest` |
-| [`holt-webhook-bridge.service`](holt-webhook-bridge.service) | `systemd --user` service unit for `vanservium` |
+| [`holt-webhook-bridge.service`](holt-webhook-bridge.service) | `systemd --user` service unit for your host |
 
 ## Message Format
 
@@ -26,11 +26,13 @@ Incoming JSON events:
 }
 ```
 
-Supported `event` values and emoji indicators:
+Supported `event` values and output headers:
 
-- `create` → `📝 **Created memory**`
-- `update` → `✏️ **Updated memory**`
-- `delete` → `🗑️ **Deleted memory**`
+```text
+create -> 📝 **Created memory**
+update -> ✏️ **Updated memory**
+delete -> 🗑️ **Deleted memory**
+```
 
 Example message posted to Fluxer:
 
@@ -61,8 +63,8 @@ CLI flags override environment variables:
 | `--fluxer-url` | `FLUXER_URL` | `https://chat.0ttr.com` |
 | `--channel-id` | `FLUXER_CHANNEL_ID` | `1585215265359003648` |
 | `--timeout` | `FLUXER_TIMEOUT` | `10` (seconds) |
-| — | `FLUXER_BOT_TOKEN` | *(required, or use file below)* |
-| — | `FLUXER_BOT_TOKEN_FILE` | *(optional path to token file)* |
+| - | `FLUXER_BOT_TOKEN` | *(required, or use file below)* |
+| - | `FLUXER_BOT_TOKEN_FILE` | *(optional path to token file)* |
 
 ## Endpoints
 
@@ -75,7 +77,7 @@ Returns `400` for malformed JSON or unsupported events, `405` for wrong HTTP
 methods, `413` for payloads larger than 1 MiB, and `502` if Fluxer rejects or
 fails the upstream request (the bot token is never included in responses or logs).
 
-## Setup on `vanservium` (systemd user service)
+## Setup on your host (systemd user service)
 
 ### 1. Build and install the binary
 
@@ -118,7 +120,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now holt-webhook-bridge
 ```
 
-To keep the user service running across logouts/reboots on `vanservium`:
+To keep the user service running across logouts/reboots on your host:
 
 ```bash
 loginctl enable-linger "$USER"
