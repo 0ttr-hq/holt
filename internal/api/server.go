@@ -16,6 +16,7 @@ import (
 
 	"github.com/0ttr-hq/holt/internal/store"
 	holtsync "github.com/0ttr-hq/holt/internal/sync"
+	"github.com/0ttr-hq/holt/internal/telemetry"
 )
 
 // MaxBodyBytes limits JSON request bodies to 2 MiB.
@@ -27,6 +28,7 @@ type Option func(*serverConfig)
 type serverConfig struct {
 	webhookURL    string
 	webhookClient *http.Client
+	telemetryFn   func(event string)
 }
 
 // WithWebhookURL configures an HTTP endpoint that receives POSTed JSON events
@@ -44,13 +46,23 @@ func WithWebhookClient(client *http.Client) Option {
 	}
 }
 
+// WithTelemetry configures an optional callback invoked with coarse allowlisted
+// event names when API requests succeed. No request body, query, ID, or header
+// value is ever passed to fn.
+func WithTelemetry(fn func(event string)) Option {
+	return func(cfg *serverConfig) {
+		cfg.telemetryFn = fn
+	}
+}
+
 // Server implements Holt's HTTP API.
 type Server struct {
-	store     *store.Store
-	syncMgr   *holtsync.Manager
-	authToken string
-	logger    *slog.Logger
-	webhooks  *webhookDispatcher
+	store       *store.Store
+	syncMgr     *holtsync.Manager
+	authToken   string
+	logger      *slog.Logger
+	webhooks    *webhookDispatcher
+	telemetryFn func(event string)
 }
 
 // NewServer creates a new HTTP API handler backed by st and authToken.
@@ -65,11 +77,18 @@ func NewServer(st *store.Store, authToken string, logger *slog.Logger, opts ...O
 		}
 	}
 	return &Server{
-		store:     st,
-		syncMgr:   holtsync.NewManager(st),
-		authToken: authToken,
-		logger:    logger,
-		webhooks:  newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
+		store:       st,
+		syncMgr:     holtsync.NewManager(st),
+		authToken:   authToken,
+		logger:      logger,
+		webhooks:    newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
+		telemetryFn: cfg.telemetryFn,
+	}
+}
+
+func (s *Server) recordTelemetry(event string) {
+	if s.telemetryFn != nil {
+		s.telemetryFn(event)
 	}
 }
 
@@ -424,10 +443,13 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 
 	status := http.StatusOK
 	eventType := "update"
+	telemetryEvent := telemetry.EventAPIMemoryUpdate
 	if created {
 		status = http.StatusCreated
 		eventType = "create"
+		telemetryEvent = telemetry.EventAPIMemoryCreate
 	}
+	s.recordTelemetry(telemetryEvent)
 	s.webhooks.Emit(WebhookEvent{
 		Event:     eventType,
 		MemoryID:  res.ID,
@@ -551,6 +573,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.recordTelemetry(telemetry.EventAPIMemorySearch)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -595,6 +618,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.recordTelemetry(telemetry.EventAPIMemoryIndex)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -636,6 +660,7 @@ func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.recordTelemetry(telemetry.EventAPIMemoryBatch)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -649,6 +674,7 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, id s
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory not found"})
 		return
 	}
+	s.recordTelemetry(telemetry.EventAPIMemoryDelete)
 	s.webhooks.Emit(WebhookEvent{
 		Event:     "delete",
 		MemoryID:  deletedMem.ID,
@@ -680,6 +706,7 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.recordTelemetry(telemetry.EventAPIAnalytics)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -735,6 +762,7 @@ func (s *Server) handleSyncSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.recordTelemetry(telemetry.EventAPISyncSnapshot)
 	w.Header().Set("Content-Type", "application/vnd.sqlite3")
 	w.Header().Set("Content-Disposition", `attachment; filename="holt-snapshot.db"`)
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))

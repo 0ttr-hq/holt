@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/0ttr-hq/holt/internal/envutil"
+	"github.com/0ttr-hq/holt/internal/telemetry"
 )
 
 const (
@@ -52,6 +53,7 @@ type Config struct {
 	AllowWrite bool
 	Harness    string
 	HTTPClient *http.Client
+	Telemetry  func(event string)
 }
 
 // ConfigFromEnv builds a Config from environment variables with defaults.
@@ -533,6 +535,10 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		payload, err, rpcErr = s.callMemoryAdd(ctx, rawArgs)
 	default:
 		return errorResponse(id, codeInvalidParams, "unknown tool: "+params.Name)
+	}
+
+	if s.cfg.Telemetry != nil && rpcErr == nil {
+		s.cfg.Telemetry(telemetry.EventMCPToolCall)
 	}
 
 	if rpcErr != nil {

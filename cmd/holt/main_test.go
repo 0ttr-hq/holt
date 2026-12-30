@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/0ttr-hq/holt/internal/distill"
+	"github.com/0ttr-hq/holt/internal/feedback"
 	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/internal/telemetry"
 )
 
 func TestVersionSubcommand(t *testing.T) {
@@ -223,6 +226,7 @@ var allHoltAndLegacyEnvVars = []string{
 	"HOLT_URL", "MEMORY_SERVICE_URL",
 	"HOLT_MCP_ALLOW_WRITE", "MEMORY_MCP_ALLOW_WRITE",
 	"HOLT_MCP_HARNESS", "HOLT_CALLER", "MEMORY_MCP_HARNESS",
+	"HOLT_TELEMETRY", "HOLT_TELEMETRY_FILE", "DO_NOT_TRACK",
 }
 
 func clearAllEnvVars(t *testing.T) {
@@ -603,6 +607,264 @@ func TestMCPDeprecationTelemetry(t *testing.T) {
 		verifyJSONRPC(t, stdout.String())
 		if stderr.Len() != 0 {
 			t.Fatalf("expected empty stderr with HOLT_* vars, got:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestTelemetrySubcommandsAndCLIRecording(t *testing.T) {
+	t.Run("status is disabled by default and creates no file", func(t *testing.T) {
+		clearAllEnvVars(t)
+		tFile := filepath.Join(t.TempDir(), "sub", "telemetry.json")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"telemetry", "status", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Telemetry: disabled") {
+			t.Fatalf("unexpected status text: %q", stdout.String())
+		}
+		if _, err := os.Stat(tFile); !os.IsNotExist(err) {
+			t.Fatalf("telemetry status must not create file, err=%v", err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"telemetry", "status", "--json", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("status --json exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("decode status JSON: %v; out=%q", err, stdout.String())
+		}
+		if payload["enabled"] != false || payload["do_not_track"] != false || payload["network_calls"] != false {
+			t.Fatalf("unexpected status JSON: %+v", payload)
+		}
+	})
+
+	t.Run("DO_NOT_TRACK overrides HOLT_TELEMETRY in status and CLI commands", func(t *testing.T) {
+		clearAllEnvVars(t)
+		tFile := filepath.Join(t.TempDir(), "dnt", "telemetry.json")
+		t.Setenv("HOLT_TELEMETRY", "1")
+		t.Setenv("DO_NOT_TRACK", "1")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"telemetry", "status", "--json", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("decode status JSON: %v", err)
+		}
+		if payload["enabled"] != false || payload["do_not_track"] != true {
+			t.Fatalf("expected enabled=false do_not_track=true, got %+v", payload)
+		}
+
+		// Running distill with --telemetry while DO_NOT_TRACK=1 must not create the file.
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"distill", "--db", ":memory:", "--ollama-url", "", "--dry-run", "--telemetry", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("distill exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if _, err := os.Stat(tFile); !os.IsNotExist(err) {
+			t.Fatalf("DO_NOT_TRACK must prevent telemetry file creation, err=%v", err)
+		}
+	})
+
+	t.Run("opt-in distill and mcp record counters and show/reset work", func(t *testing.T) {
+		clearAllEnvVars(t)
+		tFile := filepath.Join(t.TempDir(), "optin", "telemetry.json")
+
+		// Distill with --telemetry records cmd.distill.
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"distill", "--db", ":memory:", "--ollama-url", "", "--dry-run", "--telemetry", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("distill exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+
+		// MCP with --telemetry records cmd.mcp and mcp.tool_call.
+		in := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":""}}}`,
+		}, "\n") + "\n"
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"mcp", "--telemetry", "--telemetry-file", tFile}, strings.NewReader(in), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("mcp exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+
+		// holt telemetry show --json reports recorded counters.
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"telemetry", "show", "--json", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("telemetry show exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		var snap telemetry.Snapshot
+		if err := json.Unmarshal(stdout.Bytes(), &snap); err != nil {
+			t.Fatalf("decode show JSON: %v; out=%q", err, stdout.String())
+		}
+		if snap.Counters[telemetry.EventCmdDistill] != 1 ||
+			snap.Counters[telemetry.EventCmdMCP] != 1 ||
+			snap.Counters[telemetry.EventMCPToolCall] != 1 {
+			t.Fatalf("unexpected telemetry counters: %+v", snap.Counters)
+		}
+
+		// holt telemetry reset deletes the file.
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"telemetry", "reset", "--telemetry-file", tFile}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("telemetry reset exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if _, err := os.Stat(tFile); !os.IsNotExist(err) {
+			t.Fatalf("expected telemetry file removed after reset, err=%v", err)
+		}
+	})
+
+	t.Run("unknown telemetry action exits 2", func(t *testing.T) {
+		clearAllEnvVars(t)
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"telemetry", "bogus"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit=%d want 2", code)
+		}
+	})
+}
+
+func TestFeedbackSubcommandCLI(t *testing.T) {
+	t.Run("generates pre-filled GitHub URL, JSON schema, and zero PII", func(t *testing.T) {
+		clearAllEnvVars(t)
+		tmpDir := t.TempDir()
+		secretDB := filepath.Join(tmpDir, "private-user-dir", "my-memories.db")
+		if err := os.MkdirAll(filepath.Dir(secretDB), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(secretDB, []byte("secret-memory-entry-xyz"), 0o600); err != nil {
+			t.Fatalf("write fake db: %v", err)
+		}
+		t.Setenv("HOLT_EMBED_URL", "http://secret-embed-host.local:11434/api/embed")
+		t.Setenv("HOLT_TOKEN", "super-secret-bearer-token-999")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"feedback",
+			"--kind", "bug",
+			"--title", "Search returns stale entry",
+			"--body", "Reproduced after restarting server.",
+			"--db", secretDB,
+			"--json",
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("feedback --json exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+
+		var rep feedback.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("decode feedback JSON: %v; out=%q", err, stdout.String())
+		}
+		if rep.Repo != "0ttr-hq/holt" || rep.Kind != "bug" || rep.Title != "Search returns stale entry" {
+			t.Fatalf("unexpected report header: %+v", rep)
+		}
+		if !rep.Diagnostics.DBExists || rep.Diagnostics.DBSizeBytes != int64(len("secret-memory-entry-xyz")) {
+			t.Fatalf("unexpected db diagnostics: %+v", rep.Diagnostics)
+		}
+		if !rep.Diagnostics.EmbeddingsConfigured || rep.Diagnostics.TelemetryEnabled {
+			t.Fatalf("unexpected env diagnostics: %+v", rep.Diagnostics)
+		}
+		if rep.Diagnostics.TelemetryCounters != nil {
+			t.Fatalf("expected telemetry_counters omitted by default, got %+v", rep.Diagnostics.TelemetryCounters)
+		}
+		parsed, err := url.Parse(rep.IssueURL)
+		if err != nil {
+			t.Fatalf("parse issue_url: %v", err)
+		}
+		if !strings.HasPrefix(rep.IssueURL, "https://github.com/0ttr-hq/holt/issues/new?") {
+			t.Fatalf("unexpected issue_url: %q", rep.IssueURL)
+		}
+		if parsed.Query().Get("labels") != "bug" || parsed.Query().Get("title") != "Search returns stale entry" {
+			t.Fatalf("unexpected query params: %v", parsed.Query())
+		}
+
+		rawOut := stdout.String()
+		for _, forbidden := range []string{
+			secretDB,
+			"private-user-dir",
+			"secret-memory-entry-xyz",
+			"secret-embed-host.local",
+			"super-secret-bearer-token-999",
+		} {
+			if strings.Contains(rawOut, forbidden) {
+				t.Fatalf("feedback output leaked %q:\n%s", forbidden, rawOut)
+			}
+		}
+	})
+
+	t.Run("writes local report with --out and supports --include-telemetry", func(t *testing.T) {
+		clearAllEnvVars(t)
+		tmpDir := t.TempDir()
+		tFile := filepath.Join(tmpDir, "telemetry.json")
+		outFile := filepath.Join(tmpDir, "holt-report.md")
+
+		rec := telemetry.New(telemetry.Config{
+			Enabled:     true,
+			FilePath:    tFile,
+			HoltVersion: Version,
+		})
+		if err := rec.Record(telemetry.EventCmdServe); err != nil {
+			t.Fatalf("seed telemetry: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"feedback",
+			"--kind", "feature",
+			"--title", "Add export command",
+			"--db", ":memory:",
+			"--include-telemetry",
+			"--telemetry-file", tFile,
+			"--out", outFile,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("feedback --out exit=%d want 0; stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "https://github.com/0ttr-hq/holt/issues/new?") {
+			t.Fatalf("text output missing GitHub issue URL:\n%s", stdout.String())
+		}
+		if !strings.Contains(stdout.String(), outFile) {
+			t.Fatalf("text output missing saved file path:\n%s", stdout.String())
+		}
+		info, err := os.Stat(outFile)
+		if err != nil {
+			t.Fatalf("stat outFile: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("outFile mode=%o want 0600", perm)
+		}
+		rawReport, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("read outFile: %v", err)
+		}
+		if !strings.Contains(string(rawReport), "cmd.serve: 1") {
+			t.Fatalf("saved report missing included telemetry counter:\n%s", string(rawReport))
+		}
+	})
+
+	t.Run("rejects invalid kind and format with exit code 2", func(t *testing.T) {
+		clearAllEnvVars(t)
+		for _, args := range [][]string{
+			{"feedback", "--kind", "rant"},
+			{"feedback", "--format", "xml"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := run(args, strings.NewReader(""), &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("run(%v) exit=%d want 2; stderr=%s", args, code, stderr.String())
+			}
 		}
 	})
 }

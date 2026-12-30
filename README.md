@@ -68,6 +68,8 @@ curl -s http://127.0.0.1:8790/healthz
 | `holt [flags]` | Default alias for `holt serve [flags]` (backwards compatible) |
 | `holt mcp [flags]` | Run the built-in MCP JSON-RPC 2.0 stdio server |
 | `holt distill [flags]` | Run nightly memory consolidation (dedup, LLM distill, decay, prune) |
+| `holt telemetry [status\|show\|reset]` | Inspect or reset strictly opt-in local usage counters |
+| `holt feedback [flags]` | Generate a pre-filled GitHub issue URL and local diagnostic report |
 | `holt version` | Print `holt 1.0.0` |
 
 ## Configuration
@@ -93,6 +95,8 @@ CLI flags override environment variables:
 | `--dedup-threshold` | `HOLT_DEDUP_THRESHOLD` | `0.92` *(`0` disables)* |
 | `--dedup-mode` | `HOLT_DEDUP_MODE` | `merge` *(`merge` or `link`)* |
 | `--require-provenance` | `HOLT_REQUIRE_PROVENANCE` | `false` *(`1` or `true` enables)* |
+| `--telemetry` | `HOLT_TELEMETRY` | `false` *(opt-in, local-only; overridden by `DO_NOT_TRACK=1`)* |
+| `--telemetry-file` | `HOLT_TELEMETRY_FILE` | `~/.holt/telemetry.json` |
 
 Pass `--ollama-url ""` or set `HOLT_EMBED_URL=""` (or deprecated `OLLAMA_EMBED_URL=""`) to disable vector embeddings and run in FTS5-only mode. Existing SQLite databases created by earlier releases are upgraded in place on startup without data loss.
 
@@ -124,6 +128,8 @@ Run nightly memory consolidation against a Holt SQLite database:
 | `--stale-days` | *(none)* | `30` |
 | `--decay-factor` | *(none)* | `0.5` |
 | `--prune-threshold` | *(none)* | `0.5` |
+| `--telemetry` | `HOLT_TELEMETRY` | `false` *(opt-in, local-only; overridden by `DO_NOT_TRACK=1`)* |
+| `--telemetry-file` | `HOLT_TELEMETRY_FILE` | `~/.holt/telemetry.json` |
 
 ### MCP stdio server (`holt mcp`)
 
@@ -148,6 +154,8 @@ Add Holt to any MCP-compatible client configuration:
 | `-token-file` | `HOLT_TOKEN_FILE` (`MEMORY_SERVICE_TOKEN_FILE`) | *(unset)* |
 | `-allow-write` | `HOLT_MCP_ALLOW_WRITE` (`MEMORY_MCP_ALLOW_WRITE`; `"1"` or `"true"` enables) | `false` |
 | `-harness` | `HOLT_MCP_HARNESS` or `HOLT_CALLER` (`MEMORY_MCP_HARNESS`) | `mcp` |
+| `--telemetry` | `HOLT_TELEMETRY` | `false` *(opt-in, local-only; overridden by `DO_NOT_TRACK=1`)* |
+| `--telemetry-file` | `HOLT_TELEMETRY_FILE` | `~/.holt/telemetry.json` |
 
 Every request sends `X-Holt-Caller: <harness>` and `memory_add` stamps `source_harness` with the same value.
 
@@ -277,6 +285,73 @@ curl -s -X POST http://127.0.0.1:8790/sync/checkpoint \
 
 `GET /sync/snapshot` streams `application/vnd.sqlite3` with `Content-Disposition: attachment; filename="holt-snapshot.db"`, `X-Holt-Memories-Count`, and `X-Holt-Snapshot-Time` headers.
 
+## Privacy & Opt-In Telemetry
+
+Holt telemetry is disabled by default, runs locally with zero network calls, and honors `DO_NOT_TRACK=1`.
+
+When disabled, Holt never creates or modifies the telemetry file or its parent directory. Setting `DO_NOT_TRACK=1` (or case-insensitive `DO_NOT_TRACK=true`) always disables telemetry, even if `HOLT_TELEMETRY=1` or `--telemetry` is set.
+
+Holt collects zero PII and zero memory contents. It never records hostnames, usernames, IP addresses, file paths, bearer tokens, search queries, or memory titles and contents. Only a strict allowlist of coarse event counters is accepted; unknown event names are ignored:
+
+- `cmd.serve`, `cmd.mcp`, `cmd.distill`, `cmd.feedback`
+- `api.memory_create`, `api.memory_update`, `api.memory_delete`, `api.memory_search`, `api.memory_index`, `api.memory_batch`, `api.analytics`, `api.sync_snapshot`
+- `mcp.tool_call`
+
+When you opt in, Holt writes atomic updates (mode `0600`) to `~/.holt/telemetry.json` using this schema:
+
+```json
+{
+  "schema_version": 1,
+  "holt_version": "1.0.0",
+  "os": "linux",
+  "arch": "amd64",
+  "updated_date": "2026-12-30",
+  "counters": {
+    "cmd.serve": 1,
+    "api.memory_search": 4
+  }
+}
+```
+
+Enable local counters with an environment variable or per-command flag:
+
+```bash
+export HOLT_TELEMETRY=1
+export HOLT_TELEMETRY_FILE=~/.holt/telemetry.json  # optional override
+./holt serve --telemetry
+```
+
+Inspect or clear local telemetry at any time:
+
+```bash
+./holt telemetry status        # show opt-in state, DO_NOT_TRACK status, and file path
+./holt telemetry status --json # machine-readable status
+./holt telemetry show          # display recorded local counters
+./holt telemetry show --json   # JSON counter snapshot
+./holt telemetry reset         # delete the local telemetry file
+```
+
+## Feedback & Diagnostics (`holt feedback`)
+
+Generate a pre-filled GitHub issue URL and local diagnostic report without making network calls or reading your memory database:
+
+```bash
+# Bug report with pre-filled GitHub issue URL
+./holt feedback --kind bug --title "Search timeout with large database" --body "Steps to reproduce..."
+
+# Feature request or question
+./holt feedback --kind feature --title "Support tag exclusions"
+./holt feedback --kind question --title "WAL checkpoint schedule"
+
+# Machine-readable JSON output
+./holt feedback --kind bug --title "Sync snapshot question" --json
+
+# Save a local Markdown report (mode 0600) and optionally include local telemetry counters
+./holt feedback --kind bug --title "Distill dry-run output" --include-telemetry --out holt-feedback.md
+```
+
+`holt feedback` inspects only non-sensitive runtime diagnostics (`holt_version`, `go_version`, `os`, `arch`, `embeddings_configured`, `telemetry_enabled`, `db_exists`, and `db_size_bytes`). It uses `os.Stat` on `--db` and never opens the database or includes file paths, usernames, embed URLs, tokens, or memory contents in its output. Local telemetry counters are excluded unless you pass `--include-telemetry`.
+
 ## Running with Ollama (optional)
 
 For hybrid vector and FTS5 search, run [Ollama](https://ollama.com/) with an embedding model:
@@ -317,19 +392,21 @@ CGO_ENABLED=0 go test -v ./...
 ## Architecture
 
 ```
-cmd/holt/main.go          Subcommands (serve, mcp, distill, version), flags, graceful shutdown
+cmd/holt/main.go          Subcommands (serve, mcp, distill, telemetry, feedback, version), flags, graceful shutdown
 internal/
   api/server.go           net/http router, bearer auth, JSON and snapshot handlers
   api/webhook.go          Asynchronous create/update/delete webhook dispatcher
   distill/distill.go      Near-duplicate merge, LLM consolidation, decay, and pruning
   distill/llm.go          Ollama /api/chat and /api/generate JSON client
   envutil/envutil.go      Canonical-first env lookup and once-per-startup deprecation warnings
+  feedback/feedback.go    Zero-PII diagnostic reports and pre-filled GitHub issue URL builder
   mcp/server.go           Stdlib-only JSON-RPC 2.0 MCP stdio server (5 tools)
   store/sqlite.go         Pure-Go SQLite store, WAL pragmas, migrations, passive dedup, CRUD
   store/mentions.go       Deterministic entity mention extraction (proper nouns, @handles, org/repo)
   store/search.go         RRF hybrid BM25 + cosine search, recency weighting, FTS5 sanitizer, index
   store/analytics.go      access_log telemetry and top candidate aggregation
   sync/snapshot.go        WAL status, TRUNCATE checkpoint, VACUUM INTO snapshots
+  telemetry/telemetry.go  Strictly opt-in, local-only allowlisted counter storage
   embed/ollama.go         Ollama /api/embed client with timeout and fallback
   vector/cosine.go        Pure-Go cosine similarity
 ```

@@ -54,6 +54,15 @@ jobs:
         run: |
           test "$(./holt version)" = "holt 1.0.0"
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | ./holt mcp | grep -q '"name":"holt"'
+          ./holt telemetry status | grep -qi "disabled"
+          ./holt telemetry status --json | grep -q '"enabled": false'
+          feedback_json=$(./holt feedback --kind bug --title "CI smoke test" --json)
+          echo "$feedback_json" | grep -q 'https://github.com/0ttr-hq/holt/issues/new?'
+          echo "$feedback_json" | grep -q '"holt_version": "1.0.0"'
+          ./holt feedback --kind bug --title "CI smoke test" --out /tmp/holt-feedback-smoke.md >/dev/null
+          test -s /tmp/holt-feedback-smoke.md
+          grep -q "## Diagnostics" /tmp/holt-feedback-smoke.md
+          rm -f /tmp/holt-feedback-smoke.md
           ./holt serve --db :memory: --token ci-test-token --ollama-url "" &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
