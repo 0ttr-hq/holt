@@ -284,32 +284,30 @@ func TestProtocolMethodsAndErrors(t *testing.T) {
 		t.Fatalf("ping failed: %+v", pingResp)
 	}
 
-	// tools/list exposes all 6 tools.
+	// tools/list exposes all 7 tools in exact unified order.
 	listResp := env.rpc(srv, "tools/list", nil, 3)
 	if listResp == nil || listResp.Error != nil {
 		t.Fatalf("tools/list failed: %+v", listResp)
 	}
 	tools := listResp.Result.(map[string]any)["tools"].([]Tool)
-	wantNames := map[string]bool{
-		"memory_search":   false,
-		"memory_list":     false,
-		"memory_index":    false,
-		"memory_fetch":    false,
-		"memory_add":      false,
-		"memory_downrank": false,
+	wantOrder := []string{
+		"memory_search",
+		"memory_list",
+		"memory_index",
+		"memory_fetch",
+		"memory_add",
+		"memory_history",
+		"memory_downrank",
 	}
-	for _, tool := range tools {
-		if _, ok := wantNames[tool.Name]; !ok {
-			t.Fatalf("unexpected tool exposed: %s", tool.Name)
-		}
-		wantNames[tool.Name] = true
-		if tool.InputSchema["type"] != "object" {
-			t.Fatalf("tool %s schema must be object: %+v", tool.Name, tool.InputSchema)
-		}
+	if len(tools) != len(wantOrder) {
+		t.Fatalf("tools/list returned %d tools, want %d", len(tools), len(wantOrder))
 	}
-	for name, seen := range wantNames {
-		if !seen {
-			t.Fatalf("missing expected tool: %s", name)
+	for i, wantName := range wantOrder {
+		if tools[i].Name != wantName {
+			t.Fatalf("tools[%d].Name = %q, want %q", i, tools[i].Name, wantName)
+		}
+		if tools[i].InputSchema["type"] != "object" {
+			t.Fatalf("tool %s schema must be object: %+v", tools[i].Name, tools[i].InputSchema)
 		}
 	}
 

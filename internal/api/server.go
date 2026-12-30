@@ -254,6 +254,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rest := strings.TrimPrefix(path, "/memories/")
+		if strings.HasSuffix(rest, "/history") {
+			memID := strings.TrimSuffix(rest, "/history")
+			if memID == "" || strings.Contains(memID, "/") {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory id"})
+				return
+			}
+			if r.Method != http.MethodGet {
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+				return
+			}
+			s.handleHistory(w, r, memID)
+			return
+		}
 		if strings.HasSuffix(rest, "/supersede") {
 			memID := strings.TrimSuffix(rest, "/supersede")
 			if memID == "" || strings.Contains(memID, "/") {
@@ -826,6 +839,37 @@ func (s *Server) handleListDownranks(w http.ResponseWriter, r *http.Request, id 
 		"memory_id": id,
 		"count":     len(records),
 		"downranks": records,
+	})
+}
+
+const maxHistoryLimit = 500
+
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, id string) {
+	limit := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be a positive integer"})
+			return
+		}
+		limit = min(n, maxHistoryLimit)
+	}
+
+	revisions, err := s.store.ListRevisions(r.Context(), id, limit)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if len(revisions) == 0 {
+		if _, err := s.store.GetMemory(r.Context(), id, "", store.WithNoTrack(true)); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory_id": id,
+		"count":     len(revisions),
+		"revisions": revisions,
 	})
 }
 

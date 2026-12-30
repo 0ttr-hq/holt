@@ -113,7 +113,7 @@ func assertSchemaMatchesFresh(t *testing.T, migrated *Store) {
 	}
 	defer fresh.Close()
 
-	for _, table := range []string{"memories", "memories_fts"} {
+	for _, table := range []string{"memories", "memories_fts", "claims", "memory_revisions"} {
 		gotCols := tableColumnSet(t, migrated.DB(), table)
 		wantCols := tableColumnSet(t, fresh.DB(), table)
 		if !maps.Equal(gotCols, wantCols) {
@@ -595,6 +595,63 @@ func TestMigrationDryRunAllSchemaVersions(t *testing.T) {
 				`INSERT INTO memories VALUES ('m2','personal','global','V7 note','Standard v7 note.','[]','cli',NULL,1,0,NULL,'2026-03-11T00:00:00Z','2026-03-11T00:00:00Z',NULL,'[]','','',NULL,NULL,'world-fact',NULL,NULL,NULL,0,NULL)`,
 				`INSERT INTO memories_fts VALUES ('m1','V7 pinned','Pinned canonical fact for @alice.','core','backend','@alice')`,
 				`INSERT INTO memories_fts VALUES ('m2','V7 note','Standard v7 note.','','global','')`,
+			},
+		},
+		{
+			name: "v8_with_downranks",
+			stmts: []string{
+				`CREATE TABLE memories (
+					id TEXT PRIMARY KEY,
+					bucket TEXT NOT NULL CHECK (bucket IN ('personal', 'team')),
+					scope TEXT NOT NULL,
+					title TEXT NOT NULL,
+					content TEXT NOT NULL,
+					tags_json TEXT NOT NULL,
+					source_harness TEXT NOT NULL,
+					embedding_json TEXT,
+					occurrence_count INTEGER NOT NULL DEFAULT 1,
+					access_count INTEGER NOT NULL DEFAULT 0,
+					last_accessed_at TEXT,
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					expires_at TEXT,
+					mentions TEXT NOT NULL DEFAULT '[]',
+					source_ref TEXT NOT NULL DEFAULT '',
+					author_profile TEXT NOT NULL DEFAULT '',
+					verified_at TEXT,
+					related_id TEXT,
+					tier TEXT NOT NULL DEFAULT 'world-fact',
+					valid_at TEXT,
+					invalid_at TEXT,
+					archived_at TEXT,
+					pinned INTEGER NOT NULL DEFAULT 0,
+					locked_until TEXT
+				)`,
+				`CREATE INDEX idx_memories_bucket_scope ON memories(bucket, scope)`,
+				`CREATE INDEX idx_memories_updated_at ON memories(updated_at DESC)`,
+				`CREATE INDEX idx_memories_expires_at ON memories(expires_at)`,
+				`CREATE INDEX idx_memories_tier ON memories(tier)`,
+				`CREATE INDEX idx_memories_validity ON memories(valid_at, invalid_at)`,
+				`CREATE INDEX idx_memories_archived_at ON memories(archived_at)`,
+				`CREATE TABLE memory_downranks (
+					memory_id TEXT NOT NULL,
+					domain_tag TEXT NOT NULL,
+					count INTEGER NOT NULL DEFAULT 1,
+					weight REAL,
+					reason TEXT NOT NULL DEFAULT '',
+					caller TEXT NOT NULL DEFAULT '',
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					PRIMARY KEY (memory_id, domain_tag),
+					FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
+				)`,
+				`CREATE INDEX idx_memory_downranks_domain_tag ON memory_downranks(domain_tag)`,
+				`CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, title, content, tags, scope, mentions)`,
+				fmt.Sprintf(`INSERT INTO memories VALUES ('m1','team','backend','V8 downranked','Ledger API port is 9100.','["domain:ops"]','cli','%s',1,2,'2026-05-01T00:00:00Z','2026-04-10T00:00:00Z','2026-05-01T00:00:00Z',NULL,'[]','docs/ops.md','alice','2026-05-01T00:00:00Z',NULL,'world-fact','2026-04-10T00:00:00Z',NULL,NULL,0,NULL)`, embA),
+				`INSERT INTO memories VALUES ('m2','personal','global','V8 note','Standard v8 note.','[]','cli',NULL,1,0,NULL,'2026-04-11T00:00:00Z','2026-04-11T00:00:00Z',NULL,'[]','','',NULL,NULL,'world-fact',NULL,NULL,NULL,0,NULL)`,
+				`INSERT INTO memory_downranks VALUES ('m1','domain:ops',1,0.25,'noisy','cli','2026-05-01T00:00:00Z','2026-05-01T00:00:00Z')`,
+				`INSERT INTO memories_fts VALUES ('m1','V8 downranked','Ledger API port is 9100.','domain:ops','backend','')`,
+				`INSERT INTO memories_fts VALUES ('m2','V8 note','Standard v8 note.','','global','')`,
 			},
 		},
 	}
