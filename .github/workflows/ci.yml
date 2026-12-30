@@ -17,66 +17,12 @@ jobs:
         with:
           go-version: stable
 
-      - name: Check formatting
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "Unformatted files:"
-            echo "$unformatted"
-            exit 1
-          fi
+      - name: Lint
+        run: make lint
 
-      - name: Verify go.mod and go.sum are tidy
-        run: |
-          go mod tidy
-          git diff --exit-code go.mod go.sum
+      - name: Test
+        run: make test
 
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Run Go tests
-        run: CGO_ENABLED=0 go test -v ./...
-
-      - name: Run SQLite migration dry-run and FTS5/vector parity suite
-        run: CGO_ENABLED=0 go test -v -run TestMigration ./internal/store
-
-      - name: Run search quality benchmark (MRR and Recall@5)
-        run: CGO_ENABLED=0 go run ./cmd/holt-eval
-
-      - name: Build static binary
-        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
-
-      - name: Verify static binary
-        run: |
-          file holt
-          ldd_out=$(ldd holt 2>&1 || true)
-          echo "$ldd_out"
-          echo "$ldd_out" | grep -Eq "not a dynamic executable|statically linked"
-
-      - name: Smoke test CLI subcommands
-        run: |
-          test "$(./holt version)" = "holt 1.0.0"
-          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | ./holt mcp | grep -q '"name":"holt"'
-          ./holt telemetry status | grep -qi "disabled"
-          ./holt telemetry status --json | grep -q '"enabled": false'
-          feedback_json=$(./holt feedback --kind bug --title "CI smoke test" --json)
-          echo "$feedback_json" | grep -q 'https://github.com/0ttr-hq/holt/issues/new?'
-          echo "$feedback_json" | grep -q '"holt_version": "1.0.0"'
-          ./holt feedback --kind bug --title "CI smoke test" --out /tmp/holt-feedback-smoke.md >/dev/null
-          test -s /tmp/holt-feedback-smoke.md
-          grep -q "## Diagnostics" /tmp/holt-feedback-smoke.md
-          rm -f /tmp/holt-feedback-smoke.md
-          ./holt serve --db :memory: --token ci-test-token --ollama-url "" &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:8790/healthz >/dev/null; then
-              curl -sf http://127.0.0.1:8790/healthz
-              echo ""
-              exit 0
-            fi
-            sleep 0.25
-          done
-          echo "holt failed to pass /healthz smoke test" >&2
-          exit 1
+      - name: Smoke test
+        run: make smoke
 
