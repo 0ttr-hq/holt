@@ -11,3 +11,5 @@ build/
 *.db-wal
 *.db-shm
 .venv/
+bench-results.json
+bench-results.md
