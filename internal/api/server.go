@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0ttr-hq/holt/internal/store"
 	holtsync "github.com/0ttr-hq/holt/internal/sync"
@@ -26,9 +27,10 @@ const MaxBodyBytes int64 = 2 * 1024 * 1024
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	webhookURL    string
-	webhookClient *http.Client
-	telemetryFn   func(event string)
+	webhookURL      string
+	webhookClient   *http.Client
+	telemetryFn     func(event string)
+	throttleStatsFn func() ThrottleMetrics
 }
 
 // WithWebhookURL configures an HTTP endpoint that receives POSTed JSON events
@@ -57,12 +59,15 @@ func WithTelemetry(fn func(event string)) Option {
 
 // Server implements Holt's HTTP API.
 type Server struct {
-	store       *store.Store
-	syncMgr     *holtsync.Manager
-	authToken   string
-	logger      *slog.Logger
-	webhooks    *webhookDispatcher
-	telemetryFn func(event string)
+	store           *store.Store
+	syncMgr         *holtsync.Manager
+	authToken       string
+	logger          *slog.Logger
+	webhooks        *webhookDispatcher
+	telemetryFn     func(event string)
+	latency         *latencyTracker
+	throttles       *throttleTracker
+	throttleStatsFn func() ThrottleMetrics
 }
 
 // NewServer creates a new HTTP API handler backed by st and authToken.
@@ -77,12 +82,15 @@ func NewServer(st *store.Store, authToken string, logger *slog.Logger, opts ...O
 		}
 	}
 	return &Server{
-		store:       st,
-		syncMgr:     holtsync.NewManager(st),
-		authToken:   authToken,
-		logger:      logger,
-		webhooks:    newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
-		telemetryFn: cfg.telemetryFn,
+		store:           st,
+		syncMgr:         holtsync.NewManager(st),
+		authToken:       authToken,
+		logger:          logger,
+		webhooks:        newWebhookDispatcher(cfg.webhookURL, cfg.webhookClient, logger),
+		telemetryFn:     cfg.telemetryFn,
+		latency:         newLatencyTracker(defaultLatencyBufferCapacity),
+		throttles:       newThrottleTracker(),
+		throttleStatsFn: cfg.throttleStatsFn,
 	}
 }
 
@@ -178,6 +186,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleAnalytics(w, r)
+		return
+
+	case "/metrics":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.requireAuth(w, r) {
+			return
+		}
+		s.handleMetrics(w, r)
 		return
 
 	case "/sync/status":
@@ -574,6 +593,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	res, err := s.store.Search(r.Context(), store.SearchParams{
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
@@ -588,10 +608,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		RRFK:                rrfK,
 		RecencyHalfLifeDays: halfLifeDays,
 	})
+	elapsed := time.Since(start)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.latency.Record(elapsed)
 	s.recordTelemetry(telemetry.EventAPIMemorySearch)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -619,6 +641,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	res, err := s.store.Index(r.Context(), store.IndexParams{
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
@@ -633,10 +656,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		RRFK:                rrfK,
 		RecencyHalfLifeDays: halfLifeDays,
 	})
+	elapsed := time.Since(start)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.latency.Record(elapsed)
 	s.recordTelemetry(telemetry.EventAPIMemoryIndex)
 	writeJSON(w, http.StatusOK, res)
 }

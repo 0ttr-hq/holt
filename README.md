@@ -267,6 +267,15 @@ curl -s "http://127.0.0.1:8790/analytics?bucket=team&since=2026-01-01T00:00:00Z&
 
 Query parameters: `bucket`, `scope`, `since` (ISO-8601 UTC filter on `access_log.accessed_at`), and `limit` (default 20, clamped 1..100). Returns `total_memories`, `total_accesses`, `by_bucket`, `by_scope`, `top_accessed`, `top_occurrences`, `recent_accesses`, and `top_candidates` (ranked by `access_count + occurrence_count` with full `content`).
 
+### Metrics
+
+```bash
+curl -s http://127.0.0.1:8790/metrics \
+  -H "Authorization: Bearer $MEMORY_SERVICE_TOKEN"
+```
+
+Read-only operational metrics endpoint reporting `active_count`, `fts5_count`, `vector_count`, `fts_vector_drift` (`fts5_count - vector_count`), `query_latency_ms` (`p50`, `p95`, `sample_count` over the last 1024 search/index queries), and `throttled_writes` (`total`, `hourly`, `burst`, `by_profile`).
+
 ### WAL and snapshot sync
 
 ```bash
