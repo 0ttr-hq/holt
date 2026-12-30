@@ -31,10 +31,10 @@ import (
 	"github.com/0ttr-hq/holt/internal/telemetry"
 )
 
-const (
-	// Version identifies this Holt release.
-	Version = "1.0.0"
+// Version identifies this Holt release. Overridden at link time via -ldflags.
+var Version = "1.0.0"
 
+const (
 	defaultHost = "127.0.0.1"
 	defaultPort = 8790
 )

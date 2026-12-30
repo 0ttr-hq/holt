@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run GoReleaser in snapshot dry-run mode without publishing'
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - '.goreleaser.yaml'
+      - '.github/workflows/release.yml'
+      - 'install.sh'
+      - 'cmd/holt/**'
+
+jobs:
+  dry-run:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests
+        run: CGO_ENABLED=0 go test ./...
+
+      - name: Run GoReleaser snapshot
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --snapshot --clean
+
+      - name: Verify archives and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
+            matches=(dist/holt_*_"${target}".tar.gz)
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "Expected exactly one archive for ${target}, found ${#matches[@]}" >&2
+              ls -la dist/ >&2
+              exit 1
+            fi
+          done
+
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Verify static linux_amd64 binary and smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          tar -xzf dist/holt_*_linux_amd64.tar.gz -C "$tmp_dir"
+          bin="$tmp_dir/holt"
+          test -x "$bin"
+
+          ldd_out="$(ldd "$bin" 2>&1 || true)"
+          echo "$ldd_out"
+          echo "$ldd_out" | grep -Eq "not a dynamic executable|statically linked"
+
+          ver_out="$("$bin" version)"
+          echo "$ver_out"
+          echo "$ver_out" | grep -Eq '^holt .+'
+          ver="${ver_out#holt }"
+
+          mcp_out="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' | "$bin" mcp)"
+          echo "$mcp_out"
+          echo "$mcp_out" | grep -q '"name":"holt"'
+          echo "$mcp_out" | grep -q "\"version\":\"${ver}\""
+
+      - name: Verify Homebrew formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          formula="dist/homebrew/Formula/holt.rb"
+          test -f "$formula"
+          if grep -q 'depends_on' "$formula"; then
+            echo "Unexpected depends_on found in ${formula}" >&2
+            exit 1
+          fi
+          ruby -c "$formula"
+
+  release:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests
+        run: CGO_ENABLED=0 go test ./...
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

@@ -41,22 +41,50 @@ Holt ships the full agent memory stack in one static Go binary: SQLite FTS5 and 
 
 ## Quickstart
 
-Build the static binary and start the server:
+### Install with Homebrew (macOS and Linux)
+
+```bash
+brew install 0ttr-hq/tap/holt
+```
+
+### Install with curl (SHA-256 verified)
+
+The installer downloads the release archive for your OS and architecture (`darwin` or `linux`, `amd64` or `arm64`) and verifies its SHA-256 checksum against `checksums.txt` before extracting:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0ttr-hq/holt/main/install.sh | sh
+```
+
+To pin a specific release version:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0ttr-hq/holt/main/install.sh | HOLT_VERSION=v0.1.0 sh
+```
+
+### Build from source
+
+Requires Go 1.24 or newer:
 
 ```bash
 git clone https://github.com/0ttr-hq/holt.git
 cd holt
 
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o holt ./cmd/holt
-
-export MEMORY_SERVICE_TOKEN="$(openssl rand -base64 32)"
-./holt serve
 ```
 
-Verify the server is healthy:
+### Start the server
+
+Generate a bearer token and start Holt:
 
 ```bash
-./holt version
+export HOLT_TOKEN="$(openssl rand -base64 32)"
+holt serve
+```
+
+Verify the binary version and server health:
+
+```bash
+holt version
 curl -s http://127.0.0.1:8790/healthz
 ```
 
