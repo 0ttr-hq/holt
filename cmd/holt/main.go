@@ -400,6 +400,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	tokenFile := fs.String("token-file", envCfg.TokenFile, "Path to file containing bearer auth token")
 	allowWrite := fs.Bool("allow-write", envCfg.AllowWrite, "Enable memory_add and memory_downrank write tools")
 	harness := fs.String("harness", envCfg.Harness, "Caller name sent in X-Holt-Caller and source_harness")
+	profile := fs.String("profile", envCfg.Profile, "Default profile sent in X-Holt-Profile for namespace isolation")
 	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
 	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
 
@@ -424,6 +425,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		TokenFile:  *tokenFile,
 		AllowWrite: *allowWrite,
 		Harness:    *harness,
+		Profile:    *profile,
 		Telemetry:  telRec.RecordBestEffort,
 	}
 

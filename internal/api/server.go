@@ -647,6 +647,25 @@ func isForce(r *http.Request) bool {
 	return isTruthyFlag(r.URL.Query().Get("force")) || isTruthyFlag(r.Header.Get("X-Holt-Force"))
 }
 
+func resolveRequestProfile(r *http.Request) string {
+	if p := strings.TrimSpace(r.URL.Query().Get("profile")); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(r.Header.Get("X-Holt-Profile")); p != "" {
+		return p
+	}
+	caller := strings.TrimSpace(r.Header.Get("X-Holt-Caller"))
+	const profilePrefix = "profile:"
+	if len(caller) >= len(profilePrefix) && strings.EqualFold(caller[:len(profilePrefix)], profilePrefix) {
+		return caller
+	}
+	return ""
+}
+
+func resolveAllScopes(r *http.Request) bool {
+	return parseBoolQueryParam(r.URL.Query().Get("all_scopes")) || isTruthyFlag(r.Header.Get("X-Holt-All-Scopes"))
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, err := parseIntQueryParam(q.Get("limit"), 10)
@@ -675,6 +694,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
 		Scope:               q.Get("scope"),
+		Profile:             resolveRequestProfile(r),
+		AllScopes:           resolveAllScopes(r),
 		Tier:                q.Get("tier"),
 		AsOf:                q.Get("as_of"),
 		IncludeInvalid:      parseBoolQueryParam(q.Get("include_invalid")),
@@ -730,6 +751,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Query:               q.Get("q"),
 		Bucket:              q.Get("bucket"),
 		Scope:               q.Get("scope"),
+		Profile:             resolveRequestProfile(r),
+		AllScopes:           resolveAllScopes(r),
 		Tier:                q.Get("tier"),
 		AsOf:                q.Get("as_of"),
 		IncludeInvalid:      parseBoolQueryParam(q.Get("include_invalid")),
