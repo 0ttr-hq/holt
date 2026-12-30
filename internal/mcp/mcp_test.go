@@ -1079,3 +1079,146 @@ func TestMemoryAddDedupMergeLinkAndThreshold(t *testing.T) {
 		t.Fatalf("expected isError for dedup_mode=invalid")
 	}
 }
+
+func TestMCPBiTemporalTiersAndSupersede(t *testing.T) {
+	env := newMCPTestEnv(t)
+	env.store.SetDedupThreshold(0)
+	srv := env.newServer(func(c *Config) {
+		c.AllowWrite = true
+	})
+
+	// Verify schemas expose the new fields.
+	toolByName := make(map[string]Tool)
+	for _, tool := range Tools() {
+		toolByName[tool.Name] = tool
+	}
+	for _, prop := range []string{"tier", "valid_at", "invalid_at", "supersedes_id"} {
+		props := toolByName["memory_add"].InputSchema["properties"].(map[string]any)
+		if _, ok := props[prop]; !ok {
+			t.Fatalf("expected %q in memory_add schema", prop)
+		}
+	}
+	for _, toolName := range []string{"memory_search", "memory_index"} {
+		props := toolByName[toolName].InputSchema["properties"].(map[string]any)
+		for _, prop := range []string{"tier", "as_of", "include_invalid", "include_archived"} {
+			if _, ok := props[prop]; !ok {
+				t.Fatalf("expected %q in %s schema", prop, toolName)
+			}
+		}
+	}
+
+	t1 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+
+	env.store.SetNowFunc(func() time.Time { return t1 })
+	add1 := env.callTool(srv, "memory_add", map[string]any{
+		"id":             "mcp-bt-1",
+		"bucket":         "team",
+		"scope":          "infra",
+		"tier":           "operational",
+		"title":          "DNS provider v1",
+		"content":        "DNS is hosted on ProviderAlpha.",
+		"valid_at":       t1.Format(time.RFC3339),
+		"source_ref":     "docs/dns.md",
+		"author_profile": "alice",
+	})
+	if isToolError(add1) {
+		t.Fatalf("memory_add v1 failed: %s", resultText(t, add1))
+	}
+	var p1 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, add1)), &p1); err != nil {
+		t.Fatalf("decode p1: %v", err)
+	}
+	if p1["tier"] != "operational" || p1["valid_at"] != t1.Format(time.RFC3339) {
+		t.Fatalf("unexpected v1 payload: %+v", p1)
+	}
+
+	// Supersede v1 via memory_add supersedes_id.
+	env.store.SetNowFunc(func() time.Time { return t2 })
+	add2 := env.callTool(srv, "memory_add", map[string]any{
+		"id":             "mcp-bt-2",
+		"bucket":         "team",
+		"scope":          "infra",
+		"tier":           "world-fact",
+		"title":          "DNS provider v2",
+		"content":        "DNS migrated to ProviderBeta.",
+		"supersedes_id":  "mcp-bt-1",
+		"source_ref":     "docs/dns.md",
+		"author_profile": "bob",
+	})
+	if isToolError(add2) {
+		t.Fatalf("memory_add v2 failed: %s", resultText(t, add2))
+	}
+	var p2 map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, add2)), &p2); err != nil {
+		t.Fatalf("decode p2: %v", err)
+	}
+	if p2["tier"] != "world-fact" || p2["related_id"] != "mcp-bt-1" {
+		t.Fatalf("unexpected v2 payload: %+v", p2)
+	}
+
+	// Default memory_search returns only mcp-bt-2.
+	searchDef := env.callTool(srv, "memory_search", map[string]any{
+		"query":  "DNS",
+		"bucket": "team",
+	})
+	if isToolError(searchDef) {
+		t.Fatalf("memory_search default failed: %s", resultText(t, searchDef))
+	}
+	var sDef map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, searchDef)), &sDef); err != nil {
+		t.Fatalf("decode sDef: %v", err)
+	}
+	if sDef["count"] != float64(1) || sDef["results"].([]any)[0].(map[string]any)["id"] != "mcp-bt-2" {
+		t.Fatalf("expected only mcp-bt-2 in default search, got %+v", sDef)
+	}
+
+	// Point-in-time memory_search as_of before t2 returns mcp-bt-1.
+	searchHist := env.callTool(srv, "memory_search", map[string]any{
+		"query":  "DNS",
+		"bucket": "team",
+		"tier":   "operational",
+		"as_of":  "2026-03-01T00:00:00Z",
+	})
+	if isToolError(searchHist) {
+		t.Fatalf("memory_search as_of failed: %s", resultText(t, searchHist))
+	}
+	var sHist map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, searchHist)), &sHist); err != nil {
+		t.Fatalf("decode sHist: %v", err)
+	}
+	if sHist["count"] != float64(1) || sHist["results"].([]any)[0].(map[string]any)["id"] != "mcp-bt-1" {
+		t.Fatalf("expected mcp-bt-1 at as_of 2026-03-01, got %+v", sHist)
+	}
+
+	// memory_index with include_invalid=true returns both records.
+	idxAll := env.callTool(srv, "memory_index", map[string]any{
+		"query":           "DNS",
+		"bucket":          "team",
+		"include_invalid": true,
+	})
+	if isToolError(idxAll) {
+		t.Fatalf("memory_index include_invalid failed: %s", resultText(t, idxAll))
+	}
+	var iAll map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, idxAll)), &iAll); err != nil {
+		t.Fatalf("decode iAll: %v", err)
+	}
+	if iAll["count"] != float64(2) {
+		t.Fatalf("expected 2 index items with include_invalid=true, got %+v", iAll)
+	}
+
+	// Invalid tier / timestamps on memory_add return tool errors.
+	if !isToolError(env.callTool(srv, "memory_add", map[string]any{
+		"bucket": "team", "title": "Bad tier", "content": "C",
+		"tier": "invalid", "source_ref": "s", "author_profile": "a",
+	})) {
+		t.Fatalf("expected isError for invalid tier")
+	}
+	if !isToolError(env.callTool(srv, "memory_add", map[string]any{
+		"bucket": "team", "title": "Bad valid_at", "content": "C",
+		"valid_at": "not-a-ts", "source_ref": "s", "author_profile": "a",
+	})) {
+		t.Fatalf("expected isError for invalid valid_at")
+	}
+}

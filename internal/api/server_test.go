@@ -920,3 +920,124 @@ func TestProvenanceAndDedupOptionsHTTP(t *testing.T) {
 		t.Fatalf("expected 201 with full provenance, got %d", st)
 	}
 }
+
+func TestBiTemporalTiersSupersedeAndArchiveHTTP(t *testing.T) {
+	env := newTestEnv(t, ":memory:", testToken)
+	env.store.SetDedupThreshold(0)
+
+	t1 := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 7, 10, 0, 0, 0, 0, time.UTC)
+
+	env.store.SetNowFunc(func() time.Time { return t1 })
+
+	// Create operational memory v1 with explicit valid_at.
+	status, v1, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":       "http-bt-v1",
+		"bucket":   "team",
+		"scope":    "ops",
+		"tier":     "operational",
+		"title":    "Deploy region v1",
+		"content":  "Primary deploy region is us-east-1.",
+		"valid_at": t1.Format(time.RFC3339),
+	}, testToken, true)
+	if status != http.StatusCreated || v1["tier"] != "operational" || v1["valid_at"] != t1.Format(time.RFC3339) {
+		t.Fatalf("create v1 failed: %d %+v", status, v1)
+	}
+
+	// Create ephemeral stale memory at t1 (to be archived at t3).
+	status, stale, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":      "http-bt-stale",
+		"bucket":  "team",
+		"scope":   "ops",
+		"tier":    "ephemeral",
+		"title":   "Temporary deploy note",
+		"content": "Deploy canary check for us-east-1.",
+	}, testToken, true)
+	if status != http.StatusCreated || stale["tier"] != "ephemeral" {
+		t.Fatalf("create stale failed: %d %+v", status, stale)
+	}
+
+	// Create v2 superseding v1 via supersedes_id at t2.
+	env.store.SetNowFunc(func() time.Time { return t2 })
+	status, v2, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":            "http-bt-v2",
+		"bucket":        "team",
+		"scope":         "ops",
+		"tier":          "world-fact",
+		"title":         "Deploy region v2",
+		"content":       "Primary deploy region moved to us-west-2.",
+		"supersedes_id": "http-bt-v1",
+	}, testToken, true)
+	if status != http.StatusCreated || v2["tier"] != "world-fact" || v2["related_id"] != "http-bt-v1" {
+		t.Fatalf("create v2 superseding v1 failed: %d %+v", status, v2)
+	}
+
+	// Default search excludes superseded v1.
+	status, searchDef, _ := env.doJSON(http.MethodGet, "/memories/search?q=deploy+region&bucket=team&tier=world-fact", nil, testToken, true)
+	if status != http.StatusOK || searchDef["count"] != float64(1) {
+		t.Fatalf("tier=world-fact search failed: %d %+v", status, searchDef)
+	}
+	r0 := searchDef["results"].([]any)[0].(map[string]any)
+	if r0["id"] != "http-bt-v2" || r0["tier"] != "world-fact" {
+		t.Fatalf("unexpected world-fact search result: %+v", r0)
+	}
+
+	// Point-in-time search as_of between t1 and t2 returns v1.
+	asOfMid := url.QueryEscape("2026-02-01T00:00:00Z")
+	status, searchAsOf, _ := env.doJSON(http.MethodGet, "/memories/search?q=deploy+region&bucket=team&tier=operational&as_of="+asOfMid, nil, testToken, true)
+	if status != http.StatusOK || searchAsOf["count"] != float64(1) {
+		t.Fatalf("as_of search failed: %d %+v", status, searchAsOf)
+	}
+	if searchAsOf["results"].([]any)[0].(map[string]any)["id"] != "http-bt-v1" {
+		t.Fatalf("expected http-bt-v1 at as_of mid, got %+v", searchAsOf)
+	}
+
+	// Index with include_invalid=true returns both v1 and v2 for deploy region.
+	status, idxInc, _ := env.doJSON(http.MethodGet, "/memories/index?q=Primary+deploy+region&bucket=team&include_invalid=true", nil, testToken, true)
+	if status != http.StatusOK || idxInc["count"].(float64) < 2 {
+		t.Fatalf("index include_invalid=true failed: %d %+v", status, idxInc)
+	}
+
+	// POST /memories/{id}/supersede with empty body sets invalid_at to now.
+	status, supResp, _ := env.doJSON(http.MethodPost, "/memories/http-bt-v2/supersede", nil, testToken, true)
+	if status != http.StatusOK || supResp["invalid_at"] != t2.Format(time.RFC3339) {
+		t.Fatalf("POST /memories/{id}/supersede failed: %d %+v", status, supResp)
+	}
+
+	// POST /memories/{id}/supersede for missing id returns 404.
+	status, _, _ = env.doJSON(http.MethodPost, "/memories/missing-id/supersede", map[string]any{}, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for supersede missing id, got %d", status)
+	}
+
+	// Advance clock to t3 (> 90 days after t1) and call POST /memories/archive with empty body.
+	env.store.SetNowFunc(func() time.Time { return t3 })
+	status, archResp, _ := env.doJSON(http.MethodPost, "/memories/archive", nil, testToken, true)
+	if status != http.StatusOK || archResp["archived_count"] != float64(1) || archResp["inactive_days"] != float64(90) {
+		t.Fatalf("POST /memories/archive failed: %d %+v", status, archResp)
+	}
+
+	// Default search excludes archived memory; include_archived=1 retrieves it.
+	status, searchNoArch, _ := env.doJSON(http.MethodGet, "/memories/search?q=canary&bucket=team", nil, testToken, true)
+	if status != http.StatusOK || searchNoArch["count"] != float64(0) {
+		t.Fatalf("expected 0 results for archived memory by default, got %d %+v", status, searchNoArch)
+	}
+	status, searchWithArch, _ := env.doJSON(http.MethodGet, "/memories/search?q=canary&bucket=team&include_archived=1", nil, testToken, true)
+	if status != http.StatusOK || searchWithArch["count"] != float64(1) {
+		t.Fatalf("expected 1 result with include_archived=1, got %d %+v", status, searchWithArch)
+	}
+
+	// Invalid tier and as_of return 400.
+	for _, path := range []string{
+		"/memories/search?q=deploy&tier=bogus",
+		"/memories/search?q=deploy&as_of=not-a-timestamp",
+		"/memories/index?tier=bogus",
+		"/memories/index?as_of=not-a-timestamp",
+	} {
+		st, _, _ := env.doJSON(http.MethodGet, path, nil, testToken, true)
+		if st != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d want 400", path, st)
+		}
+	}
+}
