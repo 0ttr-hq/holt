@@ -405,3 +405,304 @@ func TestPassiveDedupFastInlineLatency(t *testing.T) {
 		t.Fatalf("100 inline dedup writes took %v, expected well under 5s", elapsed)
 	}
 }
+
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func TestPerWriteDedupThresholdOverrideAndValidation(t *testing.T) {
+	ctx := context.Background()
+
+	// Anchor content is longer than "Similar 0.85 a" so anchor retains its [1,0,0] vector
+	// on merge, while "Similar 0.85 b" also has cosine=0.85 with [1,0,0].
+	vectors := map[string][]float64{
+		"Anchor entry":     {1.0, 0.0, 0.0},
+		"Similar 0.85 a":   {0.85, math.Sqrt(1 - 0.85*0.85), 0.0},
+		"Similar 0.85 b":   {0.85, 0.0, math.Sqrt(1 - 0.85*0.85)},
+		"Identical no-dup": {1.0, 0.0, 0.0},
+	}
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		for prefix, vec := range vectors {
+			if strings.HasPrefix(text, prefix) {
+				return vec, nil
+			}
+		}
+		return []float64{0.0, 1.0, 0.0}, nil
+	}}
+
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	anchor, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Anchor entry",
+		Content: "Primary service port configuration with full operational details.",
+	})
+	if err != nil || !created {
+		t.Fatalf("anchor upsert: created=%v err=%v", created, err)
+	}
+
+	// Lower per-write threshold (0.80) merges cosine=0.85 into anchor.
+	merged, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:         "team",
+		Scope:          "ops",
+		Title:          "Similar 0.85 a",
+		Content:        "Primary service port config note.",
+		DedupThreshold: floatPtr(0.80),
+	})
+	if err != nil {
+		t.Fatalf("merge with lower threshold: %v", err)
+	}
+	if created || !merged.Deduplicated || merged.ID != anchor.ID {
+		t.Fatalf("expected merge into %q, got created=%v res=%+v", anchor.ID, created, merged)
+	}
+	if merged.DedupSimilarity <= 0.80 {
+		t.Fatalf("expected DedupSimilarity > 0.80, got %v", merged.DedupSimilarity)
+	}
+
+	// Higher per-write threshold (0.95) does not merge cosine=0.85.
+	distinct, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:         "team",
+		Scope:          "ops",
+		Title:          "Similar 0.85 b",
+		Content:        "Distinct note above default mismatch.",
+		DedupThreshold: floatPtr(0.95),
+	})
+	if err != nil {
+		t.Fatalf("distinct with higher threshold: %v", err)
+	}
+	if !created || distinct.Deduplicated || distinct.ID == anchor.ID {
+		t.Fatalf("expected distinct creation, got created=%v res=%+v", created, distinct)
+	}
+
+	// Threshold 0 disables dedup even for identical vector (cosine=1.0).
+	noDedup, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:         "team",
+		Scope:          "ops",
+		Title:          "Identical no-dup",
+		Content:        "Exact same vector but dedup disabled.",
+		DedupThreshold: floatPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("upsert with threshold=0: %v", err)
+	}
+	if !created || noDedup.Deduplicated || noDedup.ID == anchor.ID {
+		t.Fatalf("expected threshold=0 to bypass dedup, got created=%v res=%+v", created, noDedup)
+	}
+
+	// Out-of-range and non-finite thresholds return ValidationError.
+	for _, bad := range []float64{-0.01, 1.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		_, _, err := st.UpsertMemory(ctx, UpsertInput{
+			Bucket:         "team",
+			Scope:          "ops",
+			Title:          "Invalid threshold",
+			Content:        "Should fail validation.",
+			DedupThreshold: floatPtr(bad),
+		})
+		var valErr *ValidationError
+		if err == nil || !strings.Contains(err.Error(), "dedup_threshold") {
+			t.Fatalf("expected validation error for threshold=%v, got %v", bad, err)
+		}
+		if _, ok := err.(*ValidationError); !ok && valErr == nil {
+			t.Fatalf("expected *ValidationError for threshold=%v, got %T", bad, err)
+		}
+	}
+}
+
+func TestDedupModeLinkAndValidation(t *testing.T) {
+	ctx := context.Background()
+	vectors := map[string][]float64{
+		"Base memory":   {1.0, 0.0},
+		"Linked memory": {0.96, math.Sqrt(1 - 0.96*0.96)},
+	}
+	emb := mockEmbedder{fn: func(_ context.Context, text string) ([]float64, error) {
+		for prefix, vec := range vectors {
+			if strings.HasPrefix(text, prefix) {
+				return vec, nil
+			}
+		}
+		return []float64{0.0, 1.0}, nil
+	}}
+
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	base, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Base memory",
+		Content:       "Database runs in WAL mode.",
+		SourceRef:     "docs/db.md",
+		AuthorProfile: "alice",
+	})
+	if err != nil || !created {
+		t.Fatalf("base upsert: created=%v err=%v", created, err)
+	}
+
+	linked, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "infra",
+		Title:         "Linked memory",
+		Content:       "SQLite WAL mode is enabled for concurrency.",
+		SourceRef:     "docs/ops.md",
+		AuthorProfile: "bob",
+		DedupMode:     DedupModeLink,
+	})
+	if err != nil {
+		t.Fatalf("link upsert: %v", err)
+	}
+	if !created {
+		t.Fatalf("expected link mode to create a new memory (created=true)")
+	}
+	if !linked.Deduplicated {
+		t.Fatalf("expected Deduplicated=true in link mode, got %+v", linked)
+	}
+	if linked.DedupSimilarity <= DefaultDedupThreshold {
+		t.Fatalf("expected DedupSimilarity > %v, got %v", DefaultDedupThreshold, linked.DedupSimilarity)
+	}
+	if linked.ID == base.ID {
+		t.Fatalf("expected new ID distinct from base %q", base.ID)
+	}
+	if linked.RelatedID == nil || *linked.RelatedID != base.ID {
+		t.Fatalf("expected RelatedID=%q, got %v", base.ID, linked.RelatedID)
+	}
+
+	// Both records persisted and linked memory retains related_id on GetMemory and Search.
+	cnt, err := st.Count(ctx)
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected 2 persisted memories, got cnt=%d err=%v", cnt, err)
+	}
+	got, err := st.GetMemory(ctx, linked.ID, "verify", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("GetMemory linked: %v", err)
+	}
+	if got.RelatedID == nil || *got.RelatedID != base.ID {
+		t.Fatalf("expected persisted RelatedID=%q, got %v", base.ID, got.RelatedID)
+	}
+
+	// Verify access_log recorded dedup_link.
+	var action string
+	if err := st.DB().QueryRowContext(
+		ctx,
+		"SELECT action FROM access_log WHERE memory_id = ? ORDER BY id DESC LIMIT 1",
+		linked.ID,
+	).Scan(&action); err != nil {
+		t.Fatalf("query access_log: %v", err)
+	}
+	if action != "dedup_link" {
+		t.Fatalf("expected access_log action=dedup_link, got %q", action)
+	}
+
+	// Invalid dedup_mode returns ValidationError.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		Bucket:    "team",
+		Scope:     "infra",
+		Title:     "Bad mode",
+		Content:   "Should fail.",
+		DedupMode: "replace",
+	})
+	if err == nil {
+		t.Fatalf("expected error for invalid dedup_mode")
+	}
+	if _, ok := err.(*ValidationError); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+}
+
+func TestPassiveDedupSkipsExpiredVectorCacheEntries(t *testing.T) {
+	ctx := context.Background()
+	emb := mockEmbedder{fn: func(_ context.Context, _ string) ([]float64, error) {
+		return []float64{1.0, 0.0}, nil
+	}}
+
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time { return now })
+
+	expiredAt := "2026-06-01T11:00:00Z"
+	exp, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:    "team",
+		Scope:     "ops",
+		Title:     "Expired entry",
+		Content:   "Already expired record.",
+		ExpiresAt: &expiredAt,
+	})
+	if err != nil || !created {
+		t.Fatalf("expired insert: created=%v err=%v", created, err)
+	}
+
+	// Identical vector should NOT merge into or link to the expired record.
+	fresh, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Fresh entry",
+		Content: "New active record.",
+	})
+	if err != nil {
+		t.Fatalf("fresh insert: %v", err)
+	}
+	if !created || fresh.Deduplicated || fresh.ID == exp.ID {
+		t.Fatalf("expected fresh record not deduped against expired entry, got created=%v res=%+v", created, fresh)
+	}
+}
+
+func TestDedupEnvInitialization(t *testing.T) {
+	// Valid custom env values.
+	t.Setenv("HOLT_DEDUP_THRESHOLD", "0.85")
+	t.Setenv("HOLT_DEDUP_MODE", "LINK")
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open custom env: %v", err)
+	}
+	if st.DedupThreshold() != 0.85 {
+		t.Fatalf("DedupThreshold()=%v want 0.85", st.DedupThreshold())
+	}
+	if st.DedupMode() != DedupModeLink {
+		t.Fatalf("DedupMode()=%q want %q", st.DedupMode(), DedupModeLink)
+	}
+	_ = st.Close()
+
+	// Zero threshold disables dedup.
+	t.Setenv("HOLT_DEDUP_THRESHOLD", "0")
+	t.Setenv("HOLT_DEDUP_MODE", "merge")
+	stZero, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open zero threshold: %v", err)
+	}
+	if stZero.DedupThreshold() != 0 {
+		t.Fatalf("DedupThreshold()=%v want 0", stZero.DedupThreshold())
+	}
+	if stZero.DedupMode() != DedupModeMerge {
+		t.Fatalf("DedupMode()=%q want %q", stZero.DedupMode(), DedupModeMerge)
+	}
+	_ = stZero.Close()
+
+	// Invalid values fall back to defaults.
+	for _, bad := range []string{"-0.5", "1.5", "NaN", "Inf", "bogus"} {
+		t.Setenv("HOLT_DEDUP_THRESHOLD", bad)
+		t.Setenv("HOLT_DEDUP_MODE", "invalid-mode")
+		stFallback, err := Open(":memory:", nil)
+		if err != nil {
+			t.Fatalf("Open fallback (%q): %v", bad, err)
+		}
+		if stFallback.DedupThreshold() != DefaultDedupThreshold {
+			t.Fatalf("threshold %q: got %v want %v", bad, stFallback.DedupThreshold(), DefaultDedupThreshold)
+		}
+		if stFallback.DedupMode() != DefaultDedupMode {
+			t.Fatalf("mode invalid: got %q want %q", stFallback.DedupMode(), DefaultDedupMode)
+		}
+		_ = stFallback.Close()
+	}
+}

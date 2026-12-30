@@ -140,6 +140,8 @@ func TestLegacySchemaMigration(t *testing.T) {
 		Content:       "Updated after migration",
 		Tags:          []string{"migration"},
 		SourceHarness: "cli",
+		SourceRef:     "docs/migration.md",
+		AuthorProfile: "migrator",
 	})
 	if err != nil {
 		t.Fatalf("UpsertMemory after migration: %v", err)
@@ -149,6 +151,30 @@ func TestLegacySchemaMigration(t *testing.T) {
 	}
 	if upserted.OccurrenceCount != 2 || upserted.CreatedAt != "2025-01-01T00:00:00Z" {
 		t.Fatalf("unexpected upsert after migration: %+v", upserted)
+	}
+	if upserted.SourceRef != "docs/migration.md" || upserted.AuthorProfile != "migrator" || upserted.VerifiedAt == nil {
+		t.Fatalf("expected provenance populated after migration upsert: %+v", upserted)
+	}
+
+	// Verify migrated schema includes provenance and related_id columns on fresh insert.
+	fresh, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "backend",
+		Title:         "Post-migration note",
+		Content:       "Written after schema upgrade.",
+		SourceRef:     "ticket/100",
+		AuthorProfile: "alice",
+		VerifiedAt:    strPtr("2026-03-01T10:00:00Z"),
+	})
+	if err != nil || !created {
+		t.Fatalf("fresh post-migration insert: created=%v err=%v", created, err)
+	}
+	gotFresh, err := st.GetMemory(ctx, fresh.ID, "verify", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("GetMemory fresh post-migration: %v", err)
+	}
+	if gotFresh.SourceRef != "ticket/100" || gotFresh.AuthorProfile != "alice" || gotFresh.VerifiedAt == nil || *gotFresh.VerifiedAt != "2026-03-01T10:00:00Z" {
+		t.Fatalf("unexpected post-migration provenance: %+v", gotFresh)
 	}
 }
 
@@ -1119,5 +1145,235 @@ func TestAccessTrackingOptOutAndEmptyQueryList(t *testing.T) {
 	}
 	if batchAgain.Memories[0].AccessCount != 1 || batchAgain.Memories[0].LastAccessedAt == nil || *batchAgain.Memories[0].LastAccessedAt != recordedAt {
 		t.Fatalf("expected access_count=1 and last_accessed_at=%q preserved, got %+v", recordedAt, batchAgain.Memories[0])
+	}
+}
+
+func TestProvenanceStorageRetrievalAndNormalization(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	fixedNow := time.Date(2026, 4, 15, 8, 30, 0, 0, time.UTC)
+	st.SetNowFunc(func() time.Time { return fixedNow })
+
+	// Omitted verified_at defaults to current UTC RFC3339.
+	r1, created, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            "prov-1",
+		Bucket:        "team",
+		Scope:         "docs",
+		Title:         "Release runbook",
+		Content:       "Always tag releases before building binaries.",
+		Tags:          []string{"release"},
+		SourceRef:     "  docs/release.md#steps  ",
+		AuthorProfile: "  alice  ",
+	})
+	if err != nil || !created {
+		t.Fatalf("upsert prov-1: created=%v err=%v", created, err)
+	}
+	if r1.SourceRef != "docs/release.md#steps" || r1.AuthorProfile != "alice" {
+		t.Fatalf("expected trimmed provenance, got %+v", r1)
+	}
+	if r1.VerifiedAt == nil || *r1.VerifiedAt != "2026-04-15T08:30:00Z" {
+		t.Fatalf("expected defaulted verified_at=2026-04-15T08:30:00Z, got %v", r1.VerifiedAt)
+	}
+
+	// RFC3339Nano with non-UTC offset normalizes to UTC RFC3339.
+	r2, created, err := st.UpsertMemory(ctx, UpsertInput{
+		ID:            "prov-2",
+		Bucket:        "team",
+		Scope:         "docs",
+		Title:         "Backup policy",
+		Content:       "Verify snapshots weekly.",
+		SourceRef:     "commit:abc1234",
+		AuthorProfile: "bob",
+		VerifiedAt:    strPtr("2026-04-10T14:15:16.123456789+02:00"),
+	})
+	if err != nil || !created {
+		t.Fatalf("upsert prov-2: created=%v err=%v", created, err)
+	}
+	if r2.VerifiedAt == nil || *r2.VerifiedAt != "2026-04-10T12:15:16Z" {
+		t.Fatalf("expected normalized UTC verified_at, got %v", r2.VerifiedAt)
+	}
+
+	// Invalid verified_at rejected with ValidationError.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "docs",
+		Title:         "Bad timestamp",
+		Content:       "Invalid verified_at.",
+		SourceRef:     "docs/x.md",
+		AuthorProfile: "alice",
+		VerifiedAt:    strPtr("2026-99-99 not-a-time"),
+	})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for invalid verified_at, got %v", err)
+	}
+
+	// Verify GetMemory, BatchGetMemories, and Search return provenance fields.
+	got, err := st.GetMemory(ctx, "prov-1", "test", WithNoTrack(true))
+	if err != nil {
+		t.Fatalf("GetMemory prov-1: %v", err)
+	}
+	if got.SourceRef != "docs/release.md#steps" || got.AuthorProfile != "alice" || got.VerifiedAt == nil || *got.VerifiedAt != "2026-04-15T08:30:00Z" {
+		t.Fatalf("unexpected GetMemory provenance: %+v", got)
+	}
+
+	batch, err := st.BatchGetMemories(ctx, []string{"prov-1", "prov-2"}, "test", WithNoTrack(true))
+	if err != nil || batch.Count != 2 {
+		t.Fatalf("BatchGetMemories: count=%d err=%v", batch.Count, err)
+	}
+	if batch.Memories[1].SourceRef != "commit:abc1234" || batch.Memories[1].AuthorProfile != "bob" || batch.Memories[1].VerifiedAt == nil || *batch.Memories[1].VerifiedAt != "2026-04-10T12:15:16Z" {
+		t.Fatalf("unexpected BatchGetMemories provenance: %+v", batch.Memories[1])
+	}
+
+	searchRes, err := st.Search(ctx, SearchParams{Query: "release runbook", Bucket: "team", Limit: 5, NoTrack: true})
+	if err != nil || searchRes.Count != 1 {
+		t.Fatalf("Search: count=%d err=%v", searchRes.Count, err)
+	}
+	sr := searchRes.Results[0]
+	if sr.SourceRef != "docs/release.md#steps" || sr.AuthorProfile != "alice" || sr.VerifiedAt == nil || *sr.VerifiedAt != "2026-04-15T08:30:00Z" {
+		t.Fatalf("unexpected SearchResult provenance: %+v", sr)
+	}
+
+	// UpdateMemoryConsolidated preserves provenance metadata.
+	cons, err := st.UpdateMemoryConsolidated(ctx, "prov-2", "Backup policy v2", "Verify snapshots weekly and quarterly.", []string{"backup"}, 2, 1, nil)
+	if err != nil {
+		t.Fatalf("UpdateMemoryConsolidated: %v", err)
+	}
+	if cons.SourceRef != "commit:abc1234" || cons.AuthorProfile != "bob" || cons.VerifiedAt == nil || *cons.VerifiedAt != "2026-04-10T12:15:16Z" {
+		t.Fatalf("UpdateMemoryConsolidated dropped provenance: %+v", cons)
+	}
+}
+
+func TestRequireProvenanceEnforcement(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("HOLT_REQUIRE_PROVENANCE", "1")
+	st, err := Open(":memory:", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if !st.RequireProvenance() {
+		t.Fatalf("expected RequireProvenance()=true from HOLT_REQUIRE_PROVENANCE=1")
+	}
+
+	// Missing source_ref -> ValidationError.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Missing ref",
+		Content:       "No source_ref supplied.",
+		AuthorProfile: "alice",
+	})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for missing source_ref, got %v", err)
+	}
+
+	// Missing author_profile -> ValidationError.
+	_, _, err = st.UpsertMemory(ctx, UpsertInput{
+		Bucket:    "team",
+		Scope:     "ops",
+		Title:     "Missing author",
+		Content:   "No author_profile supplied.",
+		SourceRef: "docs/ops.md",
+	})
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for missing author_profile, got %v", err)
+	}
+
+	// Providing both succeeds.
+	res, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Complete provenance",
+		Content:       "Has both source_ref and author_profile.",
+		SourceRef:     "docs/ops.md",
+		AuthorProfile: "alice",
+	})
+	if err != nil || !created {
+		t.Fatalf("expected write with provenance to succeed: created=%v err=%v", created, err)
+	}
+	if res.SourceRef != "docs/ops.md" || res.AuthorProfile != "alice" || res.VerifiedAt == nil {
+		t.Fatalf("unexpected provenance result: %+v", res)
+	}
+
+	// Disabling allows omitting provenance.
+	st.SetRequireProvenance(false)
+	if st.RequireProvenance() {
+		t.Fatalf("expected RequireProvenance()=false after SetRequireProvenance(false)")
+	}
+	if _, _, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Optional provenance",
+		Content: "Allowed when enforcement is disabled.",
+	}); err != nil {
+		t.Fatalf("expected write without provenance to succeed when disabled: %v", err)
+	}
+}
+
+func TestDedupMergePreservesAndUpdatesProvenance(t *testing.T) {
+	ctx := context.Background()
+	emb := mockEmbedder{fn: func(_ context.Context, _ string) ([]float64, error) {
+		return []float64{1.0, 0.0}, nil
+	}}
+
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	origVerified := "2026-01-10T00:00:00Z"
+	first, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Service config",
+		Content:       "Service listens on port 8790 with WAL enabled.",
+		SourceRef:     "docs/config.md",
+		AuthorProfile: "alice",
+		VerifiedAt:    &origVerified,
+	})
+	if err != nil || !created {
+		t.Fatalf("first upsert: created=%v err=%v", created, err)
+	}
+
+	// Dedup merge with empty incoming provenance preserves existing provenance.
+	mergedKeep, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:  "team",
+		Scope:   "ops",
+		Title:   "Service config note",
+		Content: "Service listens on port 8790 with WAL enabled and retries.",
+	})
+	if err != nil || created || !mergedKeep.Deduplicated || mergedKeep.ID != first.ID {
+		t.Fatalf("expected dedup merge: created=%v res=%+v err=%v", created, mergedKeep, err)
+	}
+	if mergedKeep.SourceRef != "docs/config.md" || mergedKeep.AuthorProfile != "alice" || mergedKeep.VerifiedAt == nil || *mergedKeep.VerifiedAt != origVerified {
+		t.Fatalf("expected existing provenance preserved, got %+v", mergedKeep)
+	}
+
+	// Dedup merge with incoming provenance updates provenance fields.
+	newVerified := "2026-05-01T12:00:00Z"
+	mergedUpdate, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:        "team",
+		Scope:         "ops",
+		Title:         "Service config updated",
+		Content:       "Service listens on port 8790 with WAL enabled, retries, and metrics.",
+		SourceRef:     "docs/config-v2.md",
+		AuthorProfile: "bob",
+		VerifiedAt:    &newVerified,
+	})
+	if err != nil || created || !mergedUpdate.Deduplicated || mergedUpdate.ID != first.ID {
+		t.Fatalf("expected dedup merge update: created=%v res=%+v err=%v", created, mergedUpdate, err)
+	}
+	if mergedUpdate.SourceRef != "docs/config-v2.md" || mergedUpdate.AuthorProfile != "bob" || mergedUpdate.VerifiedAt == nil || *mergedUpdate.VerifiedAt != newVerified {
+		t.Fatalf("expected incoming provenance to update record, got %+v", mergedUpdate)
 	}
 }

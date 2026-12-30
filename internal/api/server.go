@@ -308,14 +308,19 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 type upsertRequest struct {
-	ID            string   `json:"id"`
-	Bucket        string   `json:"bucket"`
-	Scope         string   `json:"scope"`
-	Title         string   `json:"title"`
-	Content       string   `json:"content"`
-	Tags          []string `json:"tags"`
-	SourceHarness string   `json:"source_harness"`
-	ExpiresAt     *string  `json:"expires_at"`
+	ID             string   `json:"id"`
+	Bucket         string   `json:"bucket"`
+	Scope          string   `json:"scope"`
+	Title          string   `json:"title"`
+	Content        string   `json:"content"`
+	Tags           []string `json:"tags"`
+	SourceHarness  string   `json:"source_harness"`
+	SourceRef      string   `json:"source_ref"`
+	AuthorProfile  string   `json:"author_profile"`
+	VerifiedAt     *string  `json:"verified_at"`
+	ExpiresAt      *string  `json:"expires_at"`
+	DedupThreshold *float64 `json:"dedup_threshold"`
+	DedupMode      string   `json:"dedup_mode"`
 }
 
 func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
@@ -325,14 +330,19 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, created, err := s.store.UpsertMemory(r.Context(), store.UpsertInput{
-		ID:            req.ID,
-		Bucket:        req.Bucket,
-		Scope:         req.Scope,
-		Title:         req.Title,
-		Content:       req.Content,
-		Tags:          req.Tags,
-		SourceHarness: req.SourceHarness,
-		ExpiresAt:     req.ExpiresAt,
+		ID:             req.ID,
+		Bucket:         req.Bucket,
+		Scope:          req.Scope,
+		Title:          req.Title,
+		Content:        req.Content,
+		Tags:           req.Tags,
+		SourceHarness:  req.SourceHarness,
+		SourceRef:      req.SourceRef,
+		AuthorProfile:  req.AuthorProfile,
+		VerifiedAt:     req.VerifiedAt,
+		ExpiresAt:      req.ExpiresAt,
+		DedupThreshold: req.DedupThreshold,
+		DedupMode:      req.DedupMode,
 	})
 	if err != nil {
 		s.writeStoreError(w, err)

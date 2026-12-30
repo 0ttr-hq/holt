@@ -25,14 +25,24 @@ import (
 
 const (
 	// SchemaVersion identifies the current Holt SQLite schema revision.
-	SchemaVersion = 4
+	SchemaVersion = 5
 
 	// MaxBatchIDs is the maximum number of memory IDs accepted by BatchGet.
 	MaxBatchIDs = 100
 
 	// DefaultDedupThreshold is the cosine similarity threshold above which
-	// passive deduplication merges a new write into an existing memory.
+	// passive deduplication triggers on write.
 	DefaultDedupThreshold = 0.92
+
+	// DedupModeMerge merges near-duplicate writes into the matched memory.
+	DedupModeMerge = "merge"
+
+	// DedupModeLink creates a new memory linked via related_id to the matched memory.
+	DedupModeLink = "link"
+
+	// DefaultDedupMode is the default deduplication mode when cosine similarity
+	// exceeds the configured threshold.
+	DefaultDedupMode = DedupModeMerge
 
 	// DefaultRRFK is the default smoothing constant k for Reciprocal Rank Fusion.
 	DefaultRRFK = 60
@@ -40,8 +50,8 @@ const (
 	// DefaultRecencyHalfLifeDays disables temporal recency weighting by default.
 	DefaultRecencyHalfLifeDays = 0.0
 
-	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions"
-	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions"
+	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions, source_ref, author_profile, verified_at, related_id"
+	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions, m.source_ref, m.author_profile, m.verified_at, m.related_id"
 )
 
 func envPositiveInt(key string, fallback int) int {
@@ -66,6 +76,53 @@ func envNonNegativeFloat(key string, fallback float64) float64 {
 		return fallback
 	}
 	return f
+}
+
+func envDedupThreshold(key string, fallback float64) float64 {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if err != nil || f < 0 || f > 1 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fallback
+	}
+	return f
+}
+
+func envDedupMode(key, fallback string) string {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	mode, err := normalizeDedupMode(val)
+	if err != nil {
+		return fallback
+	}
+	return mode
+}
+
+func envBool(key string) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	return val == "1" || strings.EqualFold(val, "true")
+}
+
+func normalizeDedupMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DedupModeMerge:
+		return DedupModeMerge, nil
+	case DedupModeLink:
+		return DedupModeLink, nil
+	default:
+		return "", validationErr("dedup_mode must be 'merge' or 'link'")
+	}
+}
+
+func validateDedupThreshold(threshold float64) error {
+	if threshold < 0 || threshold > 1 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		return validationErr("dedup_threshold must be a finite number between 0 and 1")
+	}
+	return nil
 }
 
 // ErrNotFound indicates a requested memory does not exist.
@@ -98,14 +155,18 @@ func expiryFilter() string {
 	return " AND (m.expires_at IS NULL OR m.expires_at > ?)"
 }
 
-func normalizeExpiresAt(raw string) (string, error) {
+func normalizeTimestamp(raw, fieldName string) (string, error) {
 	if t, err := time.Parse(time.RFC3339, raw); err == nil {
 		return t.UTC().Format(time.RFC3339), nil
 	}
 	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
 		return t.UTC().Format(time.RFC3339), nil
 	}
-	return "", validationErr("expires_at must be an RFC3339 timestamp")
+	return "", validationErr(fieldName + " must be an RFC3339 timestamp")
+}
+
+func normalizeExpiresAt(raw string) (string, error) {
+	return normalizeTimestamp(raw, "expires_at")
 }
 
 func generateID() (string, error) {
@@ -125,6 +186,10 @@ type Memory struct {
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
+	SourceRef       string   `json:"source_ref"`
+	AuthorProfile   string   `json:"author_profile"`
+	VerifiedAt      *string  `json:"verified_at"`
+	RelatedID       *string  `json:"related_id,omitempty"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	AccessCount     int      `json:"access_count"`
 	LastAccessedAt  *string  `json:"last_accessed_at"`
@@ -142,14 +207,19 @@ type MemoryWithEmbedding struct {
 
 // UpsertInput contains the fields for creating or updating a memory.
 type UpsertInput struct {
-	ID            string
-	Bucket        string
-	Scope         string
-	Title         string
-	Content       string
-	Tags          []string
-	SourceHarness string
-	ExpiresAt     *string
+	ID             string
+	Bucket         string
+	Scope          string
+	Title          string
+	Content        string
+	Tags           []string
+	SourceHarness  string
+	SourceRef      string
+	AuthorProfile  string
+	VerifiedAt     *string
+	ExpiresAt      *string
+	DedupThreshold *float64
+	DedupMode      string
 }
 
 // UpsertResult is returned by POST /memories.
@@ -161,8 +231,13 @@ type UpsertResult struct {
 	Content         string   `json:"content"`
 	Tags            []string `json:"tags"`
 	SourceHarness   string   `json:"source_harness"`
+	SourceRef       string   `json:"source_ref"`
+	AuthorProfile   string   `json:"author_profile"`
+	VerifiedAt      *string  `json:"verified_at"`
+	RelatedID       *string  `json:"related_id,omitempty"`
 	Embedded        bool     `json:"embedded"`
 	Deduplicated    bool     `json:"deduplicated,omitempty"`
+	DedupSimilarity float64  `json:"dedup_similarity,omitempty"`
 	OccurrenceCount int      `json:"occurrence_count"`
 	CreatedAt       string   `json:"created_at"`
 	UpdatedAt       string   `json:"updated_at"`
@@ -223,6 +298,8 @@ type Store struct {
 	dbPath              string
 	embedder            embed.Embedder
 	dedupThreshold      float64
+	dedupMode           string
+	requireProvenance   bool
 	rrfK                int
 	recencyHalfLifeDays float64
 	now                 func() time.Time
@@ -265,7 +342,9 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 		db:                  db,
 		dbPath:              dbPath,
 		embedder:            embedder,
-		dedupThreshold:      DefaultDedupThreshold,
+		dedupThreshold:      envDedupThreshold("HOLT_DEDUP_THRESHOLD", DefaultDedupThreshold),
+		dedupMode:           envDedupMode("HOLT_DEDUP_MODE", DefaultDedupMode),
+		requireProvenance:   envBool("HOLT_REQUIRE_PROVENANCE"),
 		rrfK:                envPositiveInt("HOLT_RRF_K", DefaultRRFK),
 		recencyHalfLifeDays: envNonNegativeFloat("HOLT_RECENCY_HALF_LIFE_DAYS", DefaultRecencyHalfLifeDays),
 		now:                 func() time.Time { return time.Now().UTC() },
@@ -316,7 +395,11 @@ func (s *Store) initSchema() error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			expires_at TEXT,
-			mentions TEXT NOT NULL DEFAULT '[]'
+			mentions TEXT NOT NULL DEFAULT '[]',
+			source_ref TEXT NOT NULL DEFAULT '',
+			author_profile TEXT NOT NULL DEFAULT '',
+			verified_at TEXT,
+			related_id TEXT
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_bucket_scope ON memories(bucket, scope)`,
 		`CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at DESC)`,
@@ -410,6 +493,22 @@ func (s *Store) migrateLegacyMemoriesLocked() error {
 		{
 			column: "mentions",
 			stmt:   "ALTER TABLE memories ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'",
+		},
+		{
+			column: "source_ref",
+			stmt:   "ALTER TABLE memories ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''",
+		},
+		{
+			column: "author_profile",
+			stmt:   "ALTER TABLE memories ADD COLUMN author_profile TEXT NOT NULL DEFAULT ''",
+		},
+		{
+			column: "verified_at",
+			stmt:   "ALTER TABLE memories ADD COLUMN verified_at TEXT",
+		},
+		{
+			column: "related_id",
+			stmt:   "ALTER TABLE memories ADD COLUMN related_id TEXT",
 		},
 	}
 
@@ -620,6 +719,40 @@ func (s *Store) DedupThreshold() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.dedupThreshold
+}
+
+// SetDedupMode sets the passive deduplication mode ("merge" or "link").
+// Invalid values fall back to DefaultDedupMode.
+func (s *Store) SetDedupMode(mode string) {
+	normalized, err := normalizeDedupMode(mode)
+	if err != nil {
+		normalized = DefaultDedupMode
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dedupMode = normalized
+}
+
+// DedupMode returns the current passive deduplication mode.
+func (s *Store) DedupMode() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dedupMode
+}
+
+// SetRequireProvenance enables or disables mandatory source_ref and
+// author_profile enforcement on memory writes.
+func (s *Store) SetRequireProvenance(require bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requireProvenance = require
+}
+
+// RequireProvenance reports whether provenance metadata is mandatory on writes.
+func (s *Store) RequireProvenance() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.requireProvenance
 }
 
 // SetRRFK configures the Reciprocal Rank Fusion smoothing constant k.
@@ -853,8 +986,8 @@ func (s *Store) deleteVectorCacheLocked(id string) {
 	}
 }
 
-func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope string, vec []float64) (string, float64, error) {
-	if s.dedupThreshold <= 0 || len(vec) == 0 {
+func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope string, vec []float64, threshold float64, now string) (string, float64, error) {
+	if threshold <= 0 || len(vec) == 0 {
 		return "", 0, nil
 	}
 	queryNorm := vector.Norm(vec)
@@ -875,8 +1008,11 @@ func (s *Store) findBestDedupMatchLocked(ctx context.Context, bucket, scope stri
 		bestSim float64
 	)
 	for _, entry := range candidates {
+		if entry.expiresAt != "" && entry.expiresAt <= now {
+			continue
+		}
 		sim := vector.CosineSimilarityWithNorms(vec, queryNorm, entry.vec, entry.norm)
-		if sim > s.dedupThreshold && (sim > bestSim || (sim == bestSim && (bestID == "" || entry.id < bestID))) {
+		if sim > threshold && (sim > bestSim || (sim == bestSim && (bestID == "" || entry.id < bestID))) {
 			bestSim = sim
 			bestID = entry.id
 		}
@@ -973,7 +1109,71 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		harnessClean = "unknown"
 	}
 
+	sourceRefClean := strings.TrimSpace(in.SourceRef)
+	authorProfileClean := strings.TrimSpace(in.AuthorProfile)
+
+	var (
+		verifiedAtProvided bool
+		verifiedAtClean    string
+	)
+	if in.VerifiedAt != nil {
+		if trimmed := strings.TrimSpace(*in.VerifiedAt); trimmed != "" {
+			normalized, err := normalizeTimestamp(trimmed, "verified_at")
+			if err != nil {
+				return UpsertResult{}, false, err
+			}
+			verifiedAtProvided = true
+			verifiedAtClean = normalized
+		}
+	}
+
+	var (
+		hasDedupThresholdOverride bool
+		dedupThresholdOverride    float64
+	)
+	if in.DedupThreshold != nil {
+		if err := validateDedupThreshold(*in.DedupThreshold); err != nil {
+			return UpsertResult{}, false, err
+		}
+		hasDedupThresholdOverride = true
+		dedupThresholdOverride = *in.DedupThreshold
+	}
+
+	var dedupModeOverride string
+	if strings.TrimSpace(in.DedupMode) != "" {
+		mode, err := normalizeDedupMode(in.DedupMode)
+		if err != nil {
+			return UpsertResult{}, false, err
+		}
+		dedupModeOverride = mode
+	}
+
+	var (
+		expiresAtSQL sql.NullString
+		expiresAtOut *string
+	)
+	if in.ExpiresAt != nil {
+		if trimmed := strings.TrimSpace(*in.ExpiresAt); trimmed != "" {
+			normalized, err := normalizeExpiresAt(trimmed)
+			if err != nil {
+				return UpsertResult{}, false, err
+			}
+			expiresAtSQL = sql.NullString{String: normalized, Valid: true}
+			expiresAtOut = &normalized
+		}
+	}
+
 	explicitID := strings.TrimSpace(in.ID)
+
+	if explicitID == "" && s.RequireProvenance() {
+		if sourceRefClean == "" {
+			return UpsertResult{}, false, validationErr("source_ref is required")
+		}
+		if authorProfileClean == "" {
+			return UpsertResult{}, false, validationErr("author_profile is required")
+		}
+	}
+
 	embedText := buildEmbedText(titleClean, contentClean, tagsClean)
 
 	var (
@@ -992,32 +1192,50 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		}
 	}
 
-	var (
-		expiresAtSQL sql.NullString
-		expiresAtOut *string
-	)
-	if in.ExpiresAt != nil {
-		if trimmed := strings.TrimSpace(*in.ExpiresAt); trimmed != "" {
-			normalized, err := normalizeExpiresAt(trimmed)
-			if err != nil {
-				return UpsertResult{}, false, err
-			}
-			expiresAtSQL = sql.NullString{String: normalized, Valid: true}
-			expiresAtOut = &normalized
-		}
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now().UTC().Format(time.RFC3339)
 
+	effectiveThreshold := s.dedupThreshold
+	if hasDedupThresholdOverride {
+		effectiveThreshold = dedupThresholdOverride
+	}
+	effectiveMode := s.dedupMode
+	if dedupModeOverride != "" {
+		effectiveMode = dedupModeOverride
+	}
+	if effectiveMode == "" {
+		effectiveMode = DefaultDedupMode
+	}
+	requireProv := s.requireProvenance
+
+	if explicitID == "" && requireProv {
+		if sourceRefClean == "" {
+			return UpsertResult{}, false, validationErr("source_ref is required")
+		}
+		if authorProfileClean == "" {
+			return UpsertResult{}, false, validationErr("author_profile is required")
+		}
+	}
+
 	memID := explicitID
 	deduped := false
-	if memID == "" && len(embedVec) > 0 && s.dedupThreshold > 0 {
-		if matchID, _, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, embedVec); err == nil && matchID != "" {
-			memID = matchID
+	dedupLinked := false
+	var (
+		dedupSim        float64
+		linkedRelatedID string
+	)
+	if memID == "" && len(embedVec) > 0 && effectiveThreshold > 0 {
+		if matchID, matchSim, err := s.findBestDedupMatchLocked(ctx, in.Bucket, scopeClean, embedVec, effectiveThreshold, now); err == nil && matchID != "" {
 			deduped = true
+			dedupSim = round6(matchSim)
+			if effectiveMode == DedupModeLink {
+				dedupLinked = true
+				linkedRelatedID = matchID
+			} else {
+				memID = matchID
+			}
 		}
 	}
 	if memID == "" {
@@ -1035,18 +1253,23 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		existingTitle     string
-		existingContent   string
-		existingTagsJSON  string
-		existingHarness   string
-		existingEmbJSON   sql.NullString
-		existingCreatedAt string
-		existingOcc       int
-		created           bool
+		existingTitle         string
+		existingContent       string
+		existingTagsJSON      string
+		existingHarness       string
+		existingEmbJSON       sql.NullString
+		existingCreatedAt     string
+		existingOcc           int
+		existingSourceRef     string
+		existingAuthorProfile string
+		existingVerifiedAt    sql.NullString
+		existingRelatedID     sql.NullString
+		created               bool
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT title, content, tags_json, source_harness, embedding_json, created_at, occurrence_count
+		`SELECT title, content, tags_json, source_harness, embedding_json, created_at, occurrence_count,
+		        source_ref, author_profile, verified_at, related_id
 		 FROM memories WHERE id = ?`,
 		memID,
 	).Scan(
@@ -1057,11 +1280,18 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		&existingEmbJSON,
 		&existingCreatedAt,
 		&existingOcc,
+		&existingSourceRef,
+		&existingAuthorProfile,
+		&existingVerifiedAt,
+		&existingRelatedID,
 	)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		created = true
-		deduped = false
+		if !dedupLinked {
+			deduped = false
+			dedupSim = 0
+		}
 	case err != nil:
 		return UpsertResult{}, false, fmt.Errorf("query existing memory: %w", err)
 	}
@@ -1073,7 +1303,63 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	finalEmbJSON := embeddingJSON
 	finalVec := embedVec
 	finalEmbedded := embedded
+	finalSourceRef := sourceRefClean
+	finalAuthorProfile := authorProfileClean
+	var (
+		finalVerifiedAt string
+		finalRelatedID  sql.NullString
+		relatedIDOut    *string
+	)
 	logAction := "upsert"
+
+	if created {
+		if requireProv {
+			if finalSourceRef == "" {
+				return UpsertResult{}, false, validationErr("source_ref is required")
+			}
+			if finalAuthorProfile == "" {
+				return UpsertResult{}, false, validationErr("author_profile is required")
+			}
+		}
+		if verifiedAtProvided {
+			finalVerifiedAt = verifiedAtClean
+		} else {
+			finalVerifiedAt = now
+		}
+		if dedupLinked && linkedRelatedID != "" {
+			logAction = "dedup_link"
+			val := linkedRelatedID
+			finalRelatedID = sql.NullString{String: val, Valid: true}
+			relatedIDOut = &val
+		}
+	} else {
+		if finalSourceRef == "" {
+			finalSourceRef = existingSourceRef
+		}
+		if finalAuthorProfile == "" {
+			finalAuthorProfile = existingAuthorProfile
+		}
+		if requireProv {
+			if finalSourceRef == "" {
+				return UpsertResult{}, false, validationErr("source_ref is required")
+			}
+			if finalAuthorProfile == "" {
+				return UpsertResult{}, false, validationErr("author_profile is required")
+			}
+		}
+		if verifiedAtProvided {
+			finalVerifiedAt = verifiedAtClean
+		} else if existingVerifiedAt.Valid && strings.TrimSpace(existingVerifiedAt.String) != "" {
+			finalVerifiedAt = existingVerifiedAt.String
+		} else {
+			finalVerifiedAt = now
+		}
+		if existingRelatedID.Valid && strings.TrimSpace(existingRelatedID.String) != "" {
+			val := existingRelatedID.String
+			finalRelatedID = sql.NullString{String: val, Valid: true}
+			relatedIDOut = &val
+		}
+	}
 
 	if !created && deduped {
 		logAction = "dedup_merge"
@@ -1099,6 +1385,9 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			}
 		}
 	}
+
+	verifiedAtSQL := sql.NullString{String: finalVerifiedAt, Valid: finalVerifiedAt != ""}
+	verifiedAtOut := &finalVerifiedAt
 
 	tagsJSONBytes, err := json.Marshal(finalTags)
 	if err != nil {
@@ -1126,10 +1415,12 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 			`INSERT INTO memories (
 				id, bucket, scope, title, content, tags_json,
 				source_harness, embedding_json, occurrence_count,
-				access_count, last_accessed_at, created_at, updated_at, expires_at, mentions
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?)`,
+				access_count, last_accessed_at, created_at, updated_at, expires_at, mentions,
+				source_ref, author_profile, verified_at, related_id
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			memID, in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
 			finalHarness, finalEmbJSON, createdAt, now, expiresAtSQL, mentionsJSON,
+			finalSourceRef, finalAuthorProfile, verifiedAtSQL, finalRelatedID,
 		)
 	} else {
 		createdAt = existingCreatedAt
@@ -1147,10 +1438,15 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 				occurrence_count = occurrence_count + 1,
 				updated_at = ?,
 				expires_at = ?,
-				mentions = ?
+				mentions = ?,
+				source_ref = ?,
+				author_profile = ?,
+				verified_at = ?,
+				related_id = ?
 			WHERE id = ?`,
 			in.Bucket, scopeClean, finalTitle, finalContent, tagsJSON,
-			finalHarness, finalEmbJSON, now, expiresAtSQL, mentionsJSON, memID,
+			finalHarness, finalEmbJSON, now, expiresAtSQL, mentionsJSON,
+			finalSourceRef, finalAuthorProfile, verifiedAtSQL, finalRelatedID, memID,
 		)
 	}
 	if err != nil {
@@ -1186,8 +1482,13 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		Content:         finalContent,
 		Tags:            finalTags,
 		SourceHarness:   finalHarness,
+		SourceRef:       finalSourceRef,
+		AuthorProfile:   finalAuthorProfile,
+		VerifiedAt:      verifiedAtOut,
+		RelatedID:       relatedIDOut,
 		Embedded:        finalEmbedded,
 		Deduplicated:    deduped,
+		DedupSimilarity: dedupSim,
 		OccurrenceCount: occurrenceCount,
 		CreatedAt:       createdAt,
 		UpdatedAt:       now,
@@ -1427,9 +1728,7 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 		return nil, validationErr("bucket must be 'personal' or 'team'")
 	}
 
-	query := `SELECT id, bucket, scope, title, content, tags_json, source_harness,
-	                 occurrence_count, access_count, last_accessed_at, created_at, updated_at,
-	                 mentions, embedding_json
+	query := `SELECT ` + memoryCols + `, embedding_json
 	          FROM memories`
 	var args []any
 	if bucket != "" {
@@ -1453,13 +1752,17 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 			m              Memory
 			tagsJSON       string
 			lastAccessedAt sql.NullString
+			expiresAt      sql.NullString
 			mentionsJSON   sql.NullString
+			verifiedAt     sql.NullString
+			relatedID      sql.NullString
 			embJSON        sql.NullString
 		)
 		if err := rows.Scan(
 			&m.ID, &m.Bucket, &m.Scope, &m.Title, &m.Content, &tagsJSON,
 			&m.SourceHarness, &m.OccurrenceCount, &m.AccessCount,
-			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &mentionsJSON, &embJSON,
+			&lastAccessedAt, &m.CreatedAt, &m.UpdatedAt, &expiresAt, &mentionsJSON,
+			&m.SourceRef, &m.AuthorProfile, &verifiedAt, &relatedID, &embJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan memory with embedding: %w", err)
 		}
@@ -1468,6 +1771,18 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 		if lastAccessedAt.Valid && lastAccessedAt.String != "" {
 			val := lastAccessedAt.String
 			m.LastAccessedAt = &val
+		}
+		if expiresAt.Valid && expiresAt.String != "" {
+			val := expiresAt.String
+			m.ExpiresAt = &val
+		}
+		if verifiedAt.Valid && verifiedAt.String != "" {
+			val := verifiedAt.String
+			m.VerifiedAt = &val
+		}
+		if relatedID.Valid && relatedID.String != "" {
+			val := relatedID.String
+			m.RelatedID = &val
 		}
 		var vec []float64
 		if embJSON.Valid && embJSON.String != "" {
@@ -1788,6 +2103,8 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		lastAccessedAt sql.NullString
 		expiresAt      sql.NullString
 		mentionsJSON   sql.NullString
+		verifiedAt     sql.NullString
+		relatedID      sql.NullString
 	)
 	err := scanner.Scan(
 		&m.ID,
@@ -1804,6 +2121,10 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 		&m.UpdatedAt,
 		&expiresAt,
 		&mentionsJSON,
+		&m.SourceRef,
+		&m.AuthorProfile,
+		&verifiedAt,
+		&relatedID,
 	)
 	if err != nil {
 		return Memory{}, err
@@ -1817,6 +2138,14 @@ func scanMemoryRow(scanner rowScanner) (Memory, error) {
 	if expiresAt.Valid && expiresAt.String != "" {
 		val := expiresAt.String
 		m.ExpiresAt = &val
+	}
+	if verifiedAt.Valid && verifiedAt.String != "" {
+		val := verifiedAt.String
+		m.VerifiedAt = &val
+	}
+	if relatedID.Valid && relatedID.String != "" {
+		val := relatedID.String
+		m.RelatedID = &val
 	}
 	return m, nil
 }
