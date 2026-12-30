@@ -1,4 +1,4 @@
-.PHONY: check lint test smoke
+.PHONY: check lint test smoke bench
 
 SHELL := /usr/bin/env bash
 
@@ -55,3 +55,6 @@ smoke:
 	done; \
 	echo "holt failed to pass /healthz smoke test" >&2; \
 	exit 1
+
+bench:
+	CGO_ENABLED=0 go run ./bench --json-out bench-results.json --md-out bench-results.md
