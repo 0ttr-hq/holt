@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,8 +24,10 @@ import (
 	"github.com/0ttr-hq/holt/internal/distill"
 	"github.com/0ttr-hq/holt/internal/embed"
 	"github.com/0ttr-hq/holt/internal/envutil"
+	"github.com/0ttr-hq/holt/internal/feedback"
 	"github.com/0ttr-hq/holt/internal/mcp"
 	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/internal/telemetry"
 )
 
 const (
@@ -110,10 +114,12 @@ func resolveToken(flagToken string, env *envutil.Reader) (string, error) {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  holt [serve] [flags]   Run the HTTP memory server")
-	fmt.Fprintln(w, "  holt mcp [flags]       Run the MCP JSON-RPC 2.0 stdio server")
-	fmt.Fprintln(w, "  holt distill [flags]   Run nightly memory consolidation")
-	fmt.Fprintln(w, "  holt version           Print version information")
+	fmt.Fprintln(w, "  holt [serve] [flags]               Run the HTTP memory server")
+	fmt.Fprintln(w, "  holt mcp [flags]                   Run the MCP JSON-RPC 2.0 stdio server")
+	fmt.Fprintln(w, "  holt distill [flags]               Run nightly memory consolidation")
+	fmt.Fprintln(w, "  holt telemetry [status|show|reset] Inspect or reset opt-in local telemetry")
+	fmt.Fprintln(w, "  holt feedback [flags]              Generate a pre-filled GitHub issue URL and diagnostic report")
+	fmt.Fprintln(w, "  holt version                       Print version information")
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -128,6 +134,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runMCP(args[1:], stdin, stdout, stderr)
 	case "distill":
 		return runDistill(args[1:], stdout, stderr)
+	case "telemetry":
+		return runTelemetry(args[1:], stdout, stderr)
+	case "feedback":
+		return runFeedback(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "holt %s\n", Version)
 		return 0
@@ -168,6 +178,8 @@ func runServe(args []string, stderr io.Writer) int {
 	dedupThreshold := fs.Float64("dedup-threshold", envFloatOrDefault("HOLT_DEDUP_THRESHOLD", store.DefaultDedupThreshold), "Cosine similarity threshold for passive deduplication on write (0 disables, range 0..1)")
 	dedupMode := fs.String("dedup-mode", defaultDedupMode, "Passive deduplication mode on write: merge or link")
 	requireProvenance := fs.Bool("require-provenance", envBoolOrDefault("HOLT_REQUIRE_PROVENANCE", false), "Require source_ref and author_profile provenance metadata on writes")
+	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -219,7 +231,17 @@ func runServe(args []string, stderr io.Writer) int {
 	st.SetDedupMode(normalizedDedupMode)
 	st.SetRequireProvenance(*requireProvenance)
 
-	handler := api.NewServer(st, token, logger, api.WithWebhookURL(*webhookURL))
+	telRec := telemetry.New(telemetry.Config{
+		Enabled:     *telemetryEnabled,
+		FilePath:    *telemetryFile,
+		HoltVersion: Version,
+	})
+	telRec.RecordBestEffort(telemetry.EventCmdServe)
+
+	handler := api.NewServer(st, token, logger,
+		api.WithWebhookURL(*webhookURL),
+		api.WithTelemetry(telRec.RecordBestEffort),
+	)
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	httpServer := &http.Server{
 		Addr:              addr,
@@ -245,6 +267,7 @@ func runServe(args []string, stderr io.Writer) int {
 			"dedup_threshold", *dedupThreshold,
 			"dedup_mode", normalizedDedupMode,
 			"require_provenance", *requireProvenance,
+			"telemetry", telRec.Enabled(),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -298,6 +321,8 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	tokenFile := fs.String("token-file", envCfg.TokenFile, "Path to file containing bearer auth token")
 	allowWrite := fs.Bool("allow-write", envCfg.AllowWrite, "Enable memory_add write tool")
 	harness := fs.String("harness", envCfg.Harness, "Caller name sent in X-Holt-Caller and source_harness")
+	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -307,12 +332,20 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	env.Flush(logger)
 
+	telRec := telemetry.New(telemetry.Config{
+		Enabled:     *telemetryEnabled,
+		FilePath:    *telemetryFile,
+		HoltVersion: Version,
+	})
+	telRec.RecordBestEffort(telemetry.EventCmdMCP)
+
 	cfg := mcp.Config{
 		BaseURL:    *baseURL,
 		Token:      *token,
 		TokenFile:  *tokenFile,
 		AllowWrite: *allowWrite,
 		Harness:    *harness,
+		Telemetry:  telRec.RecordBestEffort,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -351,6 +384,8 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 	archiveInactiveDays := fs.Int("archive-inactive-days", store.DefaultArchiveInactiveDays, "Days of inactivity before soft-archiving memories (<0 disables archival)")
 	llmTimeout := fs.Float64("llm-timeout", distill.DefaultLLMTimeout.Seconds(), "Ollama LLM request timeout in seconds")
 	embedTimeout := fs.Float64("embed-timeout", env.Float64("HOLT_EMBED_TIMEOUT", "OLLAMA_EMBED_TIMEOUT", embed.DefaultEmbedTimeout.Seconds()), "Ollama embed timeout in seconds")
+	telemetryEnabled := fs.Bool("telemetry", telemetry.IsEnabled(false), "Enable opt-in local-only usage telemetry (disabled by default; overridden by DO_NOT_TRACK=1)")
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -424,6 +459,13 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	telRec := telemetry.New(telemetry.Config{
+		Enabled:     *telemetryEnabled,
+		FilePath:    *telemetryFile,
+		HoltVersion: Version,
+	})
+	telRec.RecordBestEffort(telemetry.EventCmdDistill)
+
 	if outFormat == "json" {
 		if err := summary.FormatJSON(stdout); err != nil {
 			fmt.Fprintf(stderr, "holt distill error: encode json summary: %v\n", err)
@@ -431,6 +473,252 @@ func runDistill(args []string, stdout, stderr io.Writer) int {
 		}
 	} else {
 		summary.FormatText(stdout)
+	}
+	return 0
+}
+
+func printTelemetryUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  holt telemetry [status] [flags]  Show local telemetry opt-in status and file path")
+	fmt.Fprintln(w, "  holt telemetry show [flags]      Display current local telemetry counters")
+	fmt.Fprintln(w, "  holt telemetry reset [flags]     Delete the local telemetry file")
+}
+
+func runTelemetry(args []string, stdout, stderr io.Writer) int {
+	subcmd := "status"
+	subArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		subcmd = args[0]
+		subArgs = args[1:]
+	}
+
+	if subcmd == "help" {
+		printTelemetryUsage(stdout)
+		return 0
+	}
+	if subcmd != "status" && subcmd != "show" && subcmd != "reset" {
+		fmt.Fprintf(stderr, "holt telemetry error: unknown action %q (expected status, show, or reset)\n\n", subcmd)
+		printTelemetryUsage(stderr)
+		return 2
+	}
+
+	fs := flag.NewFlagSet("telemetry "+subcmd, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Path to local telemetry JSON file")
+	format := fs.String("format", "text", "Output format: text or json")
+	jsonOut := fs.Bool("json", false, "Output as JSON (shorthand for --format json)")
+
+	if err := fs.Parse(subArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	outFormat := strings.ToLower(strings.TrimSpace(*format))
+	if *jsonOut {
+		outFormat = "json"
+	}
+	if outFormat != "text" && outFormat != "json" {
+		fmt.Fprintf(stderr, "holt telemetry error: invalid format %q (expected text or json)\n", outFormat)
+		return 2
+	}
+
+	rec := telemetry.New(telemetry.Config{
+		Enabled:     telemetry.IsEnabled(false),
+		FilePath:    *telemetryFile,
+		HoltVersion: Version,
+	})
+
+	switch subcmd {
+	case "status":
+		dnt := telemetry.DoNotTrack()
+		envOptIn := telemetry.EnvEnabled()
+		enabled := rec.Enabled()
+		_, statErr := os.Stat(rec.Path())
+		fileExists := statErr == nil
+
+		if outFormat == "json" {
+			payload := map[string]any{
+				"enabled":       enabled,
+				"do_not_track":  dnt,
+				"env_opt_in":    envOptIn,
+				"file_path":     rec.Path(),
+				"file_exists":   fileExists,
+				"network_calls": false,
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(payload); err != nil {
+				fmt.Fprintf(stderr, "holt telemetry error: encode json: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+
+		state := "disabled"
+		if enabled {
+			state = "enabled"
+		}
+		fmt.Fprintf(stdout, "Telemetry: %s (local-only, zero network calls)\n", state)
+		if dnt {
+			fmt.Fprintln(stdout, "DO_NOT_TRACK: active (telemetry is forced disabled)")
+		}
+		fmt.Fprintf(stdout, "File: %s\n", rec.Path())
+		if !enabled {
+			fmt.Fprintln(stdout, "Opt-in: set HOLT_TELEMETRY=1 or pass --telemetry (unless DO_NOT_TRACK=1 is set).")
+		} else {
+			fmt.Fprintln(stdout, "Opt-out: unset HOLT_TELEMETRY or set DO_NOT_TRACK=1.")
+		}
+		fmt.Fprintln(stdout, "Reset: run 'holt telemetry reset' to delete local counters.")
+		return 0
+
+	case "show":
+		snap, err := rec.Load()
+		if err != nil {
+			fmt.Fprintf(stderr, "holt telemetry error: %v\n", err)
+			return 1
+		}
+		if outFormat == "json" {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(snap); err != nil {
+				fmt.Fprintf(stderr, "holt telemetry error: encode json: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+
+		fmt.Fprintf(stdout, "Telemetry file: %s\n", rec.Path())
+		if snap.UpdatedDate != "" {
+			fmt.Fprintf(stdout, "Updated date: %s\n", snap.UpdatedDate)
+		}
+		if len(snap.Counters) == 0 {
+			fmt.Fprintln(stdout, "No local telemetry counters recorded.")
+			return 0
+		}
+		keys := make([]string, 0, len(snap.Counters))
+		for k := range snap.Counters {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintln(stdout, "Counters:")
+		for _, k := range keys {
+			fmt.Fprintf(stdout, "  %s: %d\n", k, snap.Counters[k])
+		}
+		return 0
+
+	case "reset":
+		if err := rec.Reset(); err != nil {
+			fmt.Fprintf(stderr, "holt telemetry error: %v\n", err)
+			return 1
+		}
+		if outFormat == "json" {
+			payload := map[string]any{
+				"reset":     true,
+				"file_path": rec.Path(),
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(payload); err != nil {
+				fmt.Fprintf(stderr, "holt telemetry error: encode json: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Fprintf(stdout, "Local telemetry reset (%s).\n", rec.Path())
+		return 0
+	}
+	return 0
+}
+
+func runFeedback(args []string, stdout, stderr io.Writer) int {
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	env := envutil.NewBufferedReader()
+
+	fs := flag.NewFlagSet("feedback", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	kind := fs.String("kind", feedback.KindBug, "Feedback kind: bug, feature, or question")
+	title := fs.String("title", "", "Optional pre-filled GitHub issue title")
+	body := fs.String("body", "", "Optional description or reproduction notes")
+	dbPath := fs.String("db", env.NonBlank("HOLT_DB", "MEMORY_SERVICE_DB", defaultDBPath()), "SQLite database path checked for existence and size only (never opened or included in output)")
+	includeTelemetry := fs.Bool("include-telemetry", false, "Include local telemetry counters (if any exist) in diagnostics")
+	telemetryFile := fs.String("telemetry-file", telemetry.ResolveFilePath(""), "Optional override for local telemetry JSON file path")
+	format := fs.String("format", "text", "Output format: text or json")
+	jsonOut := fs.Bool("json", false, "Output report as JSON (shorthand for --format json)")
+	outPath := fs.String("out", "", "Optional path to write the local Markdown diagnostic report (mode 0600)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	env.Flush(logger)
+
+	outFormat := strings.ToLower(strings.TrimSpace(*format))
+	if *jsonOut {
+		outFormat = "json"
+	}
+	if outFormat != "text" && outFormat != "json" {
+		fmt.Fprintf(stderr, "holt feedback error: invalid format %q (expected text or json)\n", outFormat)
+		return 2
+	}
+
+	if _, err := feedback.LabelForKind(*kind); err != nil {
+		fmt.Fprintf(stderr, "holt feedback error: %v\n", err)
+		return 2
+	}
+
+	embedURL := env.String("HOLT_EMBED_URL", "OLLAMA_EMBED_URL", "")
+	embeddingsConfigured := strings.TrimSpace(embedURL) != ""
+	telEnabled := telemetry.IsEnabled(false)
+
+	report, err := feedback.Build(feedback.Options{
+		Kind:                 *kind,
+		Title:                *title,
+		Body:                 *body,
+		DBPath:               *dbPath,
+		HoltVersion:          Version,
+		EmbeddingsConfigured: embeddingsConfigured,
+		TelemetryEnabled:     telEnabled,
+		IncludeTelemetry:     *includeTelemetry,
+		TelemetryFile:        *telemetryFile,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "holt feedback error: %v\n", err)
+		return 2
+	}
+
+	if trimmedOut := strings.TrimSpace(*outPath); trimmedOut != "" {
+		written, err := feedback.WriteReport(trimmedOut, report.ReportMarkdown)
+		if err != nil {
+			fmt.Fprintf(stderr, "holt feedback error: write local report: %v\n", err)
+			return 1
+		}
+		report.OutputFile = written
+	}
+
+	if telEnabled {
+		telRec := telemetry.New(telemetry.Config{
+			Enabled:     true,
+			FilePath:    *telemetryFile,
+			HoltVersion: Version,
+		})
+		telRec.RecordBestEffort(telemetry.EventCmdFeedback)
+	}
+
+	if outFormat == "json" {
+		if err := report.FormatJSON(stdout); err != nil {
+			fmt.Fprintf(stderr, "holt feedback error: encode json: %v\n", err)
+			return 1
+		}
+	} else {
+		report.FormatText(stdout)
 	}
 	return 0
 }

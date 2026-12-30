@@ -16,6 +16,7 @@ import (
 
 	"github.com/0ttr-hq/holt/internal/embed"
 	"github.com/0ttr-hq/holt/internal/store"
+	"github.com/0ttr-hq/holt/internal/telemetry"
 	_ "modernc.org/sqlite"
 )
 
@@ -1038,6 +1039,139 @@ func TestBiTemporalTiersSupersedeAndArchiveHTTP(t *testing.T) {
 		st, _, _ := env.doJSON(http.MethodGet, path, nil, testToken, true)
 		if st != http.StatusBadRequest {
 			t.Fatalf("GET %s status=%d want 400", path, st)
+		}
+	}
+}
+
+func TestAPITelemetryHook(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "telemetry-api.db")
+	st, err := store.Open(dbPath, nil)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var recorded []string
+	handler := NewServer(st, testToken, nil, WithTelemetry(func(event string) {
+		recorded = append(recorded, event)
+	}))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	env := &testEnv{t: t, apiSrv: srv, store: st, dbPath: dbPath}
+
+	const secretTitle = "Private payroll credentials"
+	const secretContent = "Secret token sk-live-998877 for alice@example.com"
+
+	// Unauthorized request must not emit telemetry.
+	status, _, _ := env.doJSON(http.MethodGet, "/memories/search?q=secret", nil, "", false)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", status)
+	}
+
+	// Create (201) -> api.memory_create
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":      "tel-1",
+		"bucket":  "team",
+		"scope":   "ops",
+		"title":   secretTitle,
+		"content": secretContent,
+	}, testToken, true)
+	if status != http.StatusCreated {
+		t.Fatalf("create status=%d want 201", status)
+	}
+
+	// Update (200) -> api.memory_update
+	status, _, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"id":      "tel-1",
+		"bucket":  "team",
+		"scope":   "ops",
+		"title":   secretTitle,
+		"content": secretContent + " updated",
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("update status=%d want 200", status)
+	}
+
+	// Search -> api.memory_search
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/search?q=payroll", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("search status=%d want 200", status)
+	}
+
+	// Index -> api.memory_index
+	status, _, _ = env.doJSON(http.MethodGet, "/memories/index?bucket=team", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("index status=%d want 200", status)
+	}
+
+	// Batch -> api.memory_batch
+	status, _, _ = env.doJSON(http.MethodPost, "/memories/batch", map[string]any{
+		"ids": []string{"tel-1"},
+	}, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("batch status=%d want 200", status)
+	}
+
+	// Analytics -> api.analytics
+	status, _, _ = env.doJSON(http.MethodGet, "/analytics", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("analytics status=%d want 200", status)
+	}
+
+	// Sync snapshot -> api.sync_snapshot
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/sync/snapshot", nil)
+	if err != nil {
+		t.Fatalf("new snapshot request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /sync/snapshot: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("snapshot status=%d want 200", resp.StatusCode)
+	}
+
+	// Delete -> api.memory_delete
+	status, _, _ = env.doJSON(http.MethodDelete, "/memories/tel-1", nil, testToken, true)
+	if status != http.StatusOK {
+		t.Fatalf("delete status=%d want 200", status)
+	}
+
+	// Deleting nonexistent memory (404) must not record delete.
+	status, _, _ = env.doJSON(http.MethodDelete, "/memories/tel-1", nil, testToken, true)
+	if status != http.StatusNotFound {
+		t.Fatalf("second delete status=%d want 404", status)
+	}
+
+	want := []string{
+		telemetry.EventAPIMemoryCreate,
+		telemetry.EventAPIMemoryUpdate,
+		telemetry.EventAPIMemorySearch,
+		telemetry.EventAPIMemoryIndex,
+		telemetry.EventAPIMemoryBatch,
+		telemetry.EventAPIAnalytics,
+		telemetry.EventAPISyncSnapshot,
+		telemetry.EventAPIMemoryDelete,
+	}
+	if len(recorded) != len(want) {
+		t.Fatalf("recorded events=%v want %v", recorded, want)
+	}
+	for i := range want {
+		if recorded[i] != want[i] {
+			t.Fatalf("recorded[%d]=%q want %q (all=%v)", i, recorded[i], want[i], recorded)
+		}
+		if !telemetry.IsAllowedEvent(recorded[i]) {
+			t.Fatalf("recorded non-allowlisted event %q", recorded[i])
+		}
+	}
+	joined := strings.Join(recorded, " ")
+	for _, forbidden := range []string{secretTitle, secretContent, "tel-1", "payroll", "alice@example.com"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("telemetry events leaked content %q: %v", forbidden, recorded)
 		}
 	}
 }
