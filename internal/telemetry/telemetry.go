@@ -33,6 +33,8 @@ const (
 	EventCmdMCP             = "cmd.mcp"
 	EventCmdDistill         = "cmd.distill"
 	EventCmdFeedback        = "cmd.feedback"
+	EventCmdLogin           = "cmd.login"
+	EventCmdSync            = "cmd.sync"
 	EventAPIMemoryCreate    = "api.memory_create"
 	EventAPIMemoryUpdate    = "api.memory_update"
 	EventAPIMemoryDelete    = "api.memory_delete"
@@ -50,6 +52,8 @@ var allowedEvents = map[string]struct{}{
 	EventCmdMCP:             {},
 	EventCmdDistill:         {},
 	EventCmdFeedback:        {},
+	EventCmdLogin:           {},
+	EventCmdSync:            {},
 	EventAPIMemoryCreate:    {},
 	EventAPIMemoryUpdate:    {},
 	EventAPIMemoryDelete:    {},

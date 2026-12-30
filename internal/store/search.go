@@ -306,6 +306,7 @@ func FormatIndexSummary(m Memory) string {
 // SearchParams configures a GET /memories/search query.
 type SearchParams struct {
 	Query               string
+	Mode                string
 	Bucket              string
 	Scope               string
 	Profile             string
@@ -631,11 +632,28 @@ func hasExactTag(tags []string, target string) bool {
 	return false
 }
 
+func normalizeSearchMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "hybrid":
+		return "hybrid", nil
+	case "fts", "fts5", "fts5_only":
+		return "fts", nil
+	case "vector", "vec":
+		return "vector", nil
+	default:
+		return "", validationErr("mode must be 'hybrid', 'fts', or 'vector'")
+	}
+}
+
 // Search performs hybrid (BM25 + cosine) or FTS5-only search, or returns recent
 // memories when query is empty. Non-empty searches log a "search" access and
 // increment access_count for each returned memory unless NoTrack is true.
 // Empty-query recent listings never record accesses.
 func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, error) {
+	searchMode, err := normalizeSearchMode(p.Mode)
+	if err != nil {
+		return SearchResponse{}, err
+	}
 	bucket := strings.TrimSpace(p.Bucket)
 	if bucket != "" && !IsValidBucket(bucket) {
 		return SearchResponse{}, validationErr("bucket must be 'personal' or 'team'")
@@ -771,7 +789,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		ftsLimit = 50
 	}
 	mode, _, scored, err := s.rankMemories(
-		ctx, qClean,
+		ctx, qClean, searchMode,
 		searchFilter{
 			bucket:          bucket,
 			scopes:          scopes,
@@ -981,7 +999,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 		ftsLimit = 200
 	}
 	mode, total, page, err := s.rankMemories(
-		ctx, qClean,
+		ctx, qClean, "hybrid",
 		searchFilter{
 			bucket:          bucket,
 			scopes:          scopes,
@@ -1097,6 +1115,7 @@ type candidateMeta struct {
 func (s *Store) rankMemories(
 	ctx context.Context,
 	query string,
+	requestedMode string,
 	flt searchFilter,
 	tag string,
 	ftsLimit, offset, limit, rrfKOverride int,
@@ -1104,8 +1123,11 @@ func (s *Store) rankMemories(
 	effectiveDomain string,
 	downrankWeightOverride *float64,
 ) (string, int, []scoredMemory, error) {
+	runFTS := requestedMode != "vector"
+	runVector := requestedMode != "fts"
+
 	var queryVec []float64
-	if s.embedder != nil {
+	if runVector && s.embedder != nil {
 		vec, err := s.embedder.Embed(ctx, query)
 		if err == nil && len(vec) > 0 {
 			queryVec = vec
@@ -1114,13 +1136,16 @@ func (s *Store) rankMemories(
 
 	queryVec32 := vector.ToFloat32(queryVec)
 	queryNorm := vector.Norm32(queryVec32)
-	if queryNorm > 0 {
+	if runVector && queryNorm > 0 {
 		if err := s.ensureVectorCache(ctx); err != nil {
 			return "", 0, nil, err
 		}
 	}
 
-	ftsQuery := BuildFTSQuery(query)
+	var ftsQuery string
+	if runFTS {
+		ftsQuery = BuildFTSQuery(query)
+	}
 
 	ftsScores := make(map[string]float64)
 	vectorScores := make(map[string]float64)
@@ -1320,13 +1345,18 @@ func (s *Store) rankMemories(
 	}
 
 	mode := "fts5_only"
-	if len(queryVec) > 0 {
+	if requestedMode == "vector" {
+		mode = "vector"
+	} else if runVector && len(queryVec) > 0 {
 		mode = "hybrid"
 	}
 
-	bm25Ranks := assignRanks(ftsRanked)
+	var bm25Ranks map[string]int
+	if runFTS {
+		bm25Ranks = assignRanks(ftsRanked)
+	}
 	var vectorRanks map[string]int
-	if mode == "hybrid" {
+	if mode == "hybrid" || mode == "vector" {
 		vectorRanks = assignRanks(vecRanked)
 	}
 
@@ -1335,10 +1365,12 @@ func (s *Store) rankMemories(
 	candidates := make([]scoredCandidate, 0, len(metaByID))
 	for id, meta := range metaByID {
 		var rrfScore float64
-		if rank, ok := bm25Ranks[id]; ok {
-			rrfScore += 1.0 / float64(rrfK+rank)
+		if runFTS {
+			if rank, ok := bm25Ranks[id]; ok {
+				rrfScore += 1.0 / float64(rrfK+rank)
+			}
 		}
-		if mode == "hybrid" {
+		if mode == "hybrid" || mode == "vector" {
 			if rank, ok := vectorRanks[id]; ok {
 				rrfScore += 1.0 / float64(rrfK+rank)
 			}
