@@ -10,6 +10,8 @@ func homePage() Page {
 		ArticleType: "WebSite",
 		ChangeFreq:  "weekly",
 		Priority:    "1.0",
+		OGImage:     "/assets/og/home.png",
+		OGImageAlt:  "Holt: Single-binary SQLite memory engine for AI agents by 0ttr.",
 		BodyHTML: `<section class="hero">
   <p class="eyebrow">Open-source agent memory engine</p>
   <h1>Your data never leaves. Your agent remembers what matters.</h1>
@@ -44,6 +46,21 @@ func homePage() Page {
     </div>
   </div>
   <p>Inspect full category scores, memory allocation profiles, and local reproduction commands on the <a href="/benchmarks/">Benchmarks page</a>.</p>
+</section>
+
+<section id="walkthroughs" class="section">
+  <h2>Terminal walkthroughs</h2>
+  <p>Both self-hosted SVG recordings below run directly against the local <code>holt</code> binary with zero external CDN dependencies and zero LLM calls on write.</p>
+  <div class="demo-grid">
+    <figure class="demo-figure">
+      <img src="/assets/demos/install-and-write.svg" alt="Terminal walkthrough showing SHA-256 verified single-binary Holt installation, local server startup, healthz check, and a zero-LLM SQLite memory write." width="880" height="636" loading="lazy">
+      <figcaption><strong>1. Single-binary install and zero-LLM writes:</strong> Install the 12 MB static Go binary, start <code>holt serve</code> against one SQLite file, and write structured memories directly to disk with zero LLM token cost.</figcaption>
+    </figure>
+    <figure class="demo-figure">
+      <img src="/assets/demos/supersession-and-mcp.svg" alt="Terminal walkthrough showing deterministic temporal supersession when a service port changes from 8080 to 9090 and hybrid MCP memory_search returning stale_claims annotations." width="880" height="614" loading="lazy">
+      <figcaption><strong>2. Temporal supersession and hybrid MCP retrieval:</strong> Record a state change and query through <code>holt mcp</code>. Holt ranks the current record first and automatically marks superseded notes with <code>stale_claims</code>.</figcaption>
+    </figure>
+  </div>
 </section>
 
 <section class="section">

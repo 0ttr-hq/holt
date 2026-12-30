@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 636" width="880" height="636" role="img" aria-labelledby="term-title term-desc">
+  <title id="term-title">holt: single-binary install and zero-LLM writes</title>
+  <desc id="term-desc">holt.0ttr.com | Single static Go binary (CGO_ENABLED=0) | Pure-Go SQLite WAL</desc>
+  <style>
+    .frame-bg { fill: #09070E; }
+    .frame-border { fill: none; stroke: #413B56; stroke-width: 1.5; }
+    .titlebar-bg { fill: #0F0D16; }
+    .titlebar-sep { stroke: #2B263B; stroke-width: 1; }
+    .title-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 13px; font-weight: 700; fill: #E8E6ED; }
+    .badge-bg { fill: #112B30; stroke: #1BA8AB; stroke-width: 1; }
+    .badge-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #2DE2E6; }
+    .term-line { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 13.5px; font-weight: 400; }
+    .t-prompt { fill: #2DE2E6; font-weight: 700; }
+    .t-cmd { fill: #E8E6ED; font-weight: 700; }
+    .t-fg { fill: #E8E6ED; }
+    .t-sec { fill: #C4C0CF; }
+    .t-muted { fill: #A5A1B2; }
+    .t-cyan { fill: #2DE2E6; }
+    .t-ok { fill: #4ADE80; font-weight: 700; }
+    .t-warn { fill: #FBBF24; font-weight: 700; }
+    .t-coral { fill: #FF6BA8; font-weight: 700; }
+    .footer-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; fill: #A5A1B2; }
+    .prog-track { fill: #181523; }
+    .prog-fill { fill: #2DE2E6; transform-box: fill-box; transform-origin: left center; animation: progress-bar 15.0s linear infinite; }
+    @keyframes progress-bar {
+      0%, 38% { transform: scaleX(1); }
+      40% { transform: scaleX(0); }
+      84%, 100% { transform: scaleX(1); }
+    }
+@keyframes step-1 {
+  0%, 38% { opacity: 1; }
+  40%, 42.0% { opacity: 0; }
+  44.5%, 100% { opacity: 1; }
+}
+.s-1 { animation: step-1 15.0s linear infinite; }
+@keyframes step-2 {
+  0%, 38% { opacity: 1; }
+  40%, 47.4% { opacity: 0; }
+  49.9%, 100% { opacity: 1; }
+}
+.s-2 { animation: step-2 15.0s linear infinite; }
+@keyframes step-3 {
+  0%, 38% { opacity: 1; }
+  40%, 52.9% { opacity: 0; }
+  55.4%, 100% { opacity: 1; }
+}
+.s-3 { animation: step-3 15.0s linear infinite; }
+@keyframes step-4 {
+  0%, 38% { opacity: 1; }
+  40%, 58.3% { opacity: 0; }
+  60.8%, 100% { opacity: 1; }
+}
+.s-4 { animation: step-4 15.0s linear infinite; }
+@keyframes step-5 {
+  0%, 38% { opacity: 1; }
+  40%, 63.7% { opacity: 0; }
+  66.2%, 100% { opacity: 1; }
+}
+.s-5 { animation: step-5 15.0s linear infinite; }
+@keyframes step-6 {
+  0%, 38% { opacity: 1; }
+  40%, 69.1% { opacity: 0; }
+  71.6%, 100% { opacity: 1; }
+}
+.s-6 { animation: step-6 15.0s linear infinite; }
+@keyframes step-7 {
+  0%, 38% { opacity: 1; }
+  40%, 74.6% { opacity: 0; }
+  77.1%, 100% { opacity: 1; }
+}
+.s-7 { animation: step-7 15.0s linear infinite; }
+    @media (prefers-color-scheme: light) {
+      .frame-border { stroke: #9E98AE; stroke-width: 2; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .term-line { animation: none !important; opacity: 1 !important; }
+      .prog-fill { animation: none !important; transform: scaleX(1) !important; }
+    }
+  </style>
+  <defs>
+    <clipPath id="term-clip">
+      <rect x="1" y="1" width="878" height="634" rx="11"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#term-clip)">
+    <rect x="0" y="0" width="880" height="636" class="frame-bg"/>
+    <rect x="0" y="0" width="880" height="44" class="titlebar-bg"/>
+    <line x1="0" y1="44" x2="880" y2="44" class="titlebar-sep"/>
+    <circle cx="24" cy="22" r="5.5" fill="#FF3B8D"/>
+    <circle cx="42" cy="22" r="5.5" fill="#FBBF24"/>
+    <circle cx="60" cy="22" r="5.5" fill="#4ADE80"/>
+    <text x="82" y="26" class="title-text">holt: single-binary install and zero-LLM writes</text>
+    <rect x="702" y="11" width="158" height="22" rx="11" class="badge-bg"/>
+    <text x="781" y="26" text-anchor="middle" class="badge-text">0 LLM WRITE CALLS</text>
+    <text x="24" y="78" class="term-line s-1" xml:space="preserve"><tspan class="t-muted"># 1. Install the static Go binary (SHA-256 verified)</tspan></text>
+    <text x="24" y="100" class="term-line s-1" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">curl -fsSL https://raw.githubusercontent.com/0ttr-hq/holt/main/install.sh | sh</tspan></text>
+    <text x="24" y="122" class="term-line s-2" xml:space="preserve"><tspan class="t-sec">Downloading holt v1.0.0 (linux/amd64)...</tspan></text>
+    <text x="24" y="144" class="term-line s-2" xml:space="preserve"><tspan class="t-ok">OK </tspan><tspan class="t-fg">SHA-256 verified: holt_1.0.0_linux_amd64.tar.gz</tspan></text>
+    <text x="24" y="166" class="term-line s-2" xml:space="preserve"><tspan class="t-ok">OK </tspan><tspan class="t-fg">Installed /usr/local/bin/holt (12 MB static binary, CGO_ENABLED=0)</tspan></text>
+    <text x="24" y="210" class="term-line s-3" xml:space="preserve"><tspan class="t-muted"># 2. Start Holt locally with one SQLite file (zero Docker, zero Python)</tspan></text>
+    <text x="24" y="232" class="term-line s-3" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">export HOLT_TOKEN="$(openssl rand -base64 32)"</tspan></text>
+    <text x="24" y="254" class="term-line s-3" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">holt serve --db ~/.holt/memory.db --ollama-url ""</tspan></text>
+    <text x="24" y="276" class="term-line s-4" xml:space="preserve"><tspan class="t-cyan">holt 1.0.0 listening on 127.0.0.1:8790 </tspan><tspan class="t-sec">(SQLite WAL, FTS5 ready)</tspan></text>
+    <text x="24" y="320" class="term-line s-5" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">curl -s http://127.0.0.1:8790/healthz</tspan></text>
+    <text x="24" y="342" class="term-line s-5" xml:space="preserve"><tspan class="t-sec">{"db":"~/.holt/memory.db","memories_count":0,</tspan><tspan class="t-ok">"status":"ok"</tspan><tspan class="t-sec">}</tspan></text>
+    <text x="24" y="386" class="term-line s-6" xml:space="preserve"><tspan class="t-muted"># 3. Write a memory directly to SQLite (0 LLM calls, deterministic claims)</tspan></text>
+    <text x="24" y="408" class="term-line s-6" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">curl -s -X POST http://127.0.0.1:8790/memories \</tspan></text>
+    <text x="24" y="430" class="term-line s-6" xml:space="preserve"><tspan class="t-sec">    -H "Authorization: Bearer $HOLT_TOKEN" \</tspan></text>
+    <text x="24" y="452" class="term-line s-6" xml:space="preserve"><tspan class="t-sec">    -d '{"bucket":"team","scope":"team","title":"Billing API runtime",</tspan></text>
+    <text x="24" y="474" class="term-line s-6" xml:space="preserve"><tspan class="t-sec">         "content":"Billing API listens on port 8080 and runs on PostgreSQL 15.",</tspan></text>
+    <text x="24" y="496" class="term-line s-6" xml:space="preserve"><tspan class="t-sec">         "tags":["billing","postgres"]}'</tspan></text>
+    <text x="24" y="518" class="term-line s-7" xml:space="preserve"><tspan class="t-sec">{</tspan></text>
+    <text x="24" y="540" class="term-line s-7" xml:space="preserve"><tspan class="t-cyan">  "id": </tspan><tspan class="t-fg">"ffef7c3c689f342e6282b59e5a4d9a97"</tspan><tspan class="t-cyan">, "tier": </tspan><tspan class="t-ok">"world-fact"</tspan><tspan class="t-sec">,</tspan></text>
+    <text x="24" y="562" class="term-line s-7" xml:space="preserve"><tspan class="t-cyan">  "mentions": </tspan><tspan class="t-fg">["PostgreSQL"]</tspan><tspan class="t-cyan">, "occurrence_count": </tspan><tspan class="t-ok">1</tspan><tspan class="t-cyan">, "embedded": </tspan><tspan class="t-sec">false</tspan></text>
+    <text x="24" y="584" class="term-line s-7" xml:space="preserve"><tspan class="t-sec">}</tspan></text>
+    <rect x="24" y="610" width="832" height="3" rx="1.5" class="prog-track"/>
+    <rect x="24" y="610" width="832" height="3" rx="1.5" class="prog-fill"/>
+    <text x="24" y="627" class="footer-text">holt.0ttr.com | Single static Go binary (CGO_ENABLED=0) | Pure-Go SQLite WAL</text>
+  </g>
+  <rect x="1" y="1" width="878" height="634" rx="11" class="frame-border"/>
+</svg>

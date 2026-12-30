@@ -14,6 +14,8 @@ type templateData struct {
 	CanonicalURL string
 	NoIndex      bool
 	OGType       string
+	OGImageURL   string
+	OGImageAlt   string
 	NavSection   string
 	Breadcrumbs  []Breadcrumb
 	BodyHTML     template.HTML
@@ -41,9 +43,20 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
 <meta property="og:title" content="{{.Title}}">
 <meta property="og:description" content="{{.Description}}">
 <meta property="og:url" content="{{.CanonicalURL}}">
-<meta name="twitter:card" content="summary">
+{{- if .OGImageURL}}
+<meta property="og:image" content="{{.OGImageURL}}">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{.OGImageAlt}}">
+{{- end}}
+<meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{.Title}}">
 <meta name="twitter:description" content="{{.Description}}">
+{{- if .OGImageURL}}
+<meta name="twitter:image" content="{{.OGImageURL}}">
+<meta name="twitter:image:alt" content="{{.OGImageAlt}}">
+{{- end}}
 {{- end}}
 <meta name="theme-color" content="#09070E">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -143,12 +156,28 @@ func renderPage(p Page, baseURL, lastMod string) (string, error) {
 		jsonLD = string(raw)
 	}
 
+	ogImageURL := ""
+	if p.OGImage != "" {
+		base := strings.TrimRight(baseURL, "/")
+		if strings.HasPrefix(p.OGImage, "/") {
+			ogImageURL = base + p.OGImage
+		} else {
+			ogImageURL = base + "/" + p.OGImage
+		}
+	}
+	ogImageAlt := p.OGImageAlt
+	if ogImageAlt == "" {
+		ogImageAlt = p.Title
+	}
+
 	data := templateData{
 		Title:        p.Title,
 		Description:  p.Description,
 		CanonicalURL: canonical,
 		NoIndex:      p.NoIndex,
 		OGType:       ogType,
+		OGImageURL:   ogImageURL,
+		OGImageAlt:   ogImageAlt,
 		NavSection:   p.NavSection,
 		Breadcrumbs:  p.Breadcrumbs,
 		BodyHTML:     template.HTML(p.BodyHTML),
@@ -766,6 +795,39 @@ pre code {
 
 .callout-coral {
   border-left-color: var(--coral);
+}
+
+.demo-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.5rem;
+  margin-top: 1.25rem;
+}
+
+.demo-figure {
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem;
+}
+
+.demo-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+.demo-figure figcaption {
+  margin-top: 0.75rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.demo-figure figcaption strong {
+  color: var(--text);
+  font-family: var(--font-mono);
 }
 
 .cta-panel {

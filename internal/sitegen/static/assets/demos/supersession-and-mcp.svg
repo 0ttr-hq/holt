@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 614" width="880" height="614" role="img" aria-labelledby="term-title term-desc">
+  <title id="term-title">holt: temporal supersession and hybrid MCP retrieval</title>
+  <desc id="term-desc">holt.0ttr.com | Stale claims annotated automatically | Hybrid BM25 + vector RRF</desc>
+  <style>
+    .frame-bg { fill: #09070E; }
+    .frame-border { fill: none; stroke: #413B56; stroke-width: 1.5; }
+    .titlebar-bg { fill: #0F0D16; }
+    .titlebar-sep { stroke: #2B263B; stroke-width: 1; }
+    .title-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 13px; font-weight: 700; fill: #E8E6ED; }
+    .badge-bg { fill: #112B30; stroke: #1BA8AB; stroke-width: 1; }
+    .badge-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #2DE2E6; }
+    .term-line { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 13.5px; font-weight: 400; }
+    .t-prompt { fill: #2DE2E6; font-weight: 700; }
+    .t-cmd { fill: #E8E6ED; font-weight: 700; }
+    .t-fg { fill: #E8E6ED; }
+    .t-sec { fill: #C4C0CF; }
+    .t-muted { fill: #A5A1B2; }
+    .t-cyan { fill: #2DE2E6; }
+    .t-ok { fill: #4ADE80; font-weight: 700; }
+    .t-warn { fill: #FBBF24; font-weight: 700; }
+    .t-coral { fill: #FF6BA8; font-weight: 700; }
+    .footer-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; fill: #A5A1B2; }
+    .prog-track { fill: #181523; }
+    .prog-fill { fill: #2DE2E6; transform-box: fill-box; transform-origin: left center; animation: progress-bar 16.0s linear infinite; }
+    @keyframes progress-bar {
+      0%, 38% { transform: scaleX(1); }
+      40% { transform: scaleX(0); }
+      84%, 100% { transform: scaleX(1); }
+    }
+@keyframes step-1 {
+  0%, 38% { opacity: 1; }
+  40%, 42.0% { opacity: 0; }
+  44.5%, 100% { opacity: 1; }
+}
+.s-1 { animation: step-1 16.0s linear infinite; }
+@keyframes step-2 {
+  0%, 38% { opacity: 1; }
+  40%, 47.4% { opacity: 0; }
+  49.9%, 100% { opacity: 1; }
+}
+.s-2 { animation: step-2 16.0s linear infinite; }
+@keyframes step-3 {
+  0%, 38% { opacity: 1; }
+  40%, 52.9% { opacity: 0; }
+  55.4%, 100% { opacity: 1; }
+}
+.s-3 { animation: step-3 16.0s linear infinite; }
+@keyframes step-4 {
+  0%, 38% { opacity: 1; }
+  40%, 58.3% { opacity: 0; }
+  60.8%, 100% { opacity: 1; }
+}
+.s-4 { animation: step-4 16.0s linear infinite; }
+@keyframes step-5 {
+  0%, 38% { opacity: 1; }
+  40%, 63.7% { opacity: 0; }
+  66.2%, 100% { opacity: 1; }
+}
+.s-5 { animation: step-5 16.0s linear infinite; }
+@keyframes step-6 {
+  0%, 38% { opacity: 1; }
+  40%, 69.1% { opacity: 0; }
+  71.6%, 100% { opacity: 1; }
+}
+.s-6 { animation: step-6 16.0s linear infinite; }
+@keyframes step-7 {
+  0%, 38% { opacity: 1; }
+  40%, 74.6% { opacity: 0; }
+  77.1%, 100% { opacity: 1; }
+}
+.s-7 { animation: step-7 16.0s linear infinite; }
+    @media (prefers-color-scheme: light) {
+      .frame-border { stroke: #9E98AE; stroke-width: 2; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .term-line { animation: none !important; opacity: 1 !important; }
+      .prog-fill { animation: none !important; transform: scaleX(1) !important; }
+    }
+  </style>
+  <defs>
+    <clipPath id="term-clip">
+      <rect x="1" y="1" width="878" height="612" rx="11"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#term-clip)">
+    <rect x="0" y="0" width="880" height="614" class="frame-bg"/>
+    <rect x="0" y="0" width="880" height="44" class="titlebar-bg"/>
+    <line x1="0" y1="44" x2="880" y2="44" class="titlebar-sep"/>
+    <circle cx="24" cy="22" r="5.5" fill="#FF3B8D"/>
+    <circle cx="42" cy="22" r="5.5" fill="#FBBF24"/>
+    <circle cx="60" cy="22" r="5.5" fill="#4ADE80"/>
+    <text x="82" y="26" class="title-text">holt: temporal supersession and hybrid MCP retrieval</text>
+    <rect x="702" y="11" width="158" height="22" rx="11" class="badge-bg"/>
+    <text x="781" y="26" text-anchor="middle" class="badge-text">MCP JSON-RPC 2.0</text>
+    <text x="24" y="78" class="term-line s-1" xml:space="preserve"><tspan class="t-muted"># 1. Record a newer state change (deterministic claim reconciliation)</tspan></text>
+    <text x="24" y="100" class="term-line s-1" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">curl -s -X POST http://127.0.0.1:8790/memories \</tspan></text>
+    <text x="24" y="122" class="term-line s-1" xml:space="preserve"><tspan class="t-sec">    -H "Authorization: Bearer $HOLT_TOKEN" \</tspan></text>
+    <text x="24" y="144" class="term-line s-1" xml:space="preserve"><tspan class="t-sec">    -d '{"bucket":"team","scope":"team","title":"Billing API migrated to port 9090",</tspan></text>
+    <text x="24" y="166" class="term-line s-1" xml:space="preserve"><tspan class="t-sec">         "content":"Billing API moved from port 8080 to port 9090 on PostgreSQL 16."}'</tspan></text>
+    <text x="24" y="188" class="term-line s-2" xml:space="preserve"><tspan class="t-sec">{"id":"6a71623c898e2b31","tier":</tspan><tspan class="t-ok">"world-fact"</tspan><tspan class="t-sec">,"valid_at":"2026-12-30T10:15:00Z"}</tspan></text>
+    <text x="24" y="232" class="term-line s-3" xml:space="preserve"><tspan class="t-muted"># 2. Query through built-in MCP stdio server (hybrid FTS5 + vector RRF)</tspan></text>
+    <text x="24" y="254" class="term-line s-3" xml:space="preserve"><tspan class="t-prompt">$ </tspan><tspan class="t-cmd">echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{</tspan></text>
+    <text x="24" y="276" class="term-line s-3" xml:space="preserve"><tspan class="t-sec">    "name":"memory_search","arguments":{"query":"Billing API port","bucket":"team"}}}' \</tspan></text>
+    <text x="24" y="298" class="term-line s-3" xml:space="preserve"><tspan class="t-cmd">  | holt mcp</tspan></text>
+    <text x="24" y="320" class="term-line s-4" xml:space="preserve"><tspan class="t-sec">{</tspan></text>
+    <text x="24" y="342" class="term-line s-4" xml:space="preserve"><tspan class="t-cyan">  "mode": </tspan><tspan class="t-ok">"hybrid"</tspan><tspan class="t-cyan">, "status": </tspan><tspan class="t-ok">"ok"</tspan><tspan class="t-cyan">, "count": </tspan><tspan class="t-fg">2</tspan><tspan class="t-sec">,</tspan></text>
+    <text x="24" y="364" class="term-line s-4" xml:space="preserve"><tspan class="t-cyan">  "results": [</tspan></text>
+    <text x="24" y="386" class="term-line s-5" xml:space="preserve"><tspan class="t-sec">    { </tspan><tspan class="t-fg">"id": "6a71623c898e2b31"</tspan><tspan class="t-cyan">, "title": </tspan><tspan class="t-ok">"Billing API migrated to port 9090"</tspan><tspan class="t-sec">,</tspan></text>
+    <text x="24" y="408" class="term-line s-5" xml:space="preserve"><tspan class="t-cyan">      "score": </tspan><tspan class="t-fg">0.0328</tspan><tspan class="t-cyan">, "fts_score": </tspan><tspan class="t-fg">0.0164</tspan><tspan class="t-cyan">, "vector_score": </tspan><tspan class="t-fg">0.0164</tspan><tspan class="t-sec"> },</tspan></text>
+    <text x="24" y="430" class="term-line s-6" xml:space="preserve"><tspan class="t-sec">    { </tspan><tspan class="t-fg">"id": "ffef7c3c689f342e"</tspan><tspan class="t-cyan">, "title": </tspan><tspan class="t-sec">"Billing API runtime"</tspan><tspan class="t-sec">,</tspan></text>
+    <text x="24" y="452" class="term-line s-6" xml:space="preserve"><tspan class="t-cyan">      "superseded": </tspan><tspan class="t-coral">true</tspan><tspan class="t-cyan">, "superseded_by": </tspan><tspan class="t-fg">"6a71623c898e2b31"</tspan><tspan class="t-sec">,</tspan></text>
+    <text x="24" y="474" class="term-line s-7" xml:space="preserve"><tspan class="t-warn">      "stale_claims": [{</tspan></text>
+    <text x="24" y="496" class="term-line s-7" xml:space="preserve"><tspan class="t-cyan">        "slot": </tspan><tspan class="t-fg">"billing api.port"</tspan><tspan class="t-cyan">, "value": </tspan><tspan class="t-coral">"8080"</tspan><tspan class="t-cyan">, "current_value": </tspan><tspan class="t-ok">"9090"</tspan></text>
+    <text x="24" y="518" class="term-line s-7" xml:space="preserve"><tspan class="t-warn">      }] }</tspan></text>
+    <text x="24" y="540" class="term-line s-7" xml:space="preserve"><tspan class="t-cyan">  ]</tspan></text>
+    <text x="24" y="562" class="term-line s-7" xml:space="preserve"><tspan class="t-sec">}</tspan></text>
+    <rect x="24" y="588" width="832" height="3" rx="1.5" class="prog-track"/>
+    <rect x="24" y="588" width="832" height="3" rx="1.5" class="prog-fill"/>
+    <text x="24" y="605" class="footer-text">holt.0ttr.com | Stale claims annotated automatically | Hybrid BM25 + vector RRF</text>
+  </g>
+  <rect x="1" y="1" width="878" height="612" rx="11" class="frame-border"/>
+</svg>

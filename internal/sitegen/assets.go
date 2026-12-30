@@ -2,10 +2,14 @@ package sitegen
 
 import (
 	"bytes"
+	"embed"
 	"encoding/xml"
 	"fmt"
 	"strings"
 )
+
+//go:embed static
+var embeddedStatic embed.FS
 
 type xmlURLSet struct {
 	XMLName xml.Name `xml:"urlset"`
@@ -70,6 +74,9 @@ const headersContent = `/*
   Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests
 
 /favicon.svg
+  Cache-Control: public, max-age=604800, immutable
+
+/assets/*
   Cache-Control: public, max-age=604800, immutable
 `
 

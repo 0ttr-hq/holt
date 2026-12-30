@@ -3,6 +3,7 @@ package sitegen
 import (
 	"encoding/json"
 	"encoding/xml"
+	"image/png"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,8 @@ var (
 	reTitle      = regexp.MustCompile(`(?s)<title>(.*?)</title>`)
 	reMetaDesc   = regexp.MustCompile(`<meta\s+name="description"\s+content="([^"]+)"`)
 	reCanonical  = regexp.MustCompile(`<link\s+rel="canonical"\s+href="([^"]+)"`)
+	reOGImage    = regexp.MustCompile(`<meta\s+property="og:image"\s+content="([^"]+)"`)
+	reTwitterImg = regexp.MustCompile(`<meta\s+name="twitter:image"\s+content="([^"]+)"`)
 	reJSONLD     = regexp.MustCompile(`(?s)<script\s+type="application/ld\+json">\s*(.*?)\s*</script>`)
 	reHref       = regexp.MustCompile(`href="([^"]+)"`)
 	reID         = regexp.MustCompile(`id="([^"]+)"`)
@@ -381,6 +384,10 @@ func TestContentHygieneAcrossAllGeneratedFiles(t *testing.T) {
 		if info.IsDir() {
 			return nil
 		}
+		ext := strings.ToLower(filepath.Ext(path))
+		if ext == ".png" || ext == ".webp" {
+			return nil
+		}
 		rel, err := filepath.Rel(outDir, path)
 		if err != nil {
 			return err
@@ -426,5 +433,126 @@ func isEmojiRune(r rune) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func TestSVGTerminalWalkthroughs(t *testing.T) {
+	outDir, _ := buildTestSite(t)
+
+	demos := []string{
+		"assets/demos/install-and-write.svg",
+		"assets/demos/supersession-and-mcp.svg",
+	}
+
+	for _, rel := range demos {
+		full := filepath.Join(outDir, filepath.FromSlash(rel))
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatalf("missing SVG walkthrough %s: %v", rel, err)
+		}
+		if info.Size() == 0 {
+			t.Errorf("%s is empty", rel)
+		}
+		if info.Size() >= 400*1024 {
+			t.Errorf("%s size = %d bytes, want < 409600 bytes (400 KB)", rel, info.Size())
+		}
+
+		raw := readFileString(t, full)
+		if !strings.HasPrefix(strings.TrimSpace(raw), "<svg") {
+			t.Errorf("%s does not start with <svg", rel)
+		}
+		// Verify valid XML.
+		var doc any
+		if err := xml.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Errorf("%s invalid XML: %v", rel, err)
+		}
+		// Verify light/dark legibility and reduced-motion support.
+		for _, token := range []string{
+			"#09070E",
+			"prefers-color-scheme: light",
+			"prefers-reduced-motion: reduce",
+		} {
+			if !strings.Contains(raw, token) {
+				t.Errorf("%s missing %q for light/dark or reduced-motion support", rel, token)
+			}
+		}
+		// Verify zero script tags or external stylesheet/image references.
+		for _, forbidden := range []string{"<script", "xlink:href=\"http", "href=\"http", "@import"} {
+			if strings.Contains(strings.ToLower(raw), forbidden) {
+				t.Errorf("%s contains forbidden external/script token %q", rel, forbidden)
+			}
+		}
+		// Verify neutral sample data (no private hostnames).
+		lower := strings.ToLower(raw)
+		for _, suffix := range []string{".local", ".internal", ".lan", "10.0.", "192.168."} {
+			if strings.Contains(lower, suffix) {
+				t.Errorf("%s contains private network/hostname token %q", rel, suffix)
+			}
+		}
+	}
+
+	// Verify both SVG walkthroughs are embedded on the homepage and docs index.
+	for _, pageFile := range []string{"index.html", "docs/index.html"} {
+		html := readFileString(t, filepath.Join(outDir, filepath.FromSlash(pageFile)))
+		for _, rel := range demos {
+			want := `src="/` + rel + `"`
+			if !strings.Contains(html, want) {
+				t.Errorf("%s missing embedded walkthrough %s", pageFile, want)
+			}
+		}
+	}
+}
+
+func TestUniqueOpenGraphAndTwitterCards(t *testing.T) {
+	outDir, _ := buildTestSite(t)
+
+	seenOG := make(map[string]string, len(indexableRoutes))
+	for _, tc := range indexableRoutes {
+		html := readFileString(t, filepath.Join(outDir, filepath.FromSlash(tc.file)))
+
+		if !strings.Contains(html, `<meta name="twitter:card" content="summary_large_image">`) {
+			t.Errorf("%s: missing twitter:card=summary_large_image", tc.file)
+		}
+		if !strings.Contains(html, `<meta property="og:image:width" content="1200">`) ||
+			!strings.Contains(html, `<meta property="og:image:height" content="630">`) {
+			t.Errorf("%s: missing 1200x630 og:image dimensions", tc.file)
+		}
+
+		ogMatch := reOGImage.FindStringSubmatch(html)
+		if len(ogMatch) < 2 || ogMatch[1] == "" {
+			t.Errorf("%s: missing og:image meta tag", tc.file)
+			continue
+		}
+		ogURL := ogMatch[1]
+		if prev, dup := seenOG[ogURL]; dup {
+			t.Errorf("%s: duplicate og:image %q already used by %s", tc.file, ogURL, prev)
+		}
+		seenOG[ogURL] = tc.route
+
+		twMatch := reTwitterImg.FindStringSubmatch(html)
+		if len(twMatch) < 2 || twMatch[1] != ogURL {
+			t.Errorf("%s: twitter:image = %v, want %q", tc.file, twMatch, ogURL)
+		}
+
+		if !strings.HasPrefix(ogURL, DefaultBaseURL+"/") {
+			t.Errorf("%s: og:image %q must be self-hosted under %s/", tc.file, ogURL, DefaultBaseURL)
+			continue
+		}
+		relPath := strings.TrimPrefix(ogURL, DefaultBaseURL+"/")
+		imgPath := filepath.Join(outDir, filepath.FromSlash(relPath))
+		f, err := os.Open(imgPath)
+		if err != nil {
+			t.Errorf("%s: og:image target %s missing: %v", tc.file, relPath, err)
+			continue
+		}
+		cfg, err := png.DecodeConfig(f)
+		_ = f.Close()
+		if err != nil {
+			t.Errorf("%s: og:image %s is not a valid PNG: %v", tc.file, relPath, err)
+			continue
+		}
+		if cfg.Width != 1200 || cfg.Height != 630 {
+			t.Errorf("%s: og:image %s dimensions = %dx%d, want 1200x630", tc.file, relPath, cfg.Width, cfg.Height)
+		}
 	}
 }
