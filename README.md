@@ -511,6 +511,10 @@ internal/
 - [Migrate from Mem0 to Holt](docs/migrate-from-mem0.md): export Mem0 JSON, import into a local SQLite database, update MCP config, and optionally promote with `holt sync`.
 - [Migrate Markdown Memory Folders to Holt](docs/migrate-from-markdown.md): import `.md` note folders and YAML frontmatter into SQLite, switch to `holt mcp`, and optionally promote to Holt Cloud.
 
+## Pricing and Self-Hosted TCO
+
+- [Holt OSS vs. Holt Cloud Pricing and TCO](docs/pricing.md): side-by-side feature and usage-cap tables for Holt OSS, Holt Cloud Free ($0/month), Personal ($5/month), and Team ($25/month for 5 seats, +$5/additional seat), plus verified VPS cost baselines. The static page source lives at [`site/pricing/index.html`](site/pricing/index.html).
+
 ## Brand Assets
 
 Holt brand assets live in [`brand/`](brand/) and follow the [Holt Brand Guide](brand/BRAND_GUIDE.md).
