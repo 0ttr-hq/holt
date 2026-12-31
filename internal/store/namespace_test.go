@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -388,5 +390,168 @@ func TestNamespaceValidationErrors(t *testing.T) {
 				t.Fatalf("Index(%s) err=%v, want *ValidationError", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestUnseenNamespaceRecallAndIdempotentAutoCreate(t *testing.T) {
+	ctx := context.Background()
+	emb := mockEmbedder{fn: func(_ context.Context, _ string) ([]float64, error) {
+		return []float64{1, 0, 0, 0}, nil
+	}}
+	st, err := Open(":memory:", emb)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	st.SetDedupThreshold(0)
+
+	const (
+		unseenProject = "project:unseen-alpha"
+		unseenProfile = "profile:unseen-worker"
+	)
+
+	// Unseen namespaces report NamespaceExists=false and empty results across all read paths.
+	for _, scope := range []string{unseenProject, unseenProfile} {
+		exists, err := st.NamespaceExists(ctx, "team", scope)
+		if err != nil || exists {
+			t.Fatalf("NamespaceExists(%q) = (%v, %v), want (false, nil)", scope, exists, err)
+		}
+
+		for _, query := range []string{"", "deploy"} {
+			sRes, err := st.Search(ctx, SearchParams{
+				Query:   query,
+				Bucket:  "team",
+				Scope:   scope,
+				Limit:   10,
+				NoTrack: true,
+			})
+			if err != nil {
+				t.Fatalf("Search(scope=%q, q=%q) error: %v", scope, query, err)
+			}
+			if sRes.Results == nil || len(sRes.Results) != 0 || sRes.Count != 0 {
+				t.Fatalf("Search(scope=%q, q=%q) got %+v, want empty non-nil results", scope, query, sRes)
+			}
+
+			iRes, err := st.Index(ctx, IndexParams{
+				Query:  query,
+				Bucket: "team",
+				Scope:  scope,
+				Limit:  10,
+			})
+			if err != nil {
+				t.Fatalf("Index(scope=%q, q=%q) error: %v", scope, query, err)
+			}
+			if iRes.Items == nil || len(iRes.Items) != 0 || iRes.Count != 0 || iRes.Total != 0 {
+				t.Fatalf("Index(scope=%q, q=%q) got %+v, want empty non-nil items", scope, query, iRes)
+			}
+		}
+
+		aRes, err := st.Analytics(ctx, AnalyticsParams{Bucket: "team", Scope: scope, Limit: 10})
+		if err != nil {
+			t.Fatalf("Analytics(scope=%q) error: %v", scope, err)
+		}
+		if aRes.TotalMemories != 0 || aRes.TotalAccesses != 0 {
+			t.Fatalf("Analytics(scope=%q) got %+v, want zeros", scope, aRes)
+		}
+
+		// Read-only recall must NOT auto-create the namespace.
+		existsAfterRead, err := st.NamespaceExists(ctx, "team", scope)
+		if err != nil || existsAfterRead {
+			t.Fatalf("NamespaceExists(%q) after read = (%v, %v), want (false, nil)", scope, existsAfterRead, err)
+		}
+	}
+
+	// Profile-scoped recall on an empty DB with unseen profile returns empty list without error.
+	profSearch, err := st.Search(ctx, SearchParams{
+		Query:   "deploy",
+		Bucket:  "team",
+		Profile: "unseen-worker",
+		Limit:   10,
+		NoTrack: true,
+	})
+	if err != nil || profSearch.Results == nil || len(profSearch.Results) != 0 {
+		t.Fatalf("Search(profile=unseen-worker) got (%+v, %v), want empty list", profSearch, err)
+	}
+
+	// Malformed write scopes remain rejected with ValidationError.
+	for _, badScope := range []string{"*", "a,b", "profile:", "PROFILE:   "} {
+		_, _, err := st.UpsertMemory(ctx, UpsertInput{
+			Bucket:  "team",
+			Scope:   badScope,
+			Title:   "Bad scope",
+			Content: "Should be rejected.",
+		})
+		var valErr *ValidationError
+		if !errors.As(err, &valErr) {
+			t.Fatalf("UpsertMemory(scope=%q) err=%v, want *ValidationError", badScope, err)
+		}
+	}
+
+	// Writing via Profile (with empty Scope) normalizes and auto-creates profile:<name>.
+	profRec, created, err := st.UpsertMemory(ctx, UpsertInput{
+		Bucket:  "team",
+		Profile: "Unseen-Worker",
+		Title:   "Worker init",
+		Content: "The deploy region is us-west-2.",
+	})
+	if err != nil || !created {
+		t.Fatalf("UpsertMemory via Profile: created=%v err=%v", created, err)
+	}
+	if profRec.Scope != unseenProfile {
+		t.Fatalf("UpsertMemory via Profile scope=%q, want %q", profRec.Scope, unseenProfile)
+	}
+	if exists, err := st.NamespaceExists(ctx, "team", unseenProfile); err != nil || !exists {
+		t.Fatalf("NamespaceExists(%q) after write = (%v, %v), want (true, nil)", unseenProfile, exists, err)
+	}
+
+	// 40 concurrent goroutines racing to store into the same unseen project namespace
+	// must idempotently create it once with zero errors.
+	const racers = 40
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	start := make(chan struct{})
+	for i := range racers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, _, err := st.UpsertMemory(ctx, UpsertInput{
+				Bucket:  "team",
+				Scope:   unseenProject,
+				Title:   fmt.Sprintf("Race entry %d", idx),
+				Content: fmt.Sprintf("Project alpha port is %d.", 9000+idx),
+			})
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if len(errs) > 0 {
+		t.Fatalf("concurrent namespace auto-create hit %d errors (first: %v)", len(errs), errs[0])
+	}
+	if exists, err := st.NamespaceExists(ctx, "team", unseenProject); err != nil || !exists {
+		t.Fatalf("NamespaceExists(%q) = (%v, %v), want (true, nil)", unseenProject, exists, err)
+	}
+
+	sRes, err := st.Search(ctx, SearchParams{
+		Query:   "Project alpha",
+		Bucket:  "team",
+		Scope:   unseenProject,
+		Limit:   50,
+		NoTrack: true,
+	})
+	if err != nil {
+		t.Fatalf("Search after concurrent auto-create: %v", err)
+	}
+	if sRes.Count != racers {
+		t.Fatalf("Search(%q) count=%d, want %d", unseenProject, sRes.Count, racers)
 	}
 }

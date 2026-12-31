@@ -465,6 +465,7 @@ type upsertRequest struct {
 	ID             string   `json:"id"`
 	Bucket         string   `json:"bucket"`
 	Scope          string   `json:"scope"`
+	Profile        string   `json:"profile"`
 	Tier           string   `json:"tier"`
 	Title          string   `json:"title"`
 	Content        string   `json:"content"`
@@ -521,6 +522,7 @@ func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
 		ID:             req.ID,
 		Bucket:         req.Bucket,
 		Scope:          req.Scope,
+		Profile:        req.Profile,
 		Tier:           req.Tier,
 		Title:          req.Title,
 		Content:        req.Content,

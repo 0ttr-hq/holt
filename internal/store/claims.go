@@ -530,7 +530,7 @@ func (s *Store) querySearchAnnotationsLocked(
 	staleArgs := make([]any, 0, len(ids)+2)
 	staleArgs = append(staleArgs, idArgs...)
 	staleArgs = append(staleArgs, now, now)
-	rows, err := s.db.QueryContext(ctx, `SELECT c.memory_id, c.id, c.slot_key, c.value, w.value, w.memory_id
+	rows, err := s.readDB.QueryContext(ctx, `SELECT c.memory_id, c.id, c.slot_key, c.value, w.value, w.memory_id
 		FROM claims c
 		CROSS JOIN claims w ON w.bucket = c.bucket AND w.scope = c.scope AND w.slot_key = c.slot_key
 			AND w.superseded_by IS NULL AND w.memory_id <> c.memory_id
@@ -573,7 +573,7 @@ func (s *Store) querySearchAnnotationsLocked(
 
 	// 2. Check which returned memories still hold at least one live (non-superseded) claim.
 	if len(staleByID) > 0 {
-		liveRows, err := s.db.QueryContext(ctx,
+		liveRows, err := s.readDB.QueryContext(ctx,
 			"SELECT DISTINCT memory_id FROM claims WHERE memory_id IN ("+idPlaceholders+") AND superseded_by IS NULL",
 			idArgs...,
 		)
@@ -601,7 +601,7 @@ func (s *Store) querySearchAnnotationsLocked(
 	conflictArgs := make([]any, 0, len(ids)+2)
 	conflictArgs = append(conflictArgs, idArgs...)
 	conflictArgs = append(conflictArgs, now, now)
-	cRows, err := s.db.QueryContext(ctx, `SELECT c.conflict_group, c.slot_key, c.value, c.memory_id
+	cRows, err := s.readDB.QueryContext(ctx, `SELECT c.conflict_group, c.slot_key, c.value, c.memory_id
 		FROM claims c
 		JOIN memories m ON m.id = c.memory_id AND m.bucket = c.bucket AND m.scope = c.scope
 		WHERE c.superseded_by IS NULL

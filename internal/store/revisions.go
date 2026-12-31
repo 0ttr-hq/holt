@@ -118,7 +118,7 @@ func (s *Store) ListRevisions(ctx context.Context, memoryID string, limit int) (
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.QueryContext(ctx, `SELECT rev_id, memory_id, bucket, scope, title, content, tags_json,
+	rows, err := s.readDB.QueryContext(ctx, `SELECT rev_id, memory_id, bucket, scope, title, content, tags_json,
 			source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at,
 			expires_at, reason, superseded_by, archived_at
 		FROM memory_revisions WHERE rev_id IN (`+historyQuery+`)

@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -79,6 +81,11 @@ const (
 	// downrank for a domain-scoped query (must be strictly between 0 and 1).
 	DefaultDownrankWeight = 0.25
 
+	// DefaultBusyTimeoutMS is the default SQLite busy_timeout in milliseconds.
+	DefaultBusyTimeoutMS = 5000
+
+	defaultReadPoolMaxConns = 8
+
 	memoryCols        = "id, bucket, scope, title, content, tags_json, source_harness, occurrence_count, access_count, last_accessed_at, created_at, updated_at, expires_at, mentions, source_ref, author_profile, verified_at, related_id, tier, valid_at, invalid_at, archived_at, pinned, locked_until"
 	memoryColsAliased = "m.id, m.bucket, m.scope, m.title, m.content, m.tags_json, m.source_harness, m.occurrence_count, m.access_count, m.last_accessed_at, m.created_at, m.updated_at, m.expires_at, m.mentions, m.source_ref, m.author_profile, m.verified_at, m.related_id, m.tier, m.valid_at, m.invalid_at, m.archived_at, m.pinned, m.locked_until"
 )
@@ -91,6 +98,14 @@ func envPositiveInt(key string, fallback int) int {
 	n, err := strconv.Atoi(strings.TrimSpace(val))
 	if err != nil || n <= 0 {
 		return fallback
+	}
+	return n
+}
+
+func envMinInt(key string, fallback, minVal int) int {
+	n := envPositiveInt(key, fallback)
+	if n < minVal {
+		return minVal
 	}
 	return n
 }
@@ -344,6 +359,7 @@ type UpsertInput struct {
 	ID             string
 	Bucket         string
 	Scope          string
+	Profile        string
 	Tier           string
 	Title          string
 	Content        string
@@ -482,10 +498,20 @@ type cachedEmbedding struct {
 	lockedUntil    string
 }
 
+// Namespace identifies an initialized (bucket, scope) memory namespace.
+type Namespace struct {
+	Bucket    string `json:"bucket"`
+	Scope     string `json:"scope"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
 // Store provides thread-safe SQLite + FTS5 + vector hybrid memory storage.
 type Store struct {
 	db                  *sql.DB
+	readDB              *sql.DB
 	dbPath              string
+	busyTimeoutMS       int
 	embedder            embed.Embedder
 	dedupThreshold      float64
 	dedupMode           string
@@ -501,14 +527,91 @@ type Store struct {
 	mu                  sync.RWMutex
 }
 
+func isInMemorySQLitePath(dbPath string) bool {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "file::memory:") {
+		return true
+	}
+	if strings.HasPrefix(lower, "file:") {
+		if _, rawQuery, ok := strings.Cut(trimmed, "?"); ok {
+			if q, err := url.ParseQuery(rawQuery); err == nil && strings.EqualFold(q.Get("mode"), "memory") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildSQLiteDSN(dbPath string, busyTimeoutMS int, readOnly bool) (string, bool, error) {
+	if busyTimeoutMS < DefaultBusyTimeoutMS {
+		busyTimeoutMS = DefaultBusyTimeoutMS
+	}
+	inMemory := isInMemorySQLitePath(dbPath)
+
+	params := []string{
+		fmt.Sprintf("_pragma=busy_timeout(%d)", busyTimeoutMS),
+		"_pragma=synchronous(NORMAL)",
+		"_pragma=foreign_keys(ON)",
+	}
+	switch {
+	case !inMemory && !readOnly:
+		params = append(params, "_pragma=journal_mode(WAL)", "_txlock=immediate")
+	case inMemory && !readOnly:
+		params = append(params, "_txlock=immediate")
+	case !inMemory && readOnly:
+		params = append(params, "_pragma=query_only(ON)")
+	}
+	extraQuery := strings.Join(params, "&")
+
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == ":memory:" {
+		return "file::memory:?" + extraQuery, true, nil
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+		base, existingQuery, hasQuery := strings.Cut(trimmed, "?")
+		if hasQuery && existingQuery != "" {
+			return base + "?" + extraQuery + "&" + existingQuery, inMemory, nil
+		}
+		return base + "?" + extraQuery, inMemory, nil
+	}
+
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve db path: %w", err)
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: extraQuery,
+	}
+	return u.String(), false, nil
+}
+
+func readPoolMaxConns() int {
+	n := runtime.NumCPU()
+	if n < 4 {
+		return 4
+	}
+	if n > defaultReadPoolMaxConns {
+		return defaultReadPoolMaxConns
+	}
+	return n
+}
+
 // Open initializes a SQLite-backed memory store, creating parent directories
 // and migrating legacy schemas as needed.
 func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
-	if dbPath == "" {
+	if strings.TrimSpace(dbPath) == "" {
 		return nil, validationErr("db path must not be empty")
 	}
 
-	if dbPath != ":memory:" {
+	busyTimeoutMS := envMinInt("HOLT_BUSY_TIMEOUT_MS", DefaultBusyTimeoutMS, DefaultBusyTimeoutMS)
+	inMemory := isInMemorySQLitePath(dbPath)
+	if !inMemory && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(dbPath)), "file:") {
 		absPath, err := filepath.Abs(dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("resolve db path: %w", err)
@@ -518,20 +621,27 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	writeDSN, _, err := buildSQLiteDSN(dbPath, busyTimeoutMS, false)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
 
-	// Single connection guarantees per-connection pragmas persist and prevents
-	// in-process SQLITE_BUSY contention under concurrent HTTP requests.
+	// Single writer connection guarantees serialized writes, preserves per-connection
+	// state, and prevents in-process SQLITE_BUSY contention under concurrent load.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
 	s := &Store{
 		db:                  db,
+		readDB:              db,
 		dbPath:              dbPath,
+		busyTimeoutMS:       busyTimeoutMS,
 		embedder:            embedder,
 		dedupThreshold:      envDedupThreshold("HOLT_DEDUP_THRESHOLD", DefaultDedupThreshold),
 		dedupMode:           envDedupMode("HOLT_DEDUP_MODE", DefaultDedupMode),
@@ -548,6 +658,30 @@ func Open(dbPath string, embedder embed.Embedder) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+
+	if !inMemory {
+		readDSN, _, err := buildSQLiteDSN(dbPath, busyTimeoutMS, true)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		readDB, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite read pool: %w", err)
+		}
+		maxReaders := readPoolMaxConns()
+		readDB.SetMaxOpenConns(maxReaders)
+		readDB.SetMaxIdleConns(maxReaders)
+		readDB.SetConnMaxLifetime(0)
+		if err := readDB.Ping(); err != nil {
+			_ = readDB.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("ping sqlite read pool: %w", err)
+		}
+		s.readDB = readDB
+	}
+
 	return s, nil
 }
 
@@ -555,14 +689,20 @@ func (s *Store) initSchema() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.dbPath != ":memory:" {
-		if _, err := s.db.Exec("PRAGMA journal_mode=WAL;"); err != nil {
+	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d;", s.busyTimeoutMS)); err != nil {
+		return fmt.Errorf("apply pragma busy_timeout: %w", err)
+	}
+	if !isInMemorySQLitePath(s.dbPath) {
+		var mode string
+		if err := s.db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&mode); err != nil {
 			return fmt.Errorf("enable WAL mode: %w", err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(mode), "wal") {
+			return fmt.Errorf("enable WAL mode: got journal_mode=%q", mode)
 		}
 	}
 	pragmas := []string{
 		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA foreign_keys=ON;",
 	}
 	for _, p := range pragmas {
@@ -572,6 +712,13 @@ func (s *Store) initSchema() error {
 	}
 
 	ddl := []string{
+		`CREATE TABLE IF NOT EXISTS namespaces (
+			bucket TEXT NOT NULL CHECK (bucket IN ('personal', 'team')),
+			scope TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (bucket, scope)
+		)`,
 		`CREATE TABLE IF NOT EXISTS memories (
 			id TEXT PRIMARY KEY,
 			bucket TEXT NOT NULL CHECK (bucket IN ('personal', 'team')),
@@ -695,6 +842,14 @@ func (s *Store) initSchema() error {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("create index %q: %w", stmt, err)
 		}
+	}
+	if _, err := s.db.Exec(`
+		INSERT OR IGNORE INTO namespaces (bucket, scope, created_at, updated_at)
+		SELECT bucket, scope, MIN(created_at), MAX(updated_at)
+		FROM memories
+		GROUP BY bucket, scope
+	`); err != nil {
+		return fmt.Errorf("backfill namespaces: %w", err)
 	}
 	return nil
 }
@@ -975,11 +1130,20 @@ func (s *Store) migrateMemoriesFTSLocked() error {
 	return nil
 }
 
-// Close closes the underlying SQLite database handle.
+// Close closes the underlying SQLite database handles.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.db.Close()
+	var firstErr error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if err := s.db.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // DB exposes the underlying *sql.DB for internal packages such as sync.
@@ -1572,7 +1736,7 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 	defer s.mu.RUnlock()
 
 	var cnt int
-	if err := s.db.QueryRowContext(
+	if err := s.readDB.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM memories WHERE (expires_at IS NULL OR expires_at > ?)",
 		UTCNowISO(),
@@ -1580,6 +1744,140 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("count memories: %w", err)
 	}
 	return cnt, nil
+}
+
+func validateWriteScope(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "global", nil
+	}
+	if trimmed == "*" {
+		return "", validationErr("scope '*' is reserved for queries")
+	}
+	if strings.Contains(trimmed, ",") {
+		return "", validationErr("scope must not contain commas")
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, profileScopePrefix) {
+		if strings.TrimSpace(trimmed[len(profileScopePrefix):]) == "" {
+			return "", validationErr("profile must specify a non-empty name")
+		}
+	}
+	return trimmed, nil
+}
+
+func resolveWriteScope(scopeRaw, profileRaw string) (string, error) {
+	if strings.TrimSpace(scopeRaw) != "" {
+		return validateWriteScope(scopeRaw)
+	}
+	if strings.TrimSpace(profileRaw) != "" {
+		return normalizeProfileScope(profileRaw)
+	}
+	return "global", nil
+}
+
+func ensureNamespaceTx(ctx context.Context, tx *sql.Tx, bucket, scope, now string) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO namespaces (bucket, scope, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(bucket, scope) DO UPDATE SET updated_at = excluded.updated_at
+	`, bucket, scope, now, now); err != nil {
+		return fmt.Errorf("ensure namespace (%s, %s): %w", bucket, scope, err)
+	}
+	return nil
+}
+
+// EnsureNamespace idempotently creates or touches the (bucket, scope) namespace.
+func (s *Store) EnsureNamespace(ctx context.Context, bucket, scope string) error {
+	bucketClean := strings.TrimSpace(bucket)
+	if !IsValidBucket(bucketClean) {
+		return validationErr("bucket must be 'personal' or 'team'")
+	}
+	scopeClean, err := validateWriteScope(scope)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now().UTC().Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO namespaces (bucket, scope, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(bucket, scope) DO UPDATE SET updated_at = excluded.updated_at
+	`, bucketClean, scopeClean, now, now); err != nil {
+		return fmt.Errorf("ensure namespace (%s, %s): %w", bucketClean, scopeClean, err)
+	}
+	return nil
+}
+
+// NamespaceExists reports whether (bucket, scope) has been initialized.
+// Unseen namespaces return (false, nil).
+func (s *Store) NamespaceExists(ctx context.Context, bucket, scope string) (bool, error) {
+	bucketClean := strings.TrimSpace(bucket)
+	if !IsValidBucket(bucketClean) {
+		return false, validationErr("bucket must be 'personal' or 'team'")
+	}
+	scopeClean, err := validateWriteScope(scope)
+	if err != nil {
+		return false, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var exists int
+	err = s.readDB.QueryRowContext(
+		ctx,
+		"SELECT 1 FROM namespaces WHERE bucket = ? AND scope = ?",
+		bucketClean, scopeClean,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check namespace existence: %w", err)
+	}
+	return true, nil
+}
+
+// ListNamespaces returns initialized namespaces, optionally filtered by bucket.
+func (s *Store) ListNamespaces(ctx context.Context, bucket string) ([]Namespace, error) {
+	bucketClean := strings.TrimSpace(bucket)
+	if bucketClean != "" && !IsValidBucket(bucketClean) {
+		return nil, validationErr("bucket must be 'personal' or 'team'")
+	}
+
+	query := "SELECT bucket, scope, created_at, updated_at FROM namespaces"
+	var args []any
+	if bucketClean != "" {
+		query += " WHERE bucket = ?"
+		args = append(args, bucketClean)
+	}
+	query += " ORDER BY bucket ASC, scope ASC"
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list namespaces: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Namespace, 0)
+	for rows.Next() {
+		var ns Namespace
+		if err := rows.Scan(&ns.Bucket, &ns.Scope, &ns.CreatedAt, &ns.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan namespace: %w", err)
+		}
+		out = append(out, ns)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate namespaces: %w", err)
+	}
+	return out, nil
 }
 
 // UpsertMemory inserts a new memory or updates an existing memory by ID.
@@ -1598,9 +1896,9 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 		return UpsertResult{}, false, validationErr("tier must be 'world-fact', 'operational', or 'ephemeral'")
 	}
 
-	scopeClean := strings.TrimSpace(in.Scope)
-	if scopeClean == "" {
-		scopeClean = "global"
+	scopeClean, err := resolveWriteScope(in.Scope, in.Profile)
+	if err != nil {
+		return UpsertResult{}, false, err
 	}
 	titleClean := strings.TrimSpace(in.Title)
 	contentClean := strings.TrimSpace(in.Content)
@@ -2205,6 +2503,10 @@ func (s *Store) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertResult,
 	}
 	mentionsText := strings.Join(finalMentions, " ")
 
+	if err := ensureNamespaceTx(ctx, tx, in.Bucket, scopeClean, now); err != nil {
+		return UpsertResult{}, false, err
+	}
+
 	var (
 		createdAt       string
 		occurrenceCount int
@@ -2529,7 +2831,7 @@ func (s *Store) GetMemory(ctx context.Context, id, caller string, opts ...ReadOp
 		defer s.mu.RUnlock()
 		now := s.now().UTC().Format(time.RFC3339)
 
-		mem, err := scanMemoryRow(s.db.QueryRowContext(
+		mem, err := scanMemoryRow(s.readDB.QueryRowContext(
 			ctx,
 			`SELECT `+memoryCols+`
 			 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
@@ -2608,7 +2910,7 @@ func (s *Store) BatchGetMemories(ctx context.Context, ids []string, caller strin
 			}
 			seen[memID] = true
 
-			mem, err := scanMemoryRow(s.db.QueryRowContext(
+			mem, err := scanMemoryRow(s.readDB.QueryRowContext(
 				ctx,
 				`SELECT `+memoryCols+`
 				 FROM memories WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)`,
@@ -2782,7 +3084,7 @@ func (s *Store) ListMemoriesWithEmbeddings(ctx context.Context, bucket string) (
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list memories with embeddings: %w", err)
 	}
@@ -2881,7 +3183,7 @@ func (s *Store) ExportNonExpiredMemories(ctx context.Context) ([]MemoryWithEmbed
 	          WHERE expires_at IS NULL OR expires_at = '' OR expires_at > ?
 	          ORDER BY created_at ASC, id ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, now)
+	rows, err := s.readDB.QueryContext(ctx, query, now)
 	if err != nil {
 		return nil, fmt.Errorf("export non-expired memories: %w", err)
 	}
