@@ -1,9 +1,12 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -178,5 +181,122 @@ func TestNamespaceIsolationHTTPAPI(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnseenNamespaceHTTPAndConcurrentWorkers(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "api_concurrent.db")
+	env := newTestEnv(t, dbPath, testToken)
+	env.store.SetDedupThreshold(0)
+
+	// Recalling from unseen project and profile namespaces returns HTTP 200 with empty lists.
+	unseenReads := []struct {
+		path string
+		key  string
+	}{
+		{"/memories/search?bucket=team&scope=project:never-seen", "results"},
+		{"/memories/search?q=deploy&bucket=team&scope=project:never-seen", "results"},
+		{"/memories/search?q=deploy&bucket=team&profile=never-seen-worker", "results"},
+		{"/memories/index?bucket=team&scope=profile:never-seen-worker", "items"},
+		{"/memories/index?q=deploy&bucket=team&profile=never-seen-worker", "items"},
+	}
+	for _, tc := range unseenReads {
+		status, body, _ := env.doJSONWithHeaders(http.MethodGet, tc.path, nil, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET %s status=%d want 200 body=%+v", tc.path, status, body)
+		}
+		if got := extractIDs(t, body, tc.key); len(got) != 0 {
+			t.Fatalf("GET %s got %v, want empty list", tc.path, got)
+		}
+	}
+
+	// Malformed write scopes return HTTP 400.
+	for _, bad := range []map[string]any{
+		{"bucket": "team", "scope": "*", "title": "Bad", "content": "Wildcard scope"},
+		{"bucket": "team", "scope": "a,b", "title": "Bad", "content": "Comma scope"},
+		{"bucket": "team", "scope": "profile:", "title": "Bad", "content": "Empty profile"},
+		{"bucket": "team", "profile": "profile:", "title": "Bad", "content": "Empty profile field"},
+	} {
+		status, _, _ := env.doJSON(http.MethodPost, "/memories", bad, testToken, true)
+		if status != http.StatusBadRequest {
+			t.Fatalf("POST /memories(%+v) status=%d, want 400", bad, status)
+		}
+	}
+
+	// POST /memories with profile field auto-creates profile:<name> namespace.
+	status, created, _ := env.doJSON(http.MethodPost, "/memories", map[string]any{
+		"bucket":  "team",
+		"profile": "New-Agent",
+		"title":   "Profile init",
+		"content": "Auto-created profile namespace via API.",
+	}, testToken, true)
+	if status != http.StatusCreated || created["scope"] != "profile:new-agent" {
+		t.Fatalf("POST /memories with profile got status=%d body=%+v", status, created)
+	}
+
+	// 40 parallel HTTP workers doing mixed unseen-namespace recall + auto-create writes + recall.
+	const numWorkers = 40
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	recordErr := func(err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+
+	start := make(chan struct{})
+	for w := range numWorkers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+
+			workerScope := fmt.Sprintf("profile:http-worker-%02d", workerID)
+			// 1. Recall from unseen worker namespace -> 200 empty.
+			st, body, _ := env.doJSONWithHeaders(
+				http.MethodGet,
+				"/memories/search?q=checklist&bucket=team&scope="+url.QueryEscape(workerScope),
+				nil,
+				nil,
+			)
+			if st != http.StatusOK {
+				recordErr(fmt.Errorf("worker %d unseen search status=%d body=%+v", workerID, st, body))
+				return
+			}
+
+			// 2. Store into unseen worker namespace + shared race namespace.
+			for _, sc := range []string{workerScope, "project:http-race"} {
+				st, body, _ = env.doJSON(http.MethodPost, "/memories", map[string]any{
+					"bucket":  "team",
+					"scope":   sc,
+					"title":   fmt.Sprintf("HTTP worker %d %s", workerID, sc),
+					"content": fmt.Sprintf("Deploy checklist for worker %d in %s.", workerID, sc),
+				}, testToken, true)
+				if st != http.StatusCreated {
+					recordErr(fmt.Errorf("worker %d upsert %s status=%d body=%+v", workerID, sc, st, body))
+					return
+				}
+			}
+
+			// 3. Recall newly stored memory.
+			st, body, _ = env.doJSONWithHeaders(
+				http.MethodGet,
+				"/memories/search?q=checklist&bucket=team&scope="+url.QueryEscape(workerScope),
+				nil,
+				nil,
+			)
+			if st != http.StatusOK || body["count"] != float64(1) {
+				recordErr(fmt.Errorf("worker %d recall status=%d body=%+v", workerID, st, body))
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	if len(errs) > 0 {
+		t.Fatalf("40-worker HTTP test hit %d errors (first: %v)", len(errs), errs[0])
 	}
 }

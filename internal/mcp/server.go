@@ -316,7 +316,8 @@ func Tools() []Tool {
 						"default":     "global",
 						"description": "Scope such as global, team, profile:<name>, myproject, backend",
 					},
-					"tier": tierProp,
+					"profile": profileProp,
+					"tier":    tierProp,
 					"title": map[string]any{
 						"type": "string",
 					},
@@ -464,7 +465,17 @@ func NewServer(cfg Config) *Server {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: DefaultHTTPTimeout}
+		var transport http.RoundTripper
+		if baseTransport, ok := http.DefaultTransport.(*http.Transport); ok && baseTransport != nil {
+			cloned := baseTransport.Clone()
+			cloned.MaxIdleConns = 128
+			cloned.MaxIdleConnsPerHost = 64
+			transport = cloned
+		}
+		client = &http.Client{
+			Timeout:   DefaultHTTPTimeout,
+			Transport: transport,
+		}
 	}
 	return &Server{
 		cfg:    cfg,
@@ -893,6 +904,7 @@ func (s *Server) callMemoryFetch(ctx context.Context, raw json.RawMessage) (any,
 type addArgs struct {
 	Bucket         string   `json:"bucket"`
 	Scope          string   `json:"scope"`
+	Profile        string   `json:"profile"`
 	Tier           string   `json:"tier"`
 	Title          string   `json:"title"`
 	Content        string   `json:"content"`
@@ -993,7 +1005,8 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		return nil, newToolError("dedup_mode must be 'merge' or 'link'"), nil
 	}
 	scope := strings.TrimSpace(args.Scope)
-	if scope == "" {
+	profile := strings.TrimSpace(args.Profile)
+	if scope == "" && profile == "" {
 		scope = "global"
 	}
 	tags := args.Tags
@@ -1002,7 +1015,6 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	body := map[string]any{
 		"bucket":         bucket,
-		"scope":          scope,
 		"title":          title,
 		"content":        content,
 		"tags":           tags,
@@ -1010,6 +1022,12 @@ func (s *Server) callMemoryAdd(ctx context.Context, raw json.RawMessage) (any, e
 		"source_ref":     sourceRef,
 		"author_profile": authorProfile,
 		"verified_at":    verifiedAt,
+	}
+	if scope != "" {
+		body["scope"] = scope
+	}
+	if profile != "" {
+		body["profile"] = profile
 	}
 	if id := strings.TrimSpace(args.ID); id != "" {
 		body["id"] = id

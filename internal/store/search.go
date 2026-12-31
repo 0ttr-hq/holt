@@ -730,7 +730,7 @@ func (s *Store) Search(ctx context.Context, p SearchParams) (SearchResponse, err
 		             LIMIT ?`
 		args := append(append([]any{}, whereParams...), limit)
 
-		rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+		rows, err := s.readDB.QueryContext(ctx, sqlQuery, args...)
 		if err != nil {
 			s.mu.RUnlock()
 			return SearchResponse{}, fmt.Errorf("query recent memories: %w", err)
@@ -983,7 +983,7 @@ func (s *Store) Index(ctx context.Context, p IndexParams) (IndexResponse, error)
 		             WHERE 1=1` + whereSQL + `
 		             ORDER BY m.updated_at DESC`
 
-		rows, err := s.db.QueryContext(ctx, sqlQuery, whereParams...)
+		rows, err := s.readDB.QueryContext(ctx, sqlQuery, whereParams...)
 		if err != nil {
 			s.mu.RUnlock()
 			return IndexResponse{}, fmt.Errorf("query index memories: %w", err)
@@ -1252,7 +1252,7 @@ func (s *Store) rankMemories(
 		args = append(args, whereParams...)
 		args = append(args, ftsLimit)
 
-		rows, err := s.db.QueryContext(ctx, ftsSQL, args...)
+		rows, err := s.readDB.QueryContext(ctx, ftsSQL, args...)
 		if err != nil {
 			return "", 0, nil, fmt.Errorf("query fts5: %w", err)
 		}
@@ -1513,7 +1513,7 @@ func (s *Store) rankMemories(
 		}
 		fetchArgs = append(fetchArgs, fetchWhereParams...)
 
-		rows, err := s.db.QueryContext(ctx, fetchSQL, fetchArgs...)
+		rows, err := s.readDB.QueryContext(ctx, fetchSQL, fetchArgs...)
 		if err != nil {
 			return "", 0, nil, fmt.Errorf("fetch top-k vector memories: %w", err)
 		}

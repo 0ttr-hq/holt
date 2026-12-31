@@ -213,7 +213,7 @@ func (s *Store) ListDownranks(ctx context.Context, memoryID, domain string) ([]D
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list memory downranks: %w", err)
 	}
@@ -247,7 +247,7 @@ func (s *Store) loadDownranksForDomainLocked(ctx context.Context, domain string)
 	if domain == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(
+	rows, err := s.readDB.QueryContext(
 		ctx,
 		"SELECT memory_id, count, weight FROM memory_downranks WHERE domain_tag = ?",
 		domain,

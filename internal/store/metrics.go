@@ -27,7 +27,7 @@ func (s *Store) IndexStats(ctx context.Context) (IndexStats, error) {
 
 	var stats IndexStats
 
-	if err := s.db.QueryRowContext(
+	if err := s.readDB.QueryRowContext(
 		ctx,
 		`SELECT COUNT(*) FROM memories
 		 WHERE (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
@@ -38,14 +38,14 @@ func (s *Store) IndexStats(ctx context.Context) (IndexStats, error) {
 		return IndexStats{}, fmt.Errorf("count active memories: %w", err)
 	}
 
-	if err := s.db.QueryRowContext(
+	if err := s.readDB.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM memories_fts",
 	).Scan(&stats.FTS5Count); err != nil {
 		return IndexStats{}, fmt.Errorf("count fts5 rows: %w", err)
 	}
 
-	if err := s.db.QueryRowContext(
+	if err := s.readDB.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM memories WHERE embedding_json IS NOT NULL AND TRIM(embedding_json) != ''",
 	).Scan(&stats.VectorCount); err != nil {

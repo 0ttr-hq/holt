@@ -118,7 +118,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.db.QueryRowContext(
+	if err := s.readDB.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM memories m WHERE 1=1"+whereSQL,
 		whereParams...,
@@ -127,7 +127,7 @@ func (s *Store) Analytics(ctx context.Context, p AnalyticsParams) (AnalyticsResp
 	}
 
 	accessJoin, accessWhere, accessParams := buildAccessFilter(bucket, scope, since)
-	if err := s.db.QueryRowContext(
+	if err := s.readDB.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM access_log a "+accessJoin+" WHERE 1=1"+accessWhere,
 		accessParams...,
@@ -220,7 +220,7 @@ func buildAccessFilter(bucket, scope, since string) (string, string, []any) {
 }
 
 func (s *Store) queryGroupCountsLocked(ctx context.Context, sqlQuery string, params []any, dst map[string]int) error {
-	rows, err := s.db.QueryContext(ctx, sqlQuery, params...)
+	rows, err := s.readDB.QueryContext(ctx, sqlQuery, params...)
 	if err != nil {
 		return fmt.Errorf("query group counts: %w", err)
 	}
@@ -251,7 +251,7 @@ func (s *Store) queryMemoryMetricsLocked(
 	             WHERE 1=1` + whereSQL + " " + orderSQL + " LIMIT ?"
 	args := append(append([]any{}, whereParams...), limit)
 
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := s.readDB.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query memory metrics: %w", err)
 	}
@@ -295,7 +295,7 @@ func (s *Store) queryRecentAccessesLocked(
 	             LIMIT ?`
 	args := append(append([]any{}, accessParams...), limit)
 
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := s.readDB.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query recent accesses: %w", err)
 	}
@@ -328,7 +328,7 @@ func (s *Store) queryTopCandidatesLocked(
 	             LIMIT ?`
 	args := append(append([]any{}, whereParams...), limit)
 
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := s.readDB.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query top candidates: %w", err)
 	}
